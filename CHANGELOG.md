@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ops.ConfigReader`：会话的可选能力。`ops.Backup` 在会话实现它时用平台自己的配置读取（含结尾行完整性、PAN-OS 候选守卫），不再收集 `BackupRequest.Command`；net-connector `connector.Session` 已实现。
+
 ## [0.2.0] - 2026-11-20
 
 - 新增 `netops/set`，完整提供原 `gatework/set v0.2.0` 的整数闭区间 API。
