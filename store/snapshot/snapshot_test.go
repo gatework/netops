@@ -27,7 +27,7 @@ func TestStore_roundTripAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := capture.Capture{Host: host, Prompt: "<AC1>", Outputs: []capture.Output{
-		{Command: "display clients", Raw: "display clients\r\n3 clients\r\n<AC1>", RecordedAt: t0, Duration: 12 * time.Millisecond},
+		{Command: "display clients", Raw: "display clients\r\n3 clients\r\n<AC1>", RecordedPrompts: &capture.Prompts{Before: "\x00<AC1>", After: "<AC1>"}, RecordedAt: t0, Duration: 12 * time.Millisecond},
 		{Command: "display rf", Failure: failure.CodeRejected, RecordedAt: t0},
 	}}
 	if err := st.Save(t.Context(), c); err != nil {
@@ -37,7 +37,7 @@ func TestStore_roundTripAndMerge(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if o, _ := got.Answer("display clients"); o.Raw != c.Outputs[0].Raw || !o.RecordedAt.Equal(t0) || o.Duration != 12*time.Millisecond {
+	if o, _ := got.Answer("display clients"); o.Raw != c.Outputs[0].Raw || !o.RecordedAt.Equal(t0) || o.Duration != 12*time.Millisecond || o.RecordedPrompts == nil || *o.RecordedPrompts != *c.Outputs[0].RecordedPrompts {
 		t.Errorf("output %+v", o)
 	}
 	if o, _ := got.Output("display rf"); o.Failure != failure.CodeRejected {

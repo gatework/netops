@@ -29,6 +29,7 @@ declared:
   - ./batch
   - ./cache
   - ./store
+  - ./store/backup
   - ./store/snapshot
   - ./store/archive
   - ./store/journal

@@ -282,6 +282,28 @@ func newer(old, fresh capture.Capture) bool {
 	return false
 }
 
+// restoreMetadata repairs a legacy import only when both copies describe
+// the same observation. An actual zero-duration source cannot repair it.
+func restoreMetadata(old *capture.Capture, src capture.Capture) bool {
+	changed := false
+	for i := range old.Outputs {
+		o := &old.Outputs[i]
+		if o.Duration != 0 || o.RecordedAt.IsZero() {
+			continue
+		}
+		f, ok := src.Output(o.Command)
+		if !ok || f.Duration <= 0 || !f.RecordedAt.Equal(o.RecordedAt) || f.Failure != o.Failure || f.Raw != o.Raw {
+			continue
+		}
+		o.Duration = f.Duration
+		if f.RecordedPrompts != nil {
+			o.RecordedPrompts = f.RecordedPrompts
+		}
+		changed = true
+	}
+	return changed
+}
+
 // lockCapture protects a generation during reads and replacement. It is
 // separate from Lock, which callers may hold across several store operations.
 func (s *Store) lockCapture(ctx context.Context, host netip.Addr) (io.Closer, error) {
@@ -302,9 +324,13 @@ func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool
 	}
 	if ok {
 		if onlyNewer && !newer(old, fresh) {
-			return old, false, nil
+			if !restoreMetadata(&old, fresh) {
+				return old, false, nil
+			}
+			fresh = old
+		} else {
+			fresh = old.Merge(fresh)
 		}
-		fresh = old.Merge(fresh)
 	}
 	if err := s.Save(ctx, fresh); err != nil {
 		return capture.Capture{}, false, err
@@ -393,7 +419,8 @@ func readOutput(ctx context.Context, path string, keep func(string) bool) (captu
 	}
 	o := capture.Output{
 		Command: meta.Command, Raw: string(body), Prompt: cleanPrompt(meta.PromptAfter),
-		RecordedAt: meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
+		RecordedPrompts: &capture.Prompts{Before: meta.PromptBefore, After: meta.PromptAfter},
+		RecordedAt:      meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
 	}
 	if !meta.Success {
 		o.Failure = legacyCode(meta.Error, len(body) > 0)
@@ -460,9 +487,13 @@ func writeOutput(ctx context.Context, dir string, n int, prompt string, o captur
 	if p == "" {
 		p = prompt
 	}
+	before, after := p, p
+	if o.RecordedPrompts != nil {
+		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
+	}
 	meta := Sidecar{
 		Schema: Schema, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
-		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: p, PromptAfter: p,
+		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
 	}
 	body, err := json.MarshalIndent(meta, "", "  ")

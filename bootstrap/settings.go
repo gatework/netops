@@ -1,0 +1,56 @@
+package bootstrap
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+)
+
+// SettingsFile identifies the YAML document selected for an invocation.
+type SettingsFile struct {
+	Path   string
+	Source string
+	Body   []byte
+}
+
+// ReadSettings selects one document. A path supplied by a flag or the
+// environment must exist. Automatic discovery permits an absent document.
+func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (SettingsFile, error) {
+	if disabled {
+		if explicit != "" {
+			return SettingsFile{}, fmt.Errorf("%w: --settings conflicts with --no-settings", ErrConfig)
+		}
+		return SettingsFile{}, nil
+	}
+	path, source := explicit, "flag"
+	if path == "" {
+		path = e.Environ[strings.ToUpper(e.App)+"_CONFIG"]
+		source = "environment"
+	}
+	required := path != ""
+	if required {
+		path = ResolvePath(path, ".", e.Home)
+	} else {
+		path = e.Discover()
+		if path == "" {
+			return SettingsFile{}, nil
+		}
+		source = "cwd"
+		if path == e.ConfigPath() {
+			source = "home"
+		}
+	}
+	body, found, err := ReadFile(ctx, path, !required)
+	if err != nil {
+		return SettingsFile{}, fmt.Errorf("bootstrap: read %s: %w", path, err)
+	}
+	if !found {
+		return SettingsFile{}, nil
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return SettingsFile{}, err
+	}
+	return SettingsFile{Path: abs, Source: source, Body: body}, nil
+}

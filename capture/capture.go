@@ -12,6 +12,12 @@ import (
 	"github.com/gatework/netops/parse"
 )
 
+// Prompts preserves the verbatim prompts recorded before and after a command.
+type Prompts struct {
+	Before string
+	After  string
+}
+
 // Output is the response to one command.
 type Output struct {
 	Command string `json:"command"`
@@ -21,6 +27,8 @@ type Output struct {
 	Raw string `json:"-"`
 	// Prompt is the device prompt observed with this response, if known.
 	Prompt string `json:"prompt,omitempty"`
+	// RecordedPrompts retains source evidence independently of the display prompt.
+	RecordedPrompts *Prompts `json:"-"`
 	// RecordedAt is when the response completed.
 	RecordedAt time.Time `json:"recorded_at"`
 	// Duration is how long the command took.
