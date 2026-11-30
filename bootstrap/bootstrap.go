@@ -93,7 +93,7 @@ func (e Env) Discover() string {
 		candidates = append(candidates, p)
 	}
 	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Lstat(p); err == nil && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
 			return p
 		}
 	}
@@ -165,6 +165,10 @@ func DecodeYAML(body []byte, v any) error {
 	dec.KnownFields(true)
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: expected one YAML document", ErrConfig)
 	}
 	return nil
 }

@@ -37,6 +37,7 @@ declared:
   - ./credential
   - ./inventory
   - ./bootstrap
+  - ./cli/settings
   - ./term
   - ./ops
   - ./event

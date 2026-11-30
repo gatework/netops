@@ -3,6 +3,7 @@ package bootstrap
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 )
@@ -41,16 +42,21 @@ func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (
 			source = "home"
 		}
 	}
-	body, found, err := ReadFile(ctx, path, !required)
-	if err != nil {
-		return SettingsFile{}, fmt.Errorf("bootstrap: read %s: %w", path, err)
-	}
-	if !found {
-		return SettingsFile{}, nil
-	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return SettingsFile{}, err
+	}
+	if info, err := os.Lstat(abs); err != nil {
+		return SettingsFile{}, err
+	} else if info.Mode()&os.ModeSymlink != 0 {
+		abs, err = filepath.EvalSymlinks(abs)
+		if err != nil {
+			return SettingsFile{}, err
+		}
+	}
+	body, _, err := ReadFile(ctx, abs, false)
+	if err != nil {
+		return SettingsFile{}, fmt.Errorf("bootstrap: read %s: %w", abs, err)
 	}
 	return SettingsFile{Path: abs, Source: source, Body: body}, nil
 }
