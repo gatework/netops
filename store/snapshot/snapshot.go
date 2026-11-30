@@ -106,11 +106,12 @@ func hosts(root string) ([]netip.Addr, error) {
 // Load returns the capture of host; ok is false when none is stored.
 func (s *Store) Load(ctx context.Context, host netip.Addr) (c capture.Capture, ok bool, err error) {
 	dir := s.dir(host)
-	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		return capture.Capture{}, false, nil
-	}
 	c, err = ReadDir(ctx, dir)
 	if err != nil {
+		var pathErr *fs.PathError
+		if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == dir {
+			return capture.Capture{}, false, nil
+		}
 		return capture.Capture{}, false, err
 	}
 	return c, true, nil
@@ -124,11 +125,13 @@ func (s *Store) LoadAll(ctx context.Context) ([]capture.Capture, error) {
 	}
 	out := make([]capture.Capture, 0, len(hs))
 	for _, h := range hs {
-		c, _, err := s.Load(ctx, h)
+		c, ok, err := s.Load(ctx, h)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, c)
+		if ok {
+			out = append(out, c)
+		}
 	}
 	return out, nil
 }
@@ -190,6 +193,19 @@ func (s *Store) Prune(now time.Time) (int, error) {
 		info, err := e.Info()
 		if err != nil || now.Sub(info.ModTime()) < staleAge {
 			continue
+		}
+		// An interrupted swap can leave the previous capture as the only copy.
+		if host, ok := strings.CutSuffix(e.Name(), ".old"); ok {
+			current, err := os.Lstat(filepath.Join(s.Root(), host))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return n, fmt.Errorf("snapshot: prune: %w", err)
+			}
+			if !current.IsDir() {
+				continue
+			}
 		}
 		if err := os.RemoveAll(filepath.Join(s.root.Root(), e.Name())); err != nil {
 			return n, fmt.Errorf("snapshot: prune: %w", err)
@@ -289,13 +305,19 @@ func ReadDirSome(ctx context.Context, dir string, keep func(command string) bool
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %s is not a device directory", filepath.Base(dir))
 	}
-	sidecars, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err := ctx.Err(); err != nil {
+		return capture.Capture{}, err
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
 	}
-	slices.Sort(sidecars)
 	c := capture.Capture{Host: host, Outputs: []capture.Output{}}
-	for _, path := range sidecars {
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
 		if err := ctx.Err(); err != nil {
 			return capture.Capture{}, err
 		}
@@ -479,8 +501,13 @@ func leftover(name string) bool {
 		return false
 	}
 	i := strings.LastIndex(rest, ".")
-	if i <= 0 {
+	if i <= 0 || i == len(rest)-1 {
 		return false
+	}
+	for _, r := range rest[i+1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
 	}
 	_, err := netip.ParseAddr(rest[:i])
 	return err == nil

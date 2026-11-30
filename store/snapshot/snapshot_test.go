@@ -90,6 +90,46 @@ func TestReadDir_netConnectorLayout(t *testing.T) {
 	}
 }
 
+func TestLoadMissingDeviceAndMissingOutput(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.Load(t.Context(), host); ok || err != nil {
+		t.Fatalf("missing device: found=%t err=%v", ok, err)
+	}
+	dir := filepath.Join(st.Root(), host.String())
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "01-clock.json"), []byte(`{"command":"clock","success":true,"bytes":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LoadAll(t.Context()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing output: %v", err)
+	}
+}
+
+func TestReadDirUsesLiteralDirectory(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "backups[1]", host.String())
+	if _, err := snapshot.ReadDir(t.Context(), dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing device directory: %v", err)
+	}
+	want := capture.Output{Command: "show clock", Raw: "ok", RecordedAt: t0}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.WriteDir(t.Context(), dir, capture.Capture{Host: host, Outputs: []capture.Output{want}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.ReadDir(t.Context(), dir)
+	if err != nil || len(got.Outputs) != 1 || got.Outputs[0].Raw != want.Raw {
+		t.Fatalf("literal directory: %d outputs, err %v", len(got.Outputs), err)
+	}
+}
+
 func TestStore_ImportAndPrune(t *testing.T) {
 	t.Parallel()
 	src, _ := snapshot.Open(t.TempDir())
@@ -111,6 +151,11 @@ func TestStore_ImportAndPrune(t *testing.T) {
 	}
 	if r, _ := dst.Import(t.Context(), src.Root()); r.Updated != 0 {
 		t.Error("re-import of older data updated the store")
+	}
+	for _, name := range []string{"192.0.2.99.old", ".192.0.2.1.notes"} {
+		if err := os.Mkdir(filepath.Join(dst.Root(), name), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_ = os.Mkdir(filepath.Join(dst.Root(), ".192.0.2.1.123"), 0o700)
 	if n, _ := dst.Prune(time.Now().Add(time.Hour)); n != 1 {
