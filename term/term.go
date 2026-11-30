@@ -2,14 +2,17 @@ package term
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/muesli/cancelreader"
 	"golang.org/x/text/width"
 )
 
@@ -198,6 +201,15 @@ type Prompt struct {
 // explicitly. message is printed before the prompt and should state what
 // will change.
 func (p Prompt) Confirm(message, want string, yes bool) error {
+	return p.ConfirmContext(context.Background(), message, want, yes)
+}
+
+// ConfirmContext also observes cancellation while waiting for terminal input.
+// Other readers must provide their own interruption mechanism if reads block.
+func (p Prompt) ConfirmContext(ctx context.Context, message, want string, yes bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if yes {
 		return nil
 	}
@@ -207,7 +219,32 @@ func (p Prompt) Confirm(message, want string, yes bool) error {
 	if err := Printf(p.Out, "%s\n> %s: ", message, want); err != nil {
 		return fmt.Errorf("term: %w", err)
 	}
-	line, err := bufio.NewReader(p.In).ReadString('\n')
+	input := p.In
+	if file, ok := input.(*os.File); ok && ctx.Done() != nil {
+		info, err := file.Stat()
+		if err != nil {
+			return fmt.Errorf("term: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			reader, err := cancelreader.NewReader(file)
+			if err != nil {
+				return fmt.Errorf("term: %w", err)
+			}
+			defer reader.Close()
+			done := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() { reader.Cancel(); close(done) })
+			defer func() {
+				if !stop() {
+					<-done
+				}
+			}()
+			input = reader
+		}
+	}
+	line, err := bufio.NewReader(input).ReadString('\n')
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("%w: %w", ErrAborted, err)
 	}

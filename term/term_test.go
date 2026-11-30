@@ -1,10 +1,14 @@
 package term_test
 
 import (
+	"context"
 	"errors"
+	"io"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gatework/netops/term"
 )
@@ -29,6 +33,24 @@ func TestTableOwnsLineBreaks(t *testing.T) {
 	want := "设备          状态\\u000a详情\n楼层\\u0009一  up\\u000d\\u000anext\\u2028last\n"
 	if out.String() != want {
 		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func TestConfirmContextInterruptsPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cancellation uses console input")
+	}
+	input, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer input.Close()
+	defer writer.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	p := term.Prompt{In: input, Out: io.Discard, Interactive: true}
+	if err := p.ConfirmContext(ctx, "confirm", "yes", false); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("confirmation: %v", err)
 	}
 }
 
