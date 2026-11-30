@@ -189,6 +189,25 @@ func Time(t time.Time) string {
 // ErrAborted reports a change the operator did not confirm.
 var ErrAborted = errors.New("term: aborted by operator")
 
+func inputUnchanged() error { return nil }
+
+// RunQuiet runs a foreground CLI with terminal echo suppressed between prompts.
+// It restores the original terminal settings and discards unread input on exit.
+func RunQuiet(ctx context.Context, in *os.File, stderr io.Writer, run func(context.Context) int) (code int) {
+	ctx, restore, err := quietInputMode(ctx, in)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() {
+		if err := restore(); err != nil {
+			fmt.Fprintln(stderr, err)
+			code = 1
+		}
+	}()
+	return run(ctx)
+}
+
 // Prompt is where a confirmation reads and writes.
 type Prompt struct {
 	In          io.Reader
@@ -206,7 +225,7 @@ func (p Prompt) Confirm(message, want string, yes bool) error {
 
 // ConfirmContext also observes cancellation while waiting for terminal input.
 // Other readers must provide their own interruption mechanism if reads block.
-func (p Prompt) ConfirmContext(ctx context.Context, message, want string, yes bool) error {
+func (p Prompt) ConfirmContext(ctx context.Context, message, want string, yes bool) (result error) {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -215,6 +234,13 @@ func (p Prompt) ConfirmContext(ctx context.Context, message, want string, yes bo
 	}
 	if !p.Interactive {
 		return fmt.Errorf("%w: confirmation needs a terminal or an explicit --yes", ErrAborted)
+	}
+	if file, ok := p.In.(*os.File); ok {
+		quiet, err := promptInput(ctx, file)
+		if err != nil {
+			return err
+		}
+		defer func() { result = errors.Join(result, quiet()) }()
 	}
 	if err := Printf(p.Out, "%s\n> %s: ", message, want); err != nil {
 		return fmt.Errorf("term: %w", err)

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/bootstrap"
@@ -25,6 +26,13 @@ func TestLoadEnv(t *testing.T) {
 	got, err := bootstrap.LoadEnv(t.Context(), "", cfg, map[string]string{"NC_DEVICE_PASSWORD": "process"})
 	if err != nil || got["NC_DEVICE_USERNAME"] != "admin" || got["NC_DEVICE_PASSWORD"] != "process" {
 		t.Errorf("env %v %v", got, err)
+	}
+	if err := os.WriteFile(env, []byte("PASSWORD='sensitive-test-value"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bootstrap.LoadEnv(t.Context(), "", cfg, nil)
+	if !errors.Is(err, bootstrap.ErrConfig) || strings.Contains(err.Error(), "sensitive-test-value") {
+		t.Fatal("malformed credential must return a redacted configuration error")
 	}
 }
 

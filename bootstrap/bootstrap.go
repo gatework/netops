@@ -212,7 +212,8 @@ func LoadEnv(ctx context.Context, explicit, configPath string, process map[strin
 				return nil, fmt.Errorf("bootstrap: credentials %s: %w", path, err)
 			}
 			if merged, err = godotenv.UnmarshalBytes(body); err != nil {
-				return nil, fmt.Errorf("%w: credentials %s: %w", ErrConfig, path, err)
+				// The dotenv parser can quote the unparsed credential in its error.
+				return nil, fmt.Errorf("%w: invalid dotenv syntax in %s", ErrConfig, path)
 			}
 		}
 	}

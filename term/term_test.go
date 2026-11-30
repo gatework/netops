@@ -80,3 +80,25 @@ func ExampleTable() {
 	// ap-01  运行  12
 	// ap-02  -     0
 }
+
+func TestRunQuietWithRedirectedInput(t *testing.T) {
+	t.Parallel()
+	devNull, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer devNull.Close()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	defer w.Close()
+	for _, input := range []*os.File{devNull, r} {
+		var stderr strings.Builder
+		got := term.RunQuiet(t.Context(), input, &stderr, func(context.Context) int { return 7 })
+		if got != 7 || stderr.Len() != 0 {
+			t.Errorf("%s: exit %d, stderr %q", input.Name(), got, stderr.String())
+		}
+	}
+}
