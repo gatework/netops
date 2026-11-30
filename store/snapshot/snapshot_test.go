@@ -95,9 +95,19 @@ func TestStore_ImportAndPrune(t *testing.T) {
 	src, _ := snapshot.Open(t.TempDir())
 	_ = src.Save(t.Context(), capture.Capture{Host: host, Outputs: []capture.Output{{Command: "a", Raw: "x", RecordedAt: t0}}})
 	dst, _ := snapshot.Open(t.TempDir())
-	r, err := dst.Import(t.Context(), src.Root())
-	if err != nil || r.Devices != 1 || r.Updated != 1 {
-		t.Fatalf("import %+v %v", r, err)
+	results := make(chan snapshot.ImportResult, 2)
+	for range cap(results) {
+		go func() {
+			r, err := dst.Import(t.Context(), src.Root())
+			if err != nil {
+				t.Errorf("import: %v", err)
+			}
+			results <- r
+		}()
+	}
+	first, second := <-results, <-results
+	if first.Devices != 1 || second.Devices != 1 || first.Updated+second.Updated != 1 {
+		t.Fatalf("concurrent imports: %+v, %+v", first, second)
 	}
 	if r, _ := dst.Import(t.Context(), src.Root()); r.Updated != 0 {
 		t.Error("re-import of older data updated the store")

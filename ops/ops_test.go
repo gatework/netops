@@ -108,21 +108,24 @@ func TestCollectAndRefresh(t *testing.T) {
 
 func TestBackupCompareCompliance(t *testing.T) {
 	t.Parallel()
-	dialer, devs := lab(1, "hostname sw1", "snmp-server community s3cret RO", "telnet server enable")
+	dialer, devs := lab(2, "hostname sw1", "snmp-server community s3cret RO", "telnet server enable")
 	arch, _ := archive.Open(t.TempDir())
 	req := ops.BackupRequest{
-		Devices: devices(1), Dialer: dialer, Archive: arch,
+		Devices: devices(2), Dialer: dialer, Archive: arch,
 		Command: func(device.Device) string { return fake.ShowConfig },
 		Dialect: func(device.Device) config.Dialect { return config.Cisco() },
 		Now:     func() time.Time { return t0 },
 	}
 	rep, err := ops.Backup(t.Context(), req)
-	if err != nil || !rep.Results[0].Value.Changed {
+	if err != nil || dialer.Opens() != 2 || len(rep.Results) != 2 || !rep.Results[0].Value.Changed || !rep.Results[1].Value.Changed {
 		t.Fatalf("first backup %+v %v", rep.Results, err)
 	}
 	devs["sw1"].SetConfig("hostname sw1", "snmp-server community n3w RO")
 	dialer.Now = func() time.Time { return t0.Add(time.Hour) }
-	rep, _ = ops.Backup(t.Context(), req)
+	rep, err = ops.Backup(t.Context(), req)
+	if err != nil || len(rep.Results) != 2 || rep.Results[1].Err != nil || rep.Results[1].Value.Changed || dialer.Opens() != 4 {
+		t.Fatalf("repeat backup: opens %d, results %+v, err %v", dialer.Opens(), rep.Results, err)
+	}
 	r := rep.Results[0].Value
 	if !r.Changed || r.Previous == nil {
 		t.Fatalf("second backup %+v", r)

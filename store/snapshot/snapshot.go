@@ -145,21 +145,8 @@ func (s *Store) Save(ctx context.Context, c capture.Capture) error {
 // Merge combines fresh with the stored capture of the same device under the
 // device lock and saves the result, which it returns.
 func (s *Store) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
-	lock, err := s.Lock(ctx, fresh.Host)
-	if err != nil {
-		return capture.Capture{}, err
-	}
-	defer lock.Close()
-	merged := fresh
-	if old, ok, err := s.Load(ctx, fresh.Host); err != nil {
-		return capture.Capture{}, err
-	} else if ok {
-		merged = old.Merge(fresh)
-	}
-	if err := s.Save(ctx, merged); err != nil {
-		return capture.Capture{}, err
-	}
-	return merged, nil
+	merged, _, err := s.merge(ctx, fresh, false)
+	return merged, err
 }
 
 // Lock acquires the writer lock of host.
@@ -239,17 +226,13 @@ func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
 			return r, err
 		}
 		r.Devices++
-		old, ok, err := s.Load(ctx, h)
+		_, updated, err := s.merge(ctx, fresh, true)
 		if err != nil {
 			return r, err
 		}
-		if ok && !newer(old, fresh) {
-			continue
+		if updated {
+			r.Updated++
 		}
-		if _, err := s.Merge(ctx, fresh); err != nil {
-			return r, err
-		}
-		r.Updated++
 	}
 	return r, nil
 }
@@ -262,6 +245,30 @@ func newer(old, fresh capture.Capture) bool {
 		}
 	}
 	return false
+}
+
+// merge reports whether it wrote a capture. Import checks freshness under
+// the same lock as the write so concurrent imports count each update once.
+func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool) (capture.Capture, bool, error) {
+	lock, err := s.Lock(ctx, fresh.Host)
+	if err != nil {
+		return capture.Capture{}, false, err
+	}
+	defer lock.Close()
+	old, ok, err := s.Load(ctx, fresh.Host)
+	if err != nil {
+		return capture.Capture{}, false, err
+	}
+	if ok {
+		if onlyNewer && !newer(old, fresh) {
+			return old, false, nil
+		}
+		fresh = old.Merge(fresh)
+	}
+	if err := s.Save(ctx, fresh); err != nil {
+		return capture.Capture{}, false, err
+	}
+	return fresh, true, nil
 }
 
 func (s *Store) dir(host netip.Addr) string {
