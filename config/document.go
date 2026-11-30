@@ -16,16 +16,21 @@ type Document struct {
 	root       *parse.Node
 	normalized []string
 	digest     evidence.Digest
+	raw        evidence.Digest
 }
 
 // Parse indexes text under limits and builds the tree, normalized text and
 // digest of a configuration in dialect d.
 func Parse(ctx context.Context, text string, d Dialect, limits parse.Limits) (*Document, error) {
-	content, err := parse.New(ctx, strings.ReplaceAll(text, "\x00", ""), limits)
+	clean := strings.ReplaceAll(text, "\x00", "")
+	content, err := parse.New(ctx, clean, limits)
 	if err != nil {
 		return nil, err
 	}
-	doc := &Document{dialect: d, content: content}
+	doc := &Document{dialect: d, content: content, raw: content.Digest()}
+	if len(clean) != len(text) {
+		doc.raw = evidence.DigestString(text)
+	}
 	doc.root = parse.Tree(content.All(), parse.TreeOptions{
 		Reset: func(l parse.Line) bool { return d.separator(l.Text) },
 		Skip:  doc.skip,
@@ -76,7 +81,7 @@ func (doc *Document) Masked() []string {
 func (doc *Document) Digest() evidence.Digest { return doc.digest }
 
 // RawDigest returns the digest of the original text.
-func (doc *Document) RawDigest() evidence.Digest { return doc.content.Digest() }
+func (doc *Document) RawDigest() evidence.Digest { return doc.raw }
 
 func (doc *Document) skip(l parse.Line) bool {
 	t := strings.TrimSpace(l.Text)

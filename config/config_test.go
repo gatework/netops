@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/parse"
 )
 
@@ -56,6 +57,18 @@ func TestDigest_ignoresVolatileLines(t *testing.T) {
 	db, _ := config.Parse(t.Context(), b, config.Cisco(), parse.Limits{})
 	if da.Digest() != db.Digest() || da.RawDigest() == db.RawDigest() {
 		t.Error("volatile lines or indentation width changed the digest")
+	}
+}
+
+func TestRawDigestIncludesCapturePadding(t *testing.T) {
+	t.Parallel()
+	const raw = "host\x00name sw1\n"
+	doc, err := config.Parse(t.Context(), raw, config.Cisco(), parse.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if doc.RawDigest() != evidence.DigestString(raw) || !slices.Equal(doc.Normalized(), []string{"hostname sw1"}) {
+		t.Fatal("raw identity or parsing changed")
 	}
 }
 

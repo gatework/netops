@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-01
+
+- `store/backup.Directory.Records` 保留清单中每个目标的状态和原因，按 schema 2 备份回执核对来源，读取时验证配置字节数与 SHA-256。重复地址或复用文件名的记录均标记冲突。
+- `assess.Subject` 在序列化含斜杠的资源名时使用带前导斜杠的转义路径，读取时也支持旧接口名路径。豁免匹配继续使用 `String()` 的可读路径。
+- `config.Document.RawDigest` 对包含 NUL 填充的配置保留采集原始字节的摘要，行号仍按解析后的配置定位。
+- `assess.Param.DefaultValue` 返回参数的类型化默认值，便于消费者解释实际生效的策略。
+
 ## [0.11.0] - 2026-12-01
 
 - Add shared Chinese Cobra help, completion, output format validation, build version and terminal lifecycle in `cli`.
