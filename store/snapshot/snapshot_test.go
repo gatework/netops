@@ -111,6 +111,52 @@ func TestLoadMissingDeviceAndMissingOutput(t *testing.T) {
 	}
 }
 
+func TestInterruptedReplacementPreservesCapture(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := capture.Capture{Host: host, Outputs: []capture.Output{{Command: "show clock", Raw: "before", RecordedAt: t0}}}
+	if err := st.Save(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(st.Root(), host.String())
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.LoadAll(t.Context())
+	if err != nil || len(got) != 1 || len(got[0].Outputs) != 1 || got[0].Outputs[0].Raw != "before" {
+		t.Fatalf("recover capture: %v %v", got, err)
+	}
+}
+
+func TestEmptySnapshotOutputIntegrity(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), host.String())
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		schema int
+		digest string
+		want   error
+	}{
+		{0, "", nil},
+		{0, sha(""), nil},
+		{0, sha("different"), snapshot.ErrCorrupt},
+		{1, sha(""), os.ErrNotExist},
+	} {
+		body := fmt.Sprintf(`{"command":"clock","schema":%d,"bytes":0,"sha256":%q}`, tc.schema, tc.digest)
+		if err := os.WriteFile(filepath.Join(dir, "01-clock.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := snapshot.ReadDir(t.Context(), dir); !errors.Is(err, tc.want) {
+			t.Errorf("schema %d digest %q: got %v want %v", tc.schema, tc.digest, err, tc.want)
+		}
+	}
+}
+
 func TestReadDirUsesLiteralDirectory(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "backups[1]", host.String())

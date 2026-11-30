@@ -25,12 +25,24 @@ const (
 // Sanitize escapes control and invisible format characters except newline
 // and tab as \uXXXX.
 func Sanitize(s string) string {
-	if !strings.ContainsFunc(s, hidden) {
+	return escape(s, hidden)
+}
+
+// SingleLine renders untrusted text inside a single terminal row or column.
+// Separators are made visible so separate field values stay distinguishable.
+func SingleLine(s string) string {
+	return escape(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	})
+}
+
+func escape(s string, unsafe func(rune) bool) string {
+	if !strings.ContainsFunc(s, unsafe) {
 		return s
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if hidden(r) {
+		if unsafe(r) {
 			fmt.Fprintf(&b, "\\u%04x", r)
 			continue
 		}
@@ -82,13 +94,19 @@ type Table struct {
 }
 
 // NewTable returns a table with a header row.
-func NewTable(header ...string) *Table { return &Table{header: header} }
+func NewTable(header ...string) *Table {
+	labels := make([]string, len(header))
+	for i, label := range header {
+		labels[i] = SingleLine(label)
+	}
+	return &Table{header: labels}
+}
 
 // Add appends a row; empty cells render as "-".
 func (t *Table) Add(cells ...string) {
 	row := make([]string, len(cells))
 	for i, c := range cells {
-		row[i] = Dash(Sanitize(c))
+		row[i] = Dash(SingleLine(c))
 	}
 	t.rows = append(t.rows, row)
 }

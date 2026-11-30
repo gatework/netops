@@ -58,3 +58,9 @@
 | 管理缓存 | `cache import DIR`、`cache refresh`、`cache prune` | 分别从快照合并数据、按刷新策略更新、清理中断写入遗留的临时目录。操作范围限于指定缓存，源快照由其所有者管理。 |
 
 Wireless 保留 `--config FILE` 作为运行设置的兼容入口。Firemon 的 `--config FILE` 读取厂商设备配置，可与 `--settings FILE` 同时使用。Fabric 的意图与基线分别由 `--intent`、`--baseline` 指定。
+
+### CLI 输出与输入回显
+
+- stdout 承载命令结果。JSON 模式一次输出一个文档，提示、进度和诊断写入 stderr。
+- 表格的换行与列间距由渲染器产生。动态字段和表头通过 `term.SingleLine` 显示控制字符。报告正文、设备配置与脚本保留业务所需的多行结构。
+- 一次性查询只读业务所需的数据。确认操作只消费一次输入，空行取消，交互提示写入 stderr。终端驱动的按键回显和屏幕宽度导致的折行独立于进程写入的字节。

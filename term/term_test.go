@@ -16,6 +16,22 @@ func TestSanitize(t *testing.T) {
 	}
 }
 
+func TestTableOwnsLineBreaks(t *testing.T) {
+	t.Parallel()
+	labels := []string{"设备", "状态\n详情"}
+	table := term.NewTable(labels...)
+	labels[1] = "mutated"
+	table.Add("楼层\t一", "up\r\nnext\u2028last")
+	var out strings.Builder
+	if _, err := table.Render(&out, 0); err != nil {
+		t.Fatal(err)
+	}
+	want := "设备          状态\\u000a详情\n楼层\\u0009一  up\\u000d\\u000anext\\u2028last\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
 func TestConfirm(t *testing.T) {
 	t.Parallel()
 	var out strings.Builder
