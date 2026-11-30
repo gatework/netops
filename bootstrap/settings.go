@@ -60,3 +60,14 @@ func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (
 	}
 	return SettingsFile{Path: abs, Source: source, Body: body}, nil
 }
+
+// LoadCredentials reads an explicit credentials file or discovers .env next
+// to the selected settings. Process variables take precedence.
+func (e Env) LoadCredentials(ctx context.Context, settingsPath, explicit string, disabled bool) (map[string]string, error) {
+	if disabled {
+		settingsPath = ""
+	} else if settingsPath == "" {
+		settingsPath = e.ConfigPath()
+	}
+	return LoadEnv(ctx, ResolvePath(explicit, ".", e.Home), settingsPath, e.Environ)
+}

@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-01
+
+- Add shared Chinese Cobra help, completion, output format validation, build version and terminal lifecycle in `cli`.
+- Settings JSON now carries `schema`, `generated` and `result`. Read `.result.path` and `.result.source` in place of the former top-level fields. Both `validate` and `import` support JSON. An unknown settings subcommand reports an argument error.
+- Add explicit credentials-file selection with process environment precedence.
+
 ## [0.10.0] - 2026-12-01
 
 - 提供前台 CLI 终端回显管理。在 macOS 和 Linux 上抑制非交互阶段的回车回显，并在确认和退出时恢复终端设置。

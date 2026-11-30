@@ -1,6 +1,8 @@
 package settings_test
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -42,5 +44,30 @@ func TestImportKeepsSourceDirectory(t *testing.T) {
 	}
 	if err := run("validate"); err == nil {
 		t.Fatal("broken import validated")
+	}
+}
+
+func TestMachineReadableValidationAndUnknownCommand(t *testing.T) {
+	env := bootstrap.Env{App: "example", Home: t.TempDir()}
+	for _, args := range [][]string{{"--json", "validate"}, {"validate", "--json"}} {
+		cmd := settings.Command(env, settings.Schema[struct{}])
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(args)
+		if err := cmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		var doc struct {
+			Schema string
+			Result struct{ Valid bool }
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "settings.validate.v1" || !doc.Result.Valid {
+			t.Fatalf("%v: unexpected result %s (%v)", args, &out, err)
+		}
+	}
+	cmd := settings.Command(env, settings.Schema[struct{}])
+	cmd.SetArgs([]string{"typo"})
+	if err := cmd.ExecuteContext(t.Context()); err == nil {
+		t.Fatal("unknown settings command succeeded")
 	}
 }

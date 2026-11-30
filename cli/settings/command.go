@@ -12,7 +12,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/cli"
 )
 
 // Schema validates a document against an application's YAML configuration type.
@@ -29,31 +29,20 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 	group.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
 	var jsonOutput, dryRun, replace bool
 	show := &cobra.Command{Use: "show", Short: "显示当前设置的路径与来源", Args: cobra.NoArgs}
-	show.Flags().BoolVar(&jsonOutput, "json", false, "输出 JSON")
+	group.PersistentFlags().BoolVar(&jsonOutput, "json", false, "输出 JSON")
 	check := &cobra.Command{Use: "validate [FILE]", Short: "校验设置文件", Args: cobra.MaximumNArgs(1)}
 	imp := &cobra.Command{Use: "import FILE", Short: "将源设置文件链接为用户默认设置", Args: cobra.ExactArgs(1)}
 	imp.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并显示目标路径")
 	imp.Flags().BoolVar(&replace, "replace", false, "替换现有默认设置")
 	run := func(cmd *cobra.Command, args []string) error {
-		path, _ := cmd.Flags().GetString("settings")
-		disabled, _ := cmd.Flags().GetBool("no-settings")
-		if len(args) > 0 {
-			if path != "" {
-				return errors.New("请仅指定一个设置文件")
-			}
-			path = args[0]
-		}
-		doc, err := env.ReadSettings(cmd.Context(), path, disabled)
+		doc, err := readSettings(cmd, args, env, validate)
 		if err != nil {
 			return err
 		}
-		if doc.Path != "" {
-			if err := validate(doc.Body); err != nil {
-				// YAML type errors may quote the rejected scalar, including secrets.
-				return fmt.Errorf("设置文件格式或字段无效：%s", doc.Path)
-			}
-		}
 		out := cmd.OutOrStdout()
+		write := func(result any) error {
+			return cli.WriteResult(out, "settings."+cmd.Name()+".v1", result, nil)
+		}
 		switch cmd {
 		case show:
 			source := doc.Source
@@ -61,15 +50,21 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 				source = "defaults"
 			}
 			if jsonOutput {
-				return term.WriteJSON(out, map[string]string{"path": doc.Path, "source": source})
+				return write(map[string]string{"path": doc.Path, "source": source})
 			}
 			_, err = fmt.Fprintln(out, source, doc.Path)
 		case check:
+			if jsonOutput {
+				return write(map[string]any{"valid": true, "path": doc.Path})
+			}
 			_, err = fmt.Fprintln(out, "设置有效", doc.Path)
 		case imp:
 			dest := env.ConfigPath()
 			if err := install(doc.Path, dest, dryRun, replace); err != nil {
 				return err
+			}
+			if jsonOutput {
+				return write(map[string]any{"path": doc.Path, "destination": dest, "dry_run": dryRun})
 			}
 			_, err = fmt.Fprintln(out, dest)
 		}
@@ -83,8 +78,32 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 			return nil
 		}
 	}
+	group.Args = cobra.NoArgs
+	group.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
 	group.AddCommand(show, check, imp)
 	return group
+}
+
+func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func([]byte) error) (bootstrap.SettingsFile, error) {
+	path, _ := cmd.Flags().GetString("settings")
+	disabled, _ := cmd.Flags().GetBool("no-settings")
+	if len(args) > 0 {
+		if path != "" {
+			return bootstrap.SettingsFile{}, errors.New("请仅指定一个设置文件")
+		}
+		path = args[0]
+	}
+	doc, err := env.ReadSettings(cmd.Context(), path, disabled)
+	if err != nil {
+		return bootstrap.SettingsFile{}, err
+	}
+	if doc.Path != "" {
+		if err := validate(doc.Body); err != nil {
+			// YAML type errors may quote the rejected scalar, including secrets.
+			return bootstrap.SettingsFile{}, fmt.Errorf("设置文件格式或字段无效：%s", doc.Path)
+		}
+	}
+	return doc, nil
 }
 
 func install(source, dest string, dryRun, replace bool) error {
