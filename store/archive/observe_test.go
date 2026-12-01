@@ -40,3 +40,40 @@ func TestObserveEnvironmentIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestOfflineReadDuringLiveRefresh(t *testing.T) {
+	a, err := archive.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := device.Device{Mgmt: netip.MustParseAddr("192.0.2.8"), Platform: "cisco_nxos"}
+	old, err := a.Observe(t.Context(), d, "", cache.ModeLive, time.Hour, func(context.Context) (string, error) { return "first", nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Observe(t.Context(), d, "", cache.ModeLive, time.Hour, func(context.Context) (string, error) { close(started); <-release; return "second", nil })
+		done <- err
+	}()
+	defer func() {
+		close(release)
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	select {
+	case <-started:
+	case err := <-done:
+		done <- err
+		t.Fatalf("refresh failed before fetch: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	got, err := a.Observe(ctx, d, "", cache.ModeOffline, time.Hour, nil)
+	if err != nil || !got.Cached || got.Digest != old.Digest || got.Text != old.Text || !got.RecordedAt.Equal(old.RecordedAt) {
+		t.Fatalf("offline read during refresh: %+v %v", got, err)
+	}
+}

@@ -33,6 +33,9 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 		return Observation{}, fmt.Errorf("archive: invalid configuration observation request")
 	}
 	key := store.DeviceKey(d, scope)
+	if mode == cache.ModeOffline {
+		return a.observation(ctx, key, false)
+	}
 	lock, err := a.st.Lock(ctx, "observe/"+key, lockWait)
 	if err != nil {
 		return Observation{}, err
@@ -40,24 +43,13 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 	defer lock.Close()
 	var old Observation
 	if mode != cache.ModeLive {
-		v, err := a.Latest(ctx, key)
-		switch {
-		case err == nil:
-			text, err := a.Get(ctx, v)
-			if err != nil {
-				return old, err
-			}
-			at, err := a.Checked(ctx, key)
-			if err != nil {
-				return old, err
-			}
-			old = Observation{Text: text, Digest: v.Digest, RecordedAt: at, Cached: true}
-			age := time.Since(at)
-			if mode == cache.ModeOffline || (age >= 0 && age <= ttl) {
-				return old, nil
-			}
-		case !errors.Is(err, ErrNotFound) || mode == cache.ModeOffline:
-			return old, err
+		old, err = a.observation(ctx, key, true)
+		if err != nil {
+			return Observation{}, err
+		}
+		age := time.Since(old.RecordedAt)
+		if old.Cached && age >= 0 && age <= ttl {
+			return old, nil
 		}
 	}
 	if fetch == nil {
@@ -81,4 +73,28 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 	digest := evidence.DigestString(text)
 	_, err = a.Put(ctx, config.Backup{Device: key, Text: text, Normalized: digest, At: at, Source: "live"})
 	return Observation{Text: text, Digest: digest, RecordedAt: at}, err
+}
+
+// observation reads the digest and its observation time from the same
+// committed index. Network refreshes publish a new index only after capture.
+func (a *Archive) observation(ctx context.Context, key string, allowMissing bool) (Observation, error) {
+	idx, err := a.index(ctx, key)
+	if allowMissing && errors.Is(err, ErrNotFound) {
+		return Observation{}, nil
+	}
+	if err != nil {
+		return Observation{}, err
+	}
+	if len(idx.Versions) == 0 {
+		if allowMissing {
+			return Observation{}, nil
+		}
+		return Observation{}, fmt.Errorf("%w: %s has no versions", ErrNotFound, key)
+	}
+	v := idx.Versions[len(idx.Versions)-1]
+	text, err := a.Get(ctx, v)
+	if err != nil {
+		return Observation{}, err
+	}
+	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true}, nil
 }
