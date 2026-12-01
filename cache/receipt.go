@@ -53,7 +53,7 @@ type Receipt struct {
 }
 
 // DeviceKey returns the observation identity of the device named in this receipt.
-func (r Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Labels["view"]) }
+func (r *Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Labels["view"]) }
 
 // ApplyAttempt marks shared commands as collected even when a fresh dimension
 // reused one of them from a neighboring dimension's probe.
