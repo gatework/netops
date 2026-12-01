@@ -258,12 +258,13 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	actual := map[netip.Addr]batch.Result[capture.Capture]{}
 	receipts := map[netip.Addr]cache.Receipt{}
 	groups := cache.Groups(decisions)
-	if r.OnPlan != nil && len(groups) > 0 && ctx.Err() == nil {
-		total := 0
-		for _, group := range groups {
-			total += len(group.Devices)
+	notifyPlan(ctx, r.OnPlan, groups)
+	index := make(map[string]int, len(devices))
+	for i, d := range devices {
+		if _, exists := index[d.ID]; exists {
+			return Refreshed{}, fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
 		}
-		r.OnPlan(total)
+		index[d.ID] = i
 	}
 	for _, g := range groups {
 		if ctx.Err() != nil {
@@ -275,32 +276,9 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 			OnCapture: r.OnCapture, Now: now, Notify: r.Notify,
 			OnReceipt: func(receipt cache.Receipt) { receipts[receipt.Device.Mgmt] = receipt },
 		}
-		index := make(map[string]int, len(devices))
-		for i, d := range devices {
-			index[d.ID] = i
-		}
 		rep, err := runCollection(ctx, request, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
-			rr := request
-			if locker, ok := r.Snapshots.(interface {
-				LockRefresh(context.Context, netip.Addr) (io.Closer, error)
-			}); ok {
-				lock, err := locker.LockRefresh(ctx, d.Mgmt)
-				if err != nil {
-					return capture.Capture{}, Receipt(d, r.Probes, rr.Dimensions, capture.Capture{}, cache.SourceUnavailable, storageError(err)), storageError(err)
-				}
-				defer lock.Close()
-				i := index[d.ID]
-				at := now()
-				entry := r.inspect(ctx, d, at)
-				entry.CanConnect = entries[i].CanConnect
-				decision := r.Policy.Decide(at, entry.Entry, r.Dimensions)
-				entries[i], decisions[i] = entry, decision
-				if !decision.Fetch {
-					return capture.Capture{}, cache.Receipt{}, nil
-				}
-				rr.Dimensions = decision.Stale
-			}
-			return collectOne(ctx, rr, d, now, true)
+			i := index[d.ID]
+			return r.refreshOne(ctx, request, d, now, &entries[i], &decisions[i])
 		})
 		out.Rounds = append(out.Rounds, rep.Summary())
 		for _, res := range rep.Results {
@@ -325,6 +303,41 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		out.Receipts = append(out.Receipts, *f.Receipt)
 	}
 	return out, ctx.Err()
+}
+
+func notifyPlan(ctx context.Context, notify func(int), groups []cache.Group) {
+	if notify != nil && len(groups) > 0 && ctx.Err() == nil {
+		total := 0
+		for _, group := range groups {
+			total += len(group.Devices)
+		}
+		notify(total)
+	}
+}
+
+// refreshOne rechecks stale dimensions after acquiring the device refresh lock.
+func (r RefreshRequest) refreshOne(ctx context.Context, request CollectRequest, d device.Device, now func() time.Time, old *storedDevice, plan *cache.Decision) (capture.Capture, cache.Receipt, error) {
+	rr := request
+	if locker, ok := r.Snapshots.(interface {
+		LockRefresh(ctx context.Context, host netip.Addr) (io.Closer, error)
+	}); ok {
+		lock, err := locker.LockRefresh(ctx, d.Mgmt)
+		if err != nil {
+			return capture.Capture{}, Receipt(d, r.Probes, rr.Dimensions, capture.Capture{}, cache.SourceUnavailable, storageError(err)), storageError(err)
+		}
+		defer lock.Close()
+
+		at := now()
+		entry := r.inspect(ctx, d, at)
+		entry.CanConnect = old.CanConnect
+		decision := r.Policy.Decide(at, entry.Entry, r.Dimensions)
+		*old, *plan = entry, decision
+		if !decision.Fetch {
+			return capture.Capture{}, cache.Receipt{}, nil
+		}
+		rr.Dimensions = decision.Stale
+	}
+	return collectOne(ctx, rr, d, now, true)
 }
 
 // selectEvidence copies only explicitly reusable, unattempted commands.
