@@ -18,6 +18,7 @@ import (
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store"
@@ -68,6 +69,26 @@ func Open(root string) (*Store, error) {
 	return &Store{root: st}, nil
 }
 
+// OpenDevice opens the runtime cache for one inventory device in an environment.
+func OpenDevice(environmentCache string, d device.Device) (*Store, error) {
+	root, err := deviceRoot(environmentCache, d)
+	if err != nil {
+		return nil, err
+	}
+	return Open(root)
+}
+
+func deviceRoot(environmentCache string, d device.Device) (string, error) {
+	d = d.Normalize()
+	if err := d.Validate(); err != nil {
+		return "", err
+	}
+	if environmentCache == "" || d.Platform == "" {
+		return "", errors.New("snapshot: environment cache and platform required")
+	}
+	return filepath.Join(environmentCache, "runtime", store.DeviceKey(d, d.Labels["view"])), nil
+}
+
 // Root returns the absolute root directory.
 func (s *Store) Root() string { return s.root.Root() }
 
@@ -86,6 +107,26 @@ func List(root string) ([]string, error) {
 		out[i] = filepath.Join(root, h.String())
 	}
 	return out, nil
+}
+
+// ReadAll reads an exported snapshot without creating a cache or lock files.
+func ReadAll(ctx context.Context, root string) ([]capture.Capture, error) {
+	dirs, err := List(root)
+	if err != nil {
+		return nil, err
+	}
+	captures := make([]capture.Capture, 0, len(dirs))
+	for _, dir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		c, err := ReadDir(ctx, dir)
+		if err != nil {
+			return nil, err
+		}
+		captures = append(captures, c)
+	}
+	return captures, nil
 }
 
 func hosts(root string, includeBackup bool) ([]netip.Addr, error) {
@@ -115,7 +156,11 @@ func (s *Store) Load(ctx context.Context, host netip.Addr) (c capture.Capture, o
 		return capture.Capture{}, false, err
 	}
 	defer lock.Close()
-	c, err = ReadDir(ctx, dir)
+	return loadStored(ctx, dir, host)
+}
+
+func loadStored(ctx context.Context, dir string, host netip.Addr) (capture.Capture, bool, error) {
+	c, err := ReadDir(ctx, dir)
 	if err != nil {
 		var pathErr *fs.PathError
 		if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == dir {
@@ -236,32 +281,58 @@ func (s *Store) Prune(now time.Time) (int, error) {
 
 // ImportResult counts an import.
 type ImportResult struct {
-	Devices int `json:"devices"`
-	Updated int `json:"updated"`
+	Devices int          `json:"devices"`
+	Updated int          `json:"updated"`
+	Skipped []netip.Addr `json:"skipped,omitempty"`
 }
 
 // Import merges every capture found under src (read-only) into the store
 // when it holds a newer output for at least one command.
 func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
-	var r ImportResult
-	abs, err := filepath.Abs(src)
+	return importFlat(ctx, s.Root(), src, false)
+}
+
+// PreviewImport reports the changes an import would make without opening a writer.
+func PreviewImport(ctx context.Context, dst, src string) (ImportResult, error) {
+	return importFlat(ctx, dst, src, true)
+}
+
+func importFlat(ctx context.Context, dst, src string, preview bool) (ImportResult, error) {
+	from, err := filepath.Abs(src)
 	if err != nil {
-		return r, fmt.Errorf("snapshot: %w", err)
+		return ImportResult{}, err
 	}
-	if abs == s.Root() {
-		return r, nil
+	to, err := filepath.Abs(dst)
+	if err != nil || from == to {
+		return ImportResult{}, err
 	}
-	hs, err := hosts(abs, false)
+	return importSnapshots(ctx, src, preview, func(netip.Addr) (string, bool, error) { return to, true, nil })
+}
+
+func importSnapshots(ctx context.Context, src string, preview bool, destination func(netip.Addr) (string, bool, error)) (ImportResult, error) {
+	var r ImportResult
+	hs, err := hosts(src, false)
 	if err != nil {
 		return r, err
 	}
 	for _, h := range hs {
-		fresh, err := ReadDir(ctx, filepath.Join(abs, h.String()))
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
+		dst, ok, err := destination(h)
+		if err != nil {
+			return r, err
+		}
+		if !ok {
+			r.Skipped = append(r.Skipped, h)
+			continue
+		}
+		fresh, err := ReadDir(ctx, filepath.Join(src, h.String()))
 		if err != nil {
 			return r, err
 		}
 		r.Devices++
-		_, updated, err := s.merge(ctx, fresh, true)
+		updated, err := importCapture(ctx, dst, fresh, preview)
 		if err != nil {
 			return r, err
 		}
@@ -270,6 +341,22 @@ func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
 		}
 	}
 	return r, nil
+}
+
+func importCapture(ctx context.Context, dst string, fresh capture.Capture, preview bool) (bool, error) {
+	if preview {
+		old, found, err := loadStored(ctx, filepath.Join(dst, fresh.Host.String()), fresh.Host)
+		if err != nil {
+			return false, err
+		}
+		return !found || newer(old, fresh) || restoreMetadata(&old, fresh), nil
+	}
+	st, err := Open(dst)
+	if err != nil {
+		return false, err
+	}
+	_, updated, err := st.merge(ctx, fresh, true)
+	return updated, err
 }
 
 func newer(old, fresh capture.Capture) bool {

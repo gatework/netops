@@ -104,6 +104,13 @@ func TestCollectAndRefresh(t *testing.T) {
 	if !res.Freshness[0].Refreshed || len(res.Rounds) != 1 {
 		t.Errorf("stale devices not refreshed: %+v", res.Freshness)
 	}
+	policy.Mode = cache.ModeLive
+	devs["sw1"].Unreachable = true
+	res, err = ops.Refresh(t.Context(), ops.RefreshRequest{Devices: devices(2), Dimensions: []evidence.Dimension{"clients"}, Probes: probes, Dialer: dialer, Snapshots: snaps, Policy: policy, Now: clock})
+	if err == nil || len(res.Captures) != 1 || res.Captures[0].Host != devices(2)[1].Mgmt || res.Freshness[0].Failure == "" {
+		t.Fatalf("live data includes cached evidence or lost failure: %+v, %v", res, err)
+	}
+
 }
 
 func TestBackupCompareCompliance(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"go.yaml.in/yaml/v3"
 
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/store/disk"
 )
 
 // ErrInvalid reports an invalid inventory file or source configuration.
@@ -73,6 +74,25 @@ func Load(ctx context.Context, sources ...Source) (*device.Inventory, []Report, 
 type File struct {
 	Defaults device.Device   `yaml:"defaults"`
 	Devices  []device.Device `yaml:"devices"`
+}
+
+// ReadFile loads a static inventory and rejects ambiguous device identities.
+func ReadFile(ctx context.Context, path string) (*device.Inventory, error) {
+	const maxInventoryBytes = 1 << 20
+	body, _, err := disk.ReadFile(ctx, path, maxInventoryBytes)
+	if err != nil {
+		return nil, fmt.Errorf("inventory %q: %w", path, err)
+	}
+	ds, err := DecodeFile(body)
+	if err != nil {
+		return nil, fmt.Errorf("inventory %q: %w", path, err)
+	}
+	inv, report := device.New(ds)
+	if len(report.Rejected) > 0 {
+		r := report.Rejected[0]
+		return nil, fmt.Errorf("%w: %s: devices[%d]: %s (%s)", ErrInvalid, path, r.Index, r.Reason, r.ID)
+	}
+	return inv, nil
 }
 
 // DecodeFile parses a static inventory strictly and applies the defaults

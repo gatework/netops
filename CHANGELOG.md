@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+- 设备探测接口由 `Command(device, dimension)` 迁移为 `ProbeCommands(device, dimensions) []string`。一个维度可依赖多条命令，新鲜度取所需命令中最早的采集时间。
+- `bootstrap.Env.ReadEnvironment` 解析共享环境。配置归档和运行时快照按设备身份、管理地址、平台与视图隔离，`snapshot.Fleet` 支持按清单查询和导入预演。
+- 实时刷新仅返回本次采集的输出，并传递失败原因。自动刷新可在配置读取失败时返回带失败原因的历史配置。
+
 ## [0.12.0] - 2026-12-01
 
 - `store/backup.Directory.Records` 保留清单中每个目标的状态和原因，按 schema 2 备份回执核对来源，读取时验证配置字节数与 SHA-256。重复地址或复用文件名的记录均标记冲突。

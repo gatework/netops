@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/device"
@@ -65,4 +68,27 @@ func ExampleDecodeFile() {
 	ds, _ := inventory.DecodeFile([]byte("defaults: {platform: cisco_nxos}\ndevices:\n  - {name: leaf1, mgmt: 192.0.2.11, role: leaf}\n"))
 	fmt.Println(ds[0].Name, ds[0].Mgmt, ds[0].Platform, ds[0].Role)
 	// Output: leaf1 192.0.2.11 cisco_nxos leaf
+}
+
+func TestReadFileRequiresUniqueIdentity(t *testing.T) {
+	for _, tc := range []struct{ name, second, reason string }{
+		{"duplicate address", "{id: other, mgmt: 192.0.2.1}", "duplicate_address"},
+		{"duplicate id", "{id: ac1, mgmt: 192.0.2.2}", "duplicate_id"},
+		{"distinct devices", "{id: other, mgmt: 192.0.2.2}", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "inventory.yml")
+			if err := os.WriteFile(path, []byte("devices:\n  - {id: ac1, mgmt: 192.0.2.1}\n  - "+tc.second+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			inv, err := inventory.ReadFile(t.Context(), path)
+			if tc.reason != "" {
+				if inv != nil || !errors.Is(err, inventory.ErrInvalid) || !strings.Contains(err.Error(), tc.reason) {
+					t.Fatalf("inventory=%v err=%v", inv, err)
+				}
+			} else if err != nil || inv.Len() != 2 {
+				t.Fatalf("inventory=%v err=%v", inv, err)
+			}
+		})
+	}
 }

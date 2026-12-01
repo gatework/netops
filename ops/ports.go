@@ -3,7 +3,6 @@ package ops
 import (
 	"context"
 	"net/netip"
-	"slices"
 	"time"
 
 	"github.com/gatework/netops/cache"
@@ -60,42 +59,56 @@ type Archive interface {
 	Put(ctx context.Context, b config.Backup) (config.Archived, error)
 }
 
-// Probes maps a dimension to the command that collects it on a device.
+// Probes maps a dimension to the ordered commands that collect it on a device.
 type Probes interface {
-	Command(d device.Device, dim evidence.Dimension) (string, bool)
+	ProbeCommands(d device.Device, dims []evidence.Dimension) []string
 }
 
 // ProbeTable is a platform-independent Probes.
 type ProbeTable map[evidence.Dimension]string
 
-// Command returns the command of dim.
-func (t ProbeTable) Command(_ device.Device, dim evidence.Dimension) (string, bool) {
-	c, ok := t[dim]
-	return c, ok
-}
-
-// Commands returns the distinct commands of dims for d, in dims order.
-func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
+// ProbeCommands returns the configured commands in dimension order.
+func (t ProbeTable) ProbeCommands(_ device.Device, dims []evidence.Dimension) []string {
 	var out []string
 	for _, dim := range dims {
-		if c, ok := p.Command(d, dim); ok && !slices.Contains(out, c) {
+		if c := t[dim]; c != "" {
 			out = append(out, c)
 		}
 	}
 	return out
 }
 
-// Recorded returns when each dimension of c was last answered
-// successfully.
+// Commands returns the distinct commands of dims for d, in dims order.
+func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, c := range p.ProbeCommands(d, dims) {
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// Recorded returns the oldest required answer per dimension. Dimensions
+// missing a successful timestamped answer are omitted.
 func Recorded(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension) map[evidence.Dimension]time.Time {
 	out := map[evidence.Dimension]time.Time{}
 	for _, dim := range dims {
-		cmd, ok := p.Command(d, dim)
-		if !ok {
-			continue
+		var oldest time.Time
+		for _, cmd := range p.ProbeCommands(d, []evidence.Dimension{dim}) {
+			o, ok := c.Answer(cmd)
+			if !ok || o.RecordedAt.IsZero() {
+				oldest = time.Time{}
+				break
+			}
+			if oldest.IsZero() || o.RecordedAt.Before(oldest) {
+				oldest = o.RecordedAt
+			}
 		}
-		if o, ok := c.Answer(cmd); ok && !o.RecordedAt.IsZero() {
-			out[dim] = o.RecordedAt
+		if !oldest.IsZero() {
+			out[dim] = oldest
 		}
 	}
 	return out

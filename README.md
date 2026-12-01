@@ -54,3 +54,30 @@ rep, err := ops.Deploy(ctx, ops.DeployRequest[Model]{
 ## 文档
 
 [docs/design.md](docs/design.md) · [docs/adr/0001-netops-kernel.md](docs/adr/0001-netops-kernel.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGELOG.md](CHANGELOG.md)
+
+## 多个工具共用设备环境
+
+将网络环境保存为 `~/.gatework/environments/lab.yml`。清单、凭据文件和 SSH 主机密钥文件的相对路径均从这个目录解析。
+
+```yaml
+inventory: lab-inventory.yml
+env_file: lab.env
+config_ttl: 24h
+ssh:
+  known_hosts: lab-known-hosts
+  port: 22
+  login_timeout: 30s
+  command_timeout: 2m
+```
+
+在 `lab-inventory.yml` 中为每台设备指定稳定的 ID、管理地址和连接平台。重复的 ID 或地址会使清单加载失败。
+
+```yaml
+devices:
+  - {id: leaf1, mgmt: 192.0.2.11, platform: cisco_nxos, site: lab}
+  - {id: ac1, mgmt: 192.0.2.12, platform: h3c_wireless, site: lab}
+```
+
+支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。配置归档和运行时缓存默认写入 `~/.local/share/gatework/cache/lab/`；可用 `GATEWORK_CACHE_DIR` 设置各环境的共同父目录。
+
+例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。`wireless cache import DIR --environment lab --offline --dry-run` 可以在写入前查看旧快照的导入范围。

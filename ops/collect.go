@@ -42,6 +42,10 @@ type CollectRequest struct {
 // the capture into the store (a partial capture is kept) and records the
 // refresh status. Each result's value is the merged capture.
 func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Capture], error) {
+	return collect(ctx, r, false)
+}
+
+func collect(ctx context.Context, r CollectRequest, freshOnly bool) (batch.Report[capture.Capture], error) {
 	if r.Dialer == nil || r.Snapshots == nil || r.Probes == nil {
 		return batch.Report[capture.Capture]{}, fmt.Errorf("ops: collect: missing dependency")
 	}
@@ -49,7 +53,7 @@ func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Captur
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[capture.Capture]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
 		Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
-			return collectOne(ctx, r, d, now)
+			return collectOne(ctx, r, d, now, freshOnly)
 		},
 	}))
 	for _, res := range rep.Results {
@@ -64,7 +68,7 @@ func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Captur
 	return rep, nil
 }
 
-func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func() time.Time) (capture.Capture, error) {
+func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func() time.Time, freshOnly bool) (capture.Capture, error) {
 	started := now().UTC()
 	commands := Commands(r.Probes, d, r.Dimensions)
 	fresh := capture.Capture{Host: d.Mgmt}
@@ -74,21 +78,36 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		return err
 	})
 	err := errors.Join(opErr, closeErr)
-	st, _, _ := r.Snapshots.Status(ctx, d.Mgmt)
-	statusErr := r.Snapshots.SetStatus(context.WithoutCancel(ctx), d.Mgmt, st.Attempted(started, opErr))
-	if fresh.Empty() {
-		return capture.Capture{Host: d.Mgmt}, errors.Join(err, statusErr)
+	if err == nil {
+		for _, cmd := range commands {
+			o, ok := fresh.Output(cmd)
+			if !ok {
+				err = failure.New(failure.CodeIncomplete, "ops: missing command")
+				break
+			}
+			if !o.OK() {
+				err = failure.New(o.Failure, "ops: failed command")
+				break
+			}
+		}
 	}
-	fresh.Host = d.Mgmt
-	var hookErr error
-	if r.OnCapture != nil {
-		hookErr = r.OnCapture(ctx, d, fresh)
+	st, _, readErr := r.Snapshots.Status(ctx, d.Mgmt)
+	merged := fresh
+	var hookErr, saveErr error
+	if !fresh.Empty() {
+		fresh.Host = d.Mgmt
+		if r.OnCapture != nil {
+			hookErr = r.OnCapture(ctx, d, fresh)
+		}
+		merged, saveErr = r.Snapshots.Merge(context.WithoutCancel(ctx), fresh)
 	}
-	merged, saveErr := r.Snapshots.Merge(context.WithoutCancel(ctx), fresh)
-	if saveErr != nil {
+	err = errors.Join(err, saveErr, hookErr, readErr)
+	statusErr := r.Snapshots.SetStatus(context.WithoutCancel(ctx), d.Mgmt, st.Attempted(started, err))
+	if freshOnly || saveErr != nil {
 		merged = fresh
 	}
-	return merged, errors.Join(err, saveErr, statusErr, hookErr)
+	merged.Host = d.Mgmt
+	return merged, errors.Join(err, statusErr)
 }
 
 // RefreshRequest returns captures fresh enough for a query, collecting
@@ -130,6 +149,9 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		return Refreshed{}, err
 	}
 	now := clock(r.Now)
+	if r.Policy.Mode == cache.ModeLive {
+		return r.live(ctx, now)
+	}
 	devices := slices.Clone(r.Devices)
 	slices.SortFunc(devices, device.Compare)
 	entries, decisions, err := r.decide(ctx, devices, now())
@@ -176,7 +198,7 @@ func (r RefreshRequest) decide(ctx context.Context, devices []device.Device, now
 	entries := make([]cache.Entry, len(devices))
 	decisions := make([]cache.Decision, len(devices))
 	for i, d := range devices {
-		e := cache.Entry{Device: d, CanConnect: r.Dialer != nil && r.Dialer.CanConnect(ctx, d)}
+		e := cache.Entry{Device: d, CanConnect: false}
 		c, ok, err := r.Snapshots.Load(ctx, d.Mgmt)
 		if err != nil {
 			return nil, nil, fmt.Errorf("ops: refresh: load %s: %w", d.ID, err)
@@ -187,7 +209,33 @@ func (r RefreshRequest) decide(ctx context.Context, devices []device.Device, now
 		if st, has, _ := r.Snapshots.Status(ctx, d.Mgmt); has {
 			e.Status = st
 		}
+		if r.Policy.Mode != cache.ModeOffline && len(r.Policy.Stale(now, e.Recorded, r.Dimensions)) > 0 && r.Dialer != nil {
+			e.CanConnect = r.Dialer.CanConnect(ctx, d)
+		}
 		entries[i], decisions[i] = e, r.Policy.Decide(now, e, r.Dimensions)
 	}
 	return entries, decisions, nil
+}
+
+// live reports only this invocation's outputs, including partial captures.
+func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refreshed, error) {
+	if r.Dialer == nil {
+		return Refreshed{}, failure.New(failure.CodeNoCreds, "ops: live")
+	}
+	rep, err := collect(ctx, CollectRequest{Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
+	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
+	for _, item := range rep.Results {
+		c := item.Value
+		if !c.Empty() {
+			out.Captures = append(out.Captures, c)
+		}
+		entry := cache.Entry{Device: item.Device, Recorded: Recorded(r.Probes, item.Device, c, r.Dimensions)}
+		fr := r.Policy.Fresh(now(), entry, r.Dimensions, cache.Decision{}, item.State == batch.StateSucceeded)
+		if item.Err != nil {
+			fr.Failure = failure.Primary(item.Err)
+			err = errors.Join(err, item.Err)
+		}
+		out.Freshness = append(out.Freshness, fr)
+	}
+	return out, err
 }
