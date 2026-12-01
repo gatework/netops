@@ -307,4 +307,10 @@ func TestRefreshRequiresKnownInventoryIdentity(t *testing.T) {
 			}
 		}
 	}
+	req.Devices = ds[:1]
+	req.Policy.Mode = cache.ModeOffline
+	result, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(result.Captures) != 0 || len(result.Receipts) != 1 || result.Receipts[0].Failure != failure.CodeDrifted {
+		t.Fatalf("mismatched offline capture: %+v, %v", result, err)
+	}
 }

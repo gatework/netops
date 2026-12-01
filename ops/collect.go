@@ -461,7 +461,13 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 		e.readErr = errors.Join(e.readErr, storageError(err))
 		return e
 	}
-	if r.Policy.Mode != cache.ModeOffline && c.DeviceKey != key && (r.RequireIdentity || c.DeviceKey != "" || otherDevice) {
+	if c.DeviceKey != "" && c.DeviceKey != key {
+		if r.Policy.Mode == cache.ModeOffline {
+			e.readErr = errors.Join(e.readErr, failure.New(failure.CodeDrifted, "ops: stored observation identity"))
+		}
+		return e
+	}
+	if c.DeviceKey == "" && r.Policy.Mode != cache.ModeOffline && (r.RequireIdentity || otherDevice) {
 		return e
 	}
 	e.capture = c

@@ -289,6 +289,7 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C]) Outcome
 	opErr, closeErr := r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
 		return r.session(ctx, s, p, journal, &o)
 	})
+	persist := false
 	if o.Record.Status == "" {
 		// The session never reached apply: record the failure durably.
 		o.Record = apply.Record{
@@ -299,16 +300,15 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C]) Outcome
 		if pd, err := p.Digest(); err == nil {
 			o.Record.Identity.PlanDigest = pd
 		}
-		if opErr != nil || closeErr != nil {
-			if err := persistFinal(ctx, journal, &o.Record); err != nil {
-				o.Codes = append(o.Codes, failure.CodeStorage)
-			}
-		}
+		persist = opErr != nil || closeErr != nil
 	} else if opErr != nil && o.Record.Status.Success() && len(o.Codes) == 0 {
 		o.Codes = append(o.Codes, failure.Primary(opErr))
 	}
 	if rec, changed := apply.Settle(o.Record, closeErr); changed {
 		o.Record = rec
+		persist = true
+	}
+	if persist {
 		if err := persistFinal(ctx, journal, &o.Record); err != nil {
 			o.Codes = append(o.Codes, failure.CodeStorage)
 		}
