@@ -106,6 +106,49 @@ func TestCollectAndRefresh(t *testing.T) {
 	}
 }
 
+func TestRefreshReportsOnlyScheduledDevices(t *testing.T) {
+	t.Parallel()
+	dialer, _ := lab(3, "hostname simulated")
+	targets := devices(3)
+	snaps, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// sw1 is fresh, sw2 needs config and sw3 needs both dimensions.
+	for i, cmds := range [][]string{{"show clients", fake.ShowConfig}, {"show clients"}} {
+		c := capture.Capture{Host: targets[i].Mgmt}
+		for _, cmd := range cmds {
+			c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: "fixture", RecordedAt: t0})
+		}
+		if err := snaps.Save(t.Context(), c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var plans []int
+	var started []string
+	req := ops.RefreshRequest{
+		Devices: targets, Dimensions: []evidence.Dimension{"clients", "config"}, Probes: probes,
+		Dialer: dialer, Snapshots: snaps, Now: func() time.Time { return t0 },
+		Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour},
+		OnPlan: func(n int) { plans = append(plans, n) },
+		Events: batch.Events[capture.Capture]{Started: func(d device.Device) {
+			if len(plans) != 1 {
+				t.Errorf("device started before plan: %s", d.ID)
+			}
+			started = append(started, d.ID)
+		}},
+	}
+	result, err := ops.Refresh(t.Context(), req)
+	slices.Sort(started)
+	if err != nil || len(result.Rounds) != 2 || !slices.Equal(plans, []int{2}) || !slices.Equal(started, []string{"sw2", "sw3"}) {
+		t.Fatalf("rounds %d, plans %v, starts %v, error %v", len(result.Rounds), plans, started, err)
+	}
+	plans, started = nil, nil
+	if _, err := ops.Refresh(t.Context(), req); err != nil || len(plans) != 0 || len(started) != 0 {
+		t.Errorf("fresh cache: plans %v, starts %v, error %v", plans, started, err)
+	}
+}
+
 func TestBackupCompareCompliance(t *testing.T) {
 	t.Parallel()
 	dialer, devs := lab(2, "hostname sw1", "snmp-server community s3cret RO", "telnet server enable")
@@ -373,5 +416,75 @@ func TestBackupPrefersConfigReader(t *testing.T) {
 	rep, _ = ops.Backup(t.Context(), req(&configDialer{err: failure.New(failure.CodeIncomplete, "x").Because("config_truncated")}, a))
 	if len(rep.Results) != 1 || failure.Primary(rep.Results[0].Err) != failure.CodeIncomplete {
 		t.Fatalf("truncated: %+v", rep)
+	}
+}
+
+func TestCurrentRejectedCommandCannotReuseHistoricalAnswer(t *testing.T) {
+	t.Parallel()
+	dialer, _ := lab(1)
+	d := devices(1)[0]
+	snaps, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	history := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show absent", Raw: "historical", RecordedAt: t0.Add(-time.Hour)}}}
+	if err := snaps.Save(t.Context(), history); err != nil {
+		t.Fatal(err)
+	}
+	res, err := ops.Refresh(t.Context(), ops.RefreshRequest{
+		Devices: []device.Device{d}, Dimensions: []evidence.Dimension{"clients", "absent"}, Probes: ops.ProbeTable{"clients": "show clients", "absent": "show absent"},
+		Dialer: dialer, Snapshots: snaps, Policy: cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Minute}, Now: func() time.Time { return t0 },
+	})
+	if err != nil || len(res.Captures) != 1 {
+		t.Fatalf("refresh %v, captures %d", err, len(res.Captures))
+	}
+	if _, ok := res.Captures[0].Answer("show absent"); ok || res.Freshness[0].Refreshed || res.Freshness[0].Failure != failure.CodeRejected {
+		t.Fatalf("rejected command counted as current success: %+v", res.Freshness)
+	}
+	if _, ok := res.Captures[0].Answer("show clients"); !ok {
+		t.Error("lost partial evidence")
+	}
+	st, _, _ := snaps.Status(t.Context(), d.Mgmt)
+	if !st.LastSuccess.IsZero() {
+		t.Error("failed batch advanced last success")
+	}
+	c, _, _ := snaps.Load(t.Context(), d.Mgmt)
+	if prev, ok := c.Answer("show absent"); !ok || prev.Raw != "historical" {
+		t.Error("lost historical answer")
+	}
+}
+
+func TestReuseRequiresEveryCommandAndEligibleDimension(t *testing.T) {
+	t.Parallel()
+	dialer, _ := lab(1, "hostname lab")
+	target := devices(1)
+	snaps, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := ops.CommandSet{"devices": {"show clients", fake.ShowConfig}, "config": {fake.ShowConfig}}
+	req := ops.RefreshRequest{Devices: target, Dimensions: []evidence.Dimension{"devices", "config"}, Probes: plan,
+		Dialer: dialer, Snapshots: snaps, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour}, Now: func() time.Time { return t0 }}
+	for i := range 3 {
+		if i == 2 {
+			req.Eligible = func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error) {
+				return map[evidence.Dimension]bool{"config": true}, nil
+			}
+		}
+		res, err := ops.Refresh(t.Context(), req)
+		if err != nil || len(res.Receipts) != 1 {
+			t.Fatalf("round %d: %v", i, err)
+		}
+		want := cache.SourceCollected
+		if i == 1 {
+			want = cache.SourceReused
+		}
+		receipt := res.Receipts[0]
+		if !receipt.Stored || len(receipt.Dimensions[0].Commands) != 2 || receipt.Dimensions[0].Source != want || !receipt.Dimensions[0].Status.Complete() {
+			t.Fatalf("round %d: %+v", i, receipt)
+		}
+	}
+	if opens := dialer.Opens(); opens != 2 {
+		t.Fatalf("expected 2 actual sessions, got %d", opens)
 	}
 }

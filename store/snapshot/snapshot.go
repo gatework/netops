@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -180,21 +181,81 @@ func (s *Store) Lock(ctx context.Context, host netip.Addr) (io.Closer, error) {
 // recorded or the record is unreadable (a damaged status only loses
 // back-off, so it is not an error).
 func (s *Store) Status(ctx context.Context, host netip.Addr) (st cache.Status, ok bool, err error) {
-	var out cache.Status
-	err = s.root.ReadJSON(ctx, statusDir+"/"+host.String()+".json", 64<<10, &out)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
+	return ReadStatus(ctx, s.root.Root(), host)
+}
+
+// ReadStatus reads the receipt in an existing snapshot directory without creating it.
+// Missing or invalid metadata is treated as absent, as it is in Store.Status.
+func ReadStatus(ctx context.Context, root string, host netip.Addr) (cache.Status, bool, error) {
+	if !host.IsValid() || host.Zone() != "" {
 		return cache.Status{}, false, nil
-	case err != nil:
-		return cache.Status{}, false, nil //nolint:nilerr // see doc: a damaged status is treated as absent
+	}
+	body, _, err := disk.ReadFile(ctx, filepath.Join(root, statusDir, host.Unmap().String()+".json"), maxSidecar)
+	if ctx.Err() != nil {
+		return cache.Status{}, false, ctx.Err()
+	}
+	var out cache.Status
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err != nil || decoder.Decode(&out) != nil {
+		return cache.Status{}, false, nil //nolint:nilerr // invalid history is treated as absent
+	}
+	if out.Receipt != nil && out.Receipt.Device.Mgmt.Unmap() != host.Unmap() {
+		return cache.Status{}, false, nil
 	}
 	return out, true, nil
 }
 
 // SetStatus records the refresh status of host.
 func (s *Store) SetStatus(ctx context.Context, host netip.Addr, st cache.Status) error {
-	_, err := s.root.WriteJSON(ctx, statusDir+"/"+host.String()+".json", st)
+	lock, err := s.root.Lock(ctx, "status/"+host.String(), lockWait)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	prev, ok, err := s.Status(ctx, host)
+	if err != nil {
+		return err
+	}
+	if ok {
+		// A slower, older attempt cannot replace a newer failure or success.
+		lastSuccess := st.LastSuccess
+		if prev.LastSuccess.After(lastSuccess) {
+			lastSuccess = prev.LastSuccess
+		}
+		if prev.LastAttempt.After(st.LastAttempt) {
+			st = prev
+		}
+		st.LastSuccess = lastSuccess
+	}
+	_, err = s.root.WriteJSON(ctx, statusDir+"/"+host.String()+".json", st)
 	return err
+}
+
+// StatusHosts includes devices that failed before producing any command output.
+func (s *Store) StatusHosts() ([]netip.Addr, error) {
+	hosts, err := s.Hosts()
+	if err != nil {
+		return nil, err
+	}
+	files, err := os.ReadDir(filepath.Join(s.Root(), statusDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return hosts, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if f.Type().IsRegular() {
+			name, ok := strings.CutSuffix(f.Name(), ".json")
+			a, err := netip.ParseAddr(name)
+			if ok && err == nil {
+				hosts = append(hosts, a)
+			}
+		}
+	}
+	slices.SortFunc(hosts, netip.Addr.Compare)
+	return slices.Compact(hosts), nil
 }
 
 // Prune removes staging and backup directories older than ten minutes,

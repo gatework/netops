@@ -1,0 +1,82 @@
+package cache
+
+import (
+	"time"
+
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+)
+
+// Source identifies the evidence actually used for a query.
+type Source string
+
+// Evidence sources in collection receipts.
+const (
+	SourceCollected   Source = "collected" // observed during this request
+	SourceReused      Source = "reused"    // verified within an explicit age limit
+	SourceStored      Source = "stored"    // a query of stored observations
+	SourceUnavailable Source = "unavailable"
+)
+
+// CommandReceipt contains metadata only. Device responses stay in the private store.
+type CommandReceipt struct {
+	Source     Source       `json:"source"`
+	Command    string       `json:"command"`
+	ObservedAt time.Time    `json:"observed_at,omitzero"`
+	Failure    failure.Code `json:"failure,omitempty"`
+}
+
+// DimensionReceipt records command coverage independently for each dimension.
+type DimensionReceipt struct {
+	Dimension  evidence.Dimension `json:"dimension"`
+	Status     evidence.Status    `json:"status"`
+	Source     Source             `json:"source"`
+	ObservedAt time.Time          `json:"observed_at,omitzero"`
+	Commands   []CommandReceipt   `json:"commands,omitempty"`
+}
+
+// Receipt reports the evidence and persistence outcome for one selected device.
+type Receipt struct {
+	Device     device.Device      `json:"device"`
+	Source     Source             `json:"source"`
+	Stored     bool               `json:"stored"`
+	Failure    failure.Code       `json:"failure,omitempty"`
+	Dimensions []DimensionReceipt `json:"dimensions"`
+}
+
+// ApplyAttempt marks shared commands as collected even when a fresh dimension
+// reused one of them from a neighboring dimension's probe.
+func (r *Receipt) ApplyAttempt(current Receipt) {
+	commands := map[string]CommandReceipt{}
+	for _, dim := range current.Dimensions {
+		for _, cmd := range dim.Commands {
+			commands[cmd.Command] = cmd
+		}
+	}
+	for i, dim := range r.Dimensions {
+		seen := 0
+		for j, cmd := range dim.Commands {
+			if actual, ok := commands[cmd.Command]; ok {
+				dim.Commands[j] = actual
+				seen++
+			}
+		}
+		if seen > 0 {
+			r.Dimensions[i].Source = current.Source
+		}
+	}
+	for _, dim := range current.Dimensions {
+		r.replace(dim)
+	}
+}
+
+// replace gives a current observation priority over the stored dimension.
+func (r *Receipt) replace(observed DimensionReceipt) {
+	for i, dim := range r.Dimensions {
+		if dim.Dimension == observed.Dimension {
+			r.Dimensions[i] = observed
+			return
+		}
+	}
+}

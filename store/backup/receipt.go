@@ -12,11 +12,21 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 )
 
+const (
+	timeObservation = "observation"
+	timeBatch       = "batch_generated"
+	timeFile        = "file_mtime"
+)
+
 type receipt struct {
+	Source             cache.Source
+	Format             string
+	timeBasis          string
 	Host, Name, Vendor string
 	Status, Path       string
 	Bytes              *int64
@@ -101,7 +111,7 @@ func (rs receipts) record(root string, e Entry) Record {
 	default:
 		r.Status = StatusAvailable
 		if r.Digest == "" {
-			r.Bytes, r.CapturedAt = info.Size(), info.ModTime()
+			r.Bytes, r.CapturedAt, r.TimeBasis = info.Size(), info.ModTime(), timeFile
 		}
 	}
 	return r
@@ -118,9 +128,14 @@ func (rs receipts) match(e Entry) Record {
 	case (e.Name != "" && e.Name != row.Name) || (e.Vendor != "" && e.Vendor != row.Vendor):
 		r.Status, r.Reason = StatusConflict, "receipt_identity"
 	default:
-		r.CapturedAt, _ = time.Parse(time.RFC3339Nano, row.FinishedAt)
+		r.Source, r.Format = row.Source, row.Format
 		switch row.Status {
 		case "backed_up":
+			r.CapturedAt, _ = time.Parse(time.RFC3339Nano, row.FinishedAt)
+			r.TimeBasis = row.timeBasis
+			if r.TimeBasis == "" {
+				r.TimeBasis = timeObservation
+			}
 			if !matchesFile(row.Path, e.File) || row.Bytes == nil || *row.Bytes < 0 ||
 				!evidence.Digest(row.Digest).Valid() || r.CapturedAt.IsZero() || row.ErrorCode != "" {
 				r.Status, r.Reason = StatusInvalid, "invalid_receipt"

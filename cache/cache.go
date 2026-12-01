@@ -62,6 +62,7 @@ func (p Policy) TTLOf(dim evidence.Dimension) time.Duration {
 
 // Status is the refresh history of one device.
 type Status struct {
+	Receipt     *Receipt     `json:"receipt,omitempty"`
 	LastAttempt time.Time    `json:"last_attempt"`
 	LastSuccess time.Time    `json:"last_success,omitzero"`
 	Failure     failure.Code `json:"failure,omitempty"`
@@ -137,7 +138,7 @@ func (p Policy) Stale(now time.Time, recorded map[evidence.Dimension]time.Time, 
 	var out []evidence.Dimension
 	for _, dim := range wanted {
 		at, ok := recorded[dim]
-		if !ok || at.IsZero() || now.Sub(at) > p.TTLOf(dim) {
+		if !ok || at.IsZero() || at.After(now) || now.Sub(at) > p.TTLOf(dim) {
 			out = append(out, dim)
 		}
 	}
@@ -187,6 +188,7 @@ func key(dims []evidence.Dimension) string {
 
 // Freshness reports the age of the evidence a query used for one device.
 type Freshness struct {
+	Receipt   *Receipt             `json:"receipt,omitempty"`
 	Device    device.Device        `json:"device"`
 	Oldest    time.Time            `json:"oldest,omitzero"`
 	Stale     []evidence.Dimension `json:"stale,omitempty"`

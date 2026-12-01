@@ -121,6 +121,18 @@ func (e Env) DataDir() string {
 	return filepath.Join(e.Home, filepath.FromSlash(DataHome), e.App)
 }
 
+// CollectionDir returns DataDir unless GATEWORK_COLLECTIONS_DIR specifies
+// a different parent for every tool's collections.
+func (e Env) CollectionDir() string {
+	if e.App == "" {
+		return ""
+	}
+	if root := e.Environ["GATEWORK_COLLECTIONS_DIR"]; root != "" {
+		return filepath.Join(ResolvePath(root, ".", e.Home), e.App)
+	}
+	return e.DataDir()
+}
+
 // LeaseArea is the SharedDir every tool keeps device leases in, so that a
 // change by one tool excludes changes by the others.
 const LeaseArea = "leases"
