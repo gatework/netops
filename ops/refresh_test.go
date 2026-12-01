@@ -3,6 +3,7 @@ package ops_test
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -19,6 +20,37 @@ import (
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/snapshot"
 )
+
+func TestCollectionRejectsDuplicateManagementAddressesBeforePlanning(t *testing.T) {
+	store, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := devices(2)
+	targets[1].Mgmt = netip.AddrFrom16(targets[0].Mgmt.As16())
+	dialer, _ := lab(2)
+	r := ops.RefreshRequest{Devices: targets, Probes: probes, Snapshots: store, Dialer: dialer, Workers: 1,
+		Policy: cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Hour}, OnPlan: func(int) { t.Error("invalid plan was published") }}
+	if _, err := ops.Collect(t.Context(), ops.CollectRequest{Devices: targets, Probes: probes, Snapshots: store, Dialer: dialer}); !errors.Is(err, batch.ErrInvalid) {
+		t.Errorf("Collect: %v", err)
+	}
+	for _, mode := range []cache.Mode{cache.ModeLive, cache.ModeAuto, cache.ModeOffline} {
+		r.Policy.Mode = mode
+		if _, err := ops.Refresh(t.Context(), r); !errors.Is(err, batch.ErrInvalid) {
+			t.Errorf("Refresh %s: %v", mode, err)
+		}
+		err := ops.Read(t.Context(), r, func(ops.Refreshed) error {
+			t.Error("ambiguous receipts delivered")
+			return nil
+		})
+		if !errors.Is(err, batch.ErrInvalid) {
+			t.Errorf("Read %s: %v", mode, err)
+		}
+	}
+	if dialer.Opens() != 0 {
+		t.Errorf("opened %d device sessions", dialer.Opens())
+	}
+}
 
 func TestReadPlansOnceAndDeliversEveryTarget(t *testing.T) {
 	t.Parallel()

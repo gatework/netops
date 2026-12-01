@@ -4,6 +4,9 @@
 
 ## [Unreleased]
 
+- `ops.Collect`、`ops.Refresh` 与 `ops.Read` 在读取缓存或连接设备前校验管理地址的唯一性。两个 ID 指向同一地址时返回 `batch.ErrInvalid`。
+- `store/snapshot.ReadLegacyDir` 可读取缺少长度或成功标记的旧导出回执，并核对已声明的失败、字节数与摘要。
+
 - `ops.Backup` 与 `ops.CheckSync` 可直接使用会话的 `ConfigReader`。缺少读取能力和备用命令时，该设备回报 `unsupported`。
 - `ops.Read` 按整个选择集报告一次非空采集计划，分组回传每台设备的结果，取消时保留已完成的观测并为待处理设备给出取消回执。
 - 配置备份的在线复用核对设备 ID、平台、视图、名称和厂商。旧批次仍可离线读取。`backup.Save` 返回文件的实际持久化状态。

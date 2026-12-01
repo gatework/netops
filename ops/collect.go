@@ -47,8 +47,36 @@ type CollectRequest struct {
 // the capture into the store (a partial capture is kept) and records the
 // attempt status. Each result contains the merged snapshot. Receipts describe the current attempt.
 func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Capture], error) {
-
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
+		return batch.Report[capture.Capture]{}, err
+	}
+	r.Devices = devices
 	return collect(ctx, r, false)
+}
+
+// Collection storage and receipts are keyed by management address. Reject
+// ambiguous requests before cache reads, progress notifications or device I/O.
+func collectionTargets(input []device.Device) ([]device.Device, error) {
+	devices := slices.Clone(input)
+	for i := range devices {
+		if err := devices[i].Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", batch.ErrInvalid, err)
+		}
+		devices[i].Mgmt = devices[i].Mgmt.Unmap()
+	}
+	slices.SortFunc(devices, device.Compare)
+	ids := make(map[string]struct{}, len(devices))
+	for i, d := range devices {
+		if _, ok := ids[d.ID]; ok {
+			return nil, fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
+		}
+		if i > 0 && d.Mgmt == devices[i-1].Mgmt {
+			return nil, fmt.Errorf("%w: duplicate management address %s", batch.ErrInvalid, d.Mgmt)
+		}
+		ids[d.ID] = struct{}{}
+	}
+	return devices, nil
 }
 
 func collect(ctx context.Context, r CollectRequest, currentOnly bool) (batch.Report[capture.Capture], error) {
@@ -203,17 +231,9 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 	if width < 1 || width > batch.MaxWorkers || r.Timeout < 0 {
 		return fmt.Errorf("%w: workers %d timeout %s", batch.ErrInvalid, width, r.Timeout)
 	}
-	devices := slices.Clone(r.Devices)
-	slices.SortFunc(devices, device.Compare)
-	seen := make(map[string]struct{}, len(devices))
-	for _, d := range devices {
-		if err := d.Validate(); err != nil {
-			return fmt.Errorf("%w: %w", batch.ErrInvalid, err)
-		}
-		if _, ok := seen[d.ID]; ok {
-			return fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
-		}
-		seen[d.ID] = struct{}{}
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
+		return err
 	}
 	if r.OnPlan != nil && len(devices) > width {
 		r.notifyReadPlan(ctx, devices)
@@ -223,7 +243,7 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 	for group := range slices.Chunk(devices, width) {
 		interrupted := ctx.Err() != nil
 		r.Devices = group
-		out, err := Refresh(ctx, r)
+		out, err := r.refresh(ctx)
 		if !interrupted {
 			result = errors.Join(result, err)
 		}
@@ -272,12 +292,20 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	if err := r.Policy.Validate(); err != nil {
 		return Refreshed{}, err
 	}
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
+		return Refreshed{}, err
+	}
+	r.Devices = devices
+	return r.refresh(ctx)
+}
+
+func (r RefreshRequest) refresh(ctx context.Context) (Refreshed, error) {
 	now := clock(r.Now)
 	if r.Policy.Mode == cache.ModeLive {
 		return r.live(ctx, now)
 	}
-	devices := slices.Clone(r.Devices)
-	slices.SortFunc(devices, device.Compare)
+	devices := r.Devices
 	entries := make([]storedDevice, len(devices))
 	decisions := make([]cache.Decision, len(devices))
 	at := now()
@@ -291,9 +319,6 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	notifyPlan(ctx, r.OnPlan, groups)
 	index := make(map[string]int, len(devices))
 	for i, d := range devices {
-		if _, exists := index[d.ID]; exists {
-			return Refreshed{}, fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
-		}
 		index[d.ID] = i
 	}
 	for _, g := range groups {
