@@ -48,25 +48,7 @@ func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		fleet := snapshot.NewFleet(scope.Profile.CacheDir, scope.Members)
-		result, err := fleet.Import(cmd.Context(), args[0], preview)
-		if err != nil {
-			return err
-		}
-		doc := struct {
-			snapshot.ImportResult
-
-			Environment string `json:"environment"`
-			DryRun      bool   `json:"dry_run"`
-		}{ImportResult: result, Environment: scope.Profile.Name, DryRun: preview}
-		if jsonOutput(cmd) {
-			return cli.WriteCommandResult(cmd, doc, nil)
-		}
-		action := "已更新"
-		if preview {
-			action = "预计更新"
-		}
-		return term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", scope.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped))
+		return scope.Import(cmd, args[0], preview)
 	}}
 	imp.Flags().BoolVar(&preview, "dry-run", false, "仅预览导入结果")
 	status := &cobra.Command{Use: "status", Short: "显示所选设备的缓存覆盖与最近采集状态", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
@@ -74,10 +56,33 @@ func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		return scope.status(cmd)
+		return scope.Status(cmd)
 	}}
 	parent.AddCommand(imp, status)
 	return parent
+}
+
+// Import merges runtime evidence and reports the result using the command's output settings.
+func (scope Scope) Import(cmd *cobra.Command, src string, preview bool) error {
+	fleet := snapshot.NewFleet(scope.Profile.CacheDir, scope.Members)
+	result, err := fleet.Import(cmd.Context(), src, preview)
+	if err != nil {
+		return err
+	}
+	doc := struct {
+		snapshot.ImportResult
+
+		Environment string `json:"environment"`
+		DryRun      bool   `json:"dry_run"`
+	}{ImportResult: result, Environment: scope.Profile.Name, DryRun: preview}
+	if jsonOutput(cmd) {
+		return cli.WriteCommandResult(cmd, doc, nil)
+	}
+	action := "已更新"
+	if preview {
+		action = "预计更新"
+	}
+	return term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", scope.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped))
 }
 
 func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }
@@ -89,7 +94,8 @@ type deviceStatus struct {
 	Attempt    *cache.Status `json:"attempt,omitempty"`
 }
 
-func (s Scope) status(cmd *cobra.Command) error {
+// Status reports cached command coverage and last acquisition attempts.
+func (s Scope) Status(cmd *cobra.Command) error {
 	f := snapshot.NewFleet(s.Profile.CacheDir, s.Members)
 	rows := make([]deviceStatus, 0)
 	for _, d := range s.Members.All() {

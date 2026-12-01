@@ -112,16 +112,24 @@ func List(root string) ([]string, error) {
 
 // ReadAll reads an exported snapshot without creating a cache or lock files.
 func ReadAll(ctx context.Context, root string) ([]capture.Capture, error) {
-	dirs, err := List(root)
+	return ReadSelected(ctx, root, nil)
+}
+
+// ReadSelected reads only the selected hosts from a fixed export; nil includes every host.
+func ReadSelected(ctx context.Context, root string, keep func(netip.Addr) bool) ([]capture.Capture, error) {
+	hs, err := hosts(root, false)
 	if err != nil {
 		return nil, err
 	}
-	captures := make([]capture.Capture, 0, len(dirs))
-	for _, dir := range dirs {
+	captures := make([]capture.Capture, 0)
+	for _, h := range hs {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		c, err := ReadDir(ctx, dir)
+		if keep != nil && !keep(h) {
+			continue
+		}
+		c, err := ReadDir(ctx, filepath.Join(root, h.String()))
 		if err != nil {
 			return nil, err
 		}
