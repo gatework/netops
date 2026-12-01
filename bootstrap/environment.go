@@ -17,6 +17,8 @@ type Environment struct {
 	EnvFile   string        `yaml:"env_file"`
 	SSH       SSHSettings   `yaml:"ssh"`
 	ConfigTTL time.Duration `yaml:"config_ttl"`
+	// RuntimeTTL controls reuse of runtime observations. Unset inherits ConfigTTL.
+	RuntimeTTL time.Duration `yaml:"runtime_ttl"`
 }
 
 // SSHSettings controls the transport and device command deadlines.
@@ -60,7 +62,8 @@ func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (
 	if err := DecodeYAML(body, &profile); err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrConfig, path, err)
 	}
-	if profile.ConfigTTL <= 0 || profile.SSH.Port < 0 || profile.SSH.Port > 65535 || profile.SSH.ConnectRetries < 0 || profile.SSH.LoginTimeout < 0 || profile.SSH.CommandTimeout < 0 {
+	profile.RuntimeTTL = cmp.Or(profile.RuntimeTTL, profile.ConfigTTL)
+	if profile.RuntimeTTL < 0 || profile.ConfigTTL <= 0 || profile.SSH.Port < 0 || profile.SSH.Port > 65535 || profile.SSH.ConnectRetries < 0 || profile.SSH.LoginTimeout < 0 || profile.SSH.CommandTimeout < 0 {
 		return nil, fmt.Errorf("%w: invalid TTL, port, retry count or timeout in %s", ErrConfig, path)
 	}
 	profile.Inventory = ResolvePath(profile.Inventory, dir, e.Home)
