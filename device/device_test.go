@@ -54,6 +54,15 @@ func TestInventory_Merge(t *testing.T) {
 	}
 }
 
+func TestDefaultIDForCompressedIPv6(t *testing.T) {
+	t.Parallel()
+	addr := netip.MustParseAddr("::1")
+	inv, rep := device.New([]device.Device{{Mgmt: addr}, {ID: "::bad-label", Mgmt: netip.MustParseAddr("::2")}})
+	if d, ok := inv.Lookup(addr.String()); !ok || d.Mgmt != addr || rep.Accepted != 1 || len(rep.Rejected) != 1 {
+		t.Fatalf("inventory: %v, report: %+v", inv.All(), rep)
+	}
+}
+
 func TestSelector_Match(t *testing.T) {
 	t.Parallel()
 	inv, _ := device.New([]device.Device{
@@ -70,6 +79,8 @@ func TestSelector_Match(t *testing.T) {
 		{[]string{"role=leaf site=dc1"}, []string{"l1"}},
 		{[]string{"role=leaf,role=border site=dc1"}, []string{"l1", "b1"}},
 		{[]string{"DC1-*"}, []string{"l1", "b1"}},
+		{[]string{"hostname=DC1-LEAF-01"}, []string{"l1"}},
+		{[]string{"hostname=dc1-leaf"}, nil},
 		{[]string{"border", "192.0.2.2"}, []string{"l2", "b1"}},
 	}
 	for _, tc := range tests {

@@ -2,6 +2,7 @@
 package backup
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -14,13 +15,27 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 )
 
 // Entry identifies a configuration in its source directory.
 type Entry struct {
-	Host               netip.Addr
-	Name, Vendor, File string
+	Host     netip.Addr `json:"host"`
+	Name     string     `json:"name"`
+	Vendor   string     `json:"vendor,omitempty"`
+	File     string     `json:"file"`
+	identity *device.Device
+}
+
+// Device returns the recorded device identity, including the original model,
+// site and labels when the collector supplied them.
+func (e Entry) Device() device.Device {
+	if e.identity != nil {
+		return e.identity.Clone()
+	}
+	return device.Device{Mgmt: e.Host, Name: e.Name, Vendor: e.Vendor}.Normalize()
 }
 
 // Status describes the source evidence available for one selected target.
@@ -38,15 +53,18 @@ const (
 type Record struct {
 	Entry
 
-	Status Status
+	Status Status `json:"status"`
 	// Reason is a stable code. Collector diagnostic text is never exposed.
-	Reason string
+	Reason string `json:"reason,omitempty"`
 	// CapturedAt is the collector's completion time, or the file modification
 	// time for a legacy directory. Digest is the collector's SHA-256 when
 	// provided. Bytes is the expected length for available records.
-	CapturedAt time.Time
-	Digest     string
-	Bytes      int64
+	CapturedAt time.Time    `json:"observed_at,omitzero"`
+	TimeBasis  string       `json:"time_basis,omitempty"`
+	Source     cache.Source `json:"source,omitempty"`
+	Format     string       `json:"format,omitempty"`
+	Digest     string       `json:"sha256,omitempty"`
+	Bytes      int64        `json:"bytes"`
 }
 
 // Counts distinguishes selected devices from usable configuration files.
@@ -86,6 +104,9 @@ type Directory struct {
 	counts  Counts
 }
 
+// Root is the resolved directory used for this index and all its reads.
+func (d *Directory) Root() string { return d.root }
+
 // Counts reports the outcome of indexing the source.
 func (d *Directory) Counts() Counts { return d.counts }
 
@@ -116,11 +137,21 @@ func Open(ctx context.Context, dir string) (*Directory, error) {
 	if err != nil {
 		return nil, err
 	}
-	entries, err := selections(ctx, root)
+	// Bind the plan, receipts and subsequent file reads to the same batch
+	// even if a concurrent collector publishes a new latest link.
+	root, err = filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil, err
 	}
-	receipts, err := loadReceipts(ctx, root)
+	if filepath.Base(root) == "latest" {
+		if _, err := os.Readlink(filepath.Join(root, "backup")); err == nil {
+			root, err = filepath.EvalSymlinks(filepath.Join(root, "backup"))
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
+	entries, rs, err := manifest(ctx, root)
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +181,7 @@ func Open(ctx context.Context, dir string) (*Directory, error) {
 		case fileCount[e.File] > 1:
 			r.Status, r.Reason = StatusConflict, "duplicate_file"
 		default:
-			r = receipts.record(root, e)
+			r = rs.record(root, e)
 		}
 		if r.Status == StatusAvailable {
 			d.byHost[r.Host] = len(d.records)
@@ -176,46 +207,47 @@ func (d *Directory) Read(ctx context.Context, host netip.Addr, limit int64) (str
 		return "", time.Time{}, false, nil
 	}
 	r := d.records[i]
-	body, at, err := read(ctx, d.root, r.File, limit)
-	if err != nil {
-		return "", time.Time{}, false, err
-	}
-	if r.Digest != "" && (int64(len(body)) != r.Bytes || string(evidence.DigestOf(body)) != r.Digest) {
-		return "", time.Time{}, false, ErrIntegrity
-	}
-	if err := ctx.Err(); err != nil {
-		return "", time.Time{}, false, err
-	}
-	return string(body), at, true, nil
+	body, at, err := d.readRecord(ctx, r, limit)
+	return string(body), at, err == nil, err
 }
 
-func selections(ctx context.Context, root string) ([]Entry, error) {
+func manifest(ctx context.Context, root string) ([]Entry, receipts, error) {
 	body, _, err := read(ctx, root, "plan.json", manifestLimit)
 	if errors.Is(err, fs.ErrNotExist) {
-		return scan(ctx, root)
+		entries, rs, found, err := operatorReport(ctx, root)
+		if found || err != nil {
+			return entries, rs, err
+		}
+		entries, err = scan(ctx, root)
+		if err != nil {
+			return nil, receipts{}, err
+		}
+		rs, err = loadReceipts(ctx, root)
+		return entries, rs, err
 	}
 	if err != nil {
-		return nil, err
+		return nil, receipts{}, err
 	}
 	var plan struct {
-		Selected []struct {
-			Host, Name, Vendor string
-			File               string `json:"backup_filename"`
-		}
+		Selected []Selection
 	}
 	if err := json.Unmarshal(body, &plan); err != nil || plan.Selected == nil {
-		return nil, fmt.Errorf("%w: plan.json", fs.ErrInvalid)
+		return nil, receipts{}, fmt.Errorf("%w: plan.json", fs.ErrInvalid)
 	}
 	entries := make([]Entry, 0, len(plan.Selected))
 	for _, s := range plan.Selected {
 		addr, _ := netip.ParseAddr(s.Host)
-		entries = append(entries, Entry{Host: addr.Unmap(), Name: s.Name, Vendor: s.Vendor, File: s.File})
+		if d := s.Identity; d != nil && (d.Mgmt.Unmap() != addr.Unmap() || d.Name != s.Name || cmp.Or(d.Vendor, d.Platform) != s.Vendor) {
+			return nil, receipts{}, fmt.Errorf("%w: plan.json: inconsistent device identity", fs.ErrInvalid)
+		}
+		entries = append(entries, Entry{Host: addr.Unmap(), Name: s.Name, Vendor: s.Vendor, File: s.File, identity: s.Identity})
 	}
-	return entries, nil
+	rs, err := loadReceipts(ctx, root)
+	return entries, rs, err
 }
 
 func localName(s string) bool {
-	return filepath.IsLocal(s) && filepath.Base(s) == s && s != "." && s != "plan.json" && s != "summary.json" &&
+	return filepath.IsLocal(s) && filepath.Base(s) == s && s != "." && s != "plan.json" && s != "summary.json" && s != "report.json" &&
 		!strings.ContainsAny(s, "\\\x00")
 }
 
@@ -229,18 +261,77 @@ func scan(ctx context.Context, root string) ([]Entry, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		stem, ok := strings.CutSuffix(f.Name(), ".txt")
-		if !ok || !f.Type().IsRegular() {
+		ext := strings.ToLower(filepath.Ext(f.Name()))
+		if (ext != ".txt" && ext != ".cfg" && ext != ".conf") || !f.Type().IsRegular() {
 			continue
 		}
-		i := strings.LastIndexByte(stem, '-')
-		if i <= 0 {
-			continue
+		stem := strings.TrimSuffix(f.Name(), filepath.Ext(f.Name()))
+		host, err := netip.ParseAddr(stem)
+		name := ""
+		if err != nil {
+			i := strings.LastIndexByte(stem, '-')
+			if i <= 0 {
+				continue
+			}
+			host, err = netip.ParseAddr(stem[i+1:])
+			name = stem[:i]
 		}
-		host, err := netip.ParseAddr(stem[i+1:])
 		if err == nil {
-			entries = append(entries, Entry{Host: host.Unmap(), Name: stem[:i], File: f.Name()})
+			entries = append(entries, Entry{Host: host.Unmap(), Name: name, File: f.Name()})
 		}
 	}
 	return entries, nil
+}
+
+// Observations identifies the immutable source, its time window and the rows
+// used by a report. Missing or conflicting selections have no observation time.
+type Observations struct {
+	Path    string    `json:"path"`
+	Oldest  time.Time `json:"oldest,omitzero"`
+	Newest  time.Time `json:"newest,omitzero"`
+	Counts  Counts    `json:"counts"`
+	Records []Record  `json:"records"`
+}
+
+// Observations filters before calculating the bounds. A nil predicate selects every row.
+func (d *Directory) Observations(include func(Record) bool) Observations {
+	o := Observations{Path: d.root, Records: []Record{}}
+	for _, r := range d.records {
+		if include != nil && !include(r) {
+			continue
+		}
+		o.add(r)
+	}
+	return o
+}
+
+func (o *Observations) add(r Record) {
+	o.Records = append(o.Records, r)
+	o.Counts.Add(r.Status)
+	if r.Status != StatusAvailable || r.CapturedAt.IsZero() {
+		return
+	}
+	if o.Oldest.IsZero() || r.CapturedAt.Before(o.Oldest) {
+		o.Oldest = r.CapturedAt
+	}
+	if r.CapturedAt.After(o.Newest) {
+		o.Newest = r.CapturedAt
+	}
+}
+
+func (d *Directory) readRecord(ctx context.Context, r Record, limit int64) ([]byte, time.Time, error) {
+	body, at, err := read(ctx, d.root, r.File, limit)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	if r.Digest != "" && (int64(len(body)) != r.Bytes || string(evidence.DigestOf(body)) != r.Digest) {
+		return nil, time.Time{}, ErrIntegrity
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, time.Time{}, err
+	}
+	if r.TimeBasis != timeFile && !r.CapturedAt.IsZero() {
+		at = r.CapturedAt
+	}
+	return body, at, nil
 }

@@ -6,177 +6,244 @@ import (
 	"path"
 	"slices"
 	"strings"
+
+	"go4.org/netipx"
 )
 
-// Selector picks devices. It is a disjunction of clauses; a clause matches
-// when, for every key it mentions, at least one of its terms for that key
-// matches. The zero Selector matches every device.
+// Selector picks devices matching an inclusion clause and no exclusion clause.
+// With no inclusions, every inventory device is a candidate. In each clause,
+// terms sharing a field are alternatives and different fields must all match.
 //
-// Clause grammar (terms separated by commas or spaces):
-//
-//	192.0.2.1          management address
-//	192.0.2.0/24       management prefix
-//	core-*             name glob (path.Match syntax, case-insensitive)
-//	core               name substring (case-insensitive)
-//	id=sw1             exact ID
-//	role=leaf          exact role; likewise site=, platform=, vendor=, model=
-//	label:rack=r12     exact label value
-//
-// For example "role=leaf,role=border site=dc1" selects leaves and borders of
-// site dc1. A Selector is immutable and safe for concurrent use.
+// A clause accepts management IPs, CIDRs and inclusive ranges, bare hostname
+// substrings or globs, hostname= for a whole hostname, and id=, vendor=,
+// model=, platform=, site=, role= and label:key=value. Separate terms with
+// commas or whitespace. Each repeated flag supplies an alternative clause.
 type Selector struct {
-	clauses []clause
+	include, exclude []clause
 }
 
 type clause []term
 
 type term struct {
-	key   string // "addr", "prefix", "name", "id", "role", ..., "label:<k>"
-	value string
-	addr  netip.Addr
-	pfx   netip.Prefix
+	key, value string
+	address    netipx.IPRange
 }
 
-var attributeKeys = []string{"id", "role", "site", "platform", "vendor", "model"}
+var attributeKeys = []string{"id", "hostname", "role", "site", "platform", "vendor", "model"}
 
-// ParseSelector parses one clause per expression. Empty expressions are
-// ignored; no expressions yield the match-all selector.
+// ParseSelector creates an inclusion-only selector. Empty expressions retain
+// their historical meaning of no constraint.
 func ParseSelector(exprs ...string) (Selector, error) {
-	var s Selector
-	for _, expr := range exprs {
-		c, err := parseClause(expr)
-		if err != nil {
-			return Selector{}, err
-		}
-		if len(c) > 0 {
-			s.clauses = append(s.clauses, c)
-		}
-	}
-	return s, nil
+	clauses, err := parseClauses(exprs, true)
+	return Selector{include: clauses}, err
 }
 
-func parseClause(expr string) (clause, error) {
-	fields := strings.FieldsFunc(expr, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' })
-	c := make(clause, 0, len(fields))
-	for _, f := range fields {
-		t, err := parseTerm(f)
-		if err != nil {
-			return nil, err
-		}
-		c = append(c, t)
+// ParseSelection builds a selector from repeated --select and --exclude values.
+// A supplied empty clause is an error; nil lists select the whole inventory.
+func ParseSelection(include, exclude []string) (Selector, error) {
+	positive, err := parseClauses(include, false)
+	if err != nil {
+		return Selector{}, fmt.Errorf("--select: %w", err)
 	}
-	return c, nil
+	negative, err := parseClauses(exclude, false)
+	if err != nil {
+		return Selector{}, fmt.Errorf("--exclude: %w", err)
+	}
+	return Selector{include: positive, exclude: negative}, nil
+}
+
+func parseClauses(exprs []string, ignoreEmpty bool) ([]clause, error) {
+	var clauses []clause
+	for _, expr := range exprs {
+		fields := strings.FieldsFunc(expr, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r' })
+		if len(fields) == 0 {
+			if ignoreEmpty {
+				continue
+			}
+			return nil, fmt.Errorf("设备选择条件不能为空")
+		}
+		c := make(clause, 0, len(fields))
+		for _, f := range fields {
+			t, err := parseTerm(f)
+			if err != nil {
+				return nil, err
+			}
+			c = append(c, t)
+		}
+		clauses = append(clauses, c)
+	}
+	return clauses, nil
 }
 
 func parseTerm(f string) (term, error) {
-	if a, err := netip.ParseAddr(f); err == nil {
-		return term{key: "addr", value: f, addr: a.Unmap()}, nil
-	}
-	if p, err := netip.ParsePrefix(f); err == nil {
-		return term{key: "prefix", value: f, pfx: p.Masked()}, nil
-	}
-	if k, v, ok := strings.Cut(f, "="); ok {
-		if v == "" {
-			return term{}, fmt.Errorf("device: selector %q has an empty value", f)
+	k, v, keyed := strings.Cut(f, "=")
+	if !keyed {
+		k, v = "name", f
+		if looksLikeAddress(f) {
+			k = "ip"
 		}
-		if lk, isLabel := strings.CutPrefix(k, "label:"); isLabel {
-			if !labelPattern.MatchString(lk) {
-				return term{}, fmt.Errorf("device: selector %q has an invalid label key", f)
+	}
+	if v == "" {
+		return term{}, fmt.Errorf("选择条件 %q 缺少取值", f)
+	}
+	t := term{key: k, value: v}
+	switch {
+	case k == "ip":
+		span, err := ParseAddressRange(v)
+		t.address = span
+		return t, err
+	case strings.HasPrefix(k, "label:"):
+		if !labelPattern.MatchString(strings.TrimPrefix(k, "label:")) {
+			return term{}, fmt.Errorf("选择条件 %q 的标签键无效", f)
+		}
+	case k == "name" && !keyed, slices.Contains(attributeKeys, k):
+		if t.isPatternField() {
+			if _, err := path.Match(v, ""); err != nil {
+				return term{}, fmt.Errorf("选择条件 %q 的通配符无效", f)
 			}
-			return term{key: "label:" + lk, value: v}, nil
 		}
-		if !slices.Contains(attributeKeys, k) {
-			return term{}, fmt.Errorf("device: selector %q has an unknown key", f)
-		}
-		return term{key: k, value: v}, nil
+	default:
+		return term{}, fmt.Errorf("未知设备选择字段 %q", k)
 	}
-	name := strings.ToLower(f)
-	if _, err := path.Match(name, ""); err != nil {
-		return term{}, fmt.Errorf("device: selector %q is not a valid glob", f)
-	}
-	return term{key: "name", value: name}, nil
+	return t, nil
 }
 
-// Empty reports whether s matches every device.
-func (s Selector) Empty() bool { return len(s.clauses) == 0 }
-
-// Match reports whether s selects d.
-func (s Selector) Match(d Device) bool {
-	if len(s.clauses) == 0 {
+// A bad address constraint must never turn into a hostname exclusion.
+func looksLikeAddress(s string) bool {
+	if strings.ContainsAny(s, ":/") {
 		return true
 	}
-	return slices.ContainsFunc(s.clauses, func(c clause) bool { return c.match(d) })
+	left, _, _ := strings.Cut(s, "-")
+	return strings.Contains(left, ".") && strings.Trim(left, ".0123456789") == ""
 }
 
-// String returns the clauses in parse form, separated by " | ".
+// Empty reports whether the selector has no constraints.
+func (s Selector) Empty() bool { return len(s.include) == 0 && len(s.exclude) == 0 }
+
+// Match reports whether the device is in the selected set.
+func (s Selector) Match(d Device) bool { return s.MatchNames(d) }
+
+// MatchNames also checks names recorded for the same device, such as a stored
+// prompt hostname. A match on any excluded name vetoes the whole device.
+func (s Selector) MatchNames(d Device, aliases ...string) bool {
+	match := func(c clause) bool { return c.match(d, aliases, false) }
+	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
+}
+
+// Excludes reports an explicitly matched exclusion, using the known identity and aliases.
+func (s Selector) Excludes(d Device, aliases ...string) bool {
+	return slices.ContainsFunc(s.exclude, func(c clause) bool { return c.match(d, aliases, false) })
+}
+
+// MayMatchAddress rules out device directories using just their management address.
+func (s Selector) MayMatchAddress(addr netip.Addr) bool {
+	return s.MayMatchKnown(Device{Mgmt: addr})
+}
+
+// MayMatchKnown prefilters before opening device evidence. Unavailable attributes
+// and further hostname aliases can still satisfy an inclusion. Only an exclusion
+// positively established from this identity can discard it.
+func (s Selector) MayMatchKnown(d Device, aliases ...string) bool {
+	match := func(c clause) bool { return c.match(d, aliases, true) }
+	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
+}
+
+// String describes the inclusion and exclusion clauses.
 func (s Selector) String() string {
-	parts := make([]string, len(s.clauses))
-	for i, c := range s.clauses {
+	positive := listClauses(s.include)
+	if len(s.exclude) == 0 {
+		return positive
+	}
+	if positive == "" {
+		positive = "*"
+	}
+	return positive + " 除外 " + listClauses(s.exclude)
+}
+
+func listClauses(clauses []clause) string {
+	parts := make([]string, len(clauses))
+	for i, c := range clauses {
 		terms := make([]string, len(c))
 		for j, t := range c {
-			terms[j] = t.String()
+			if t.key == "ip" || t.key == "name" {
+				terms[j] = t.value
+			} else {
+				terms[j] = t.key + "=" + t.value
+			}
 		}
 		parts[i] = strings.Join(terms, ",")
 	}
 	return strings.Join(parts, " | ")
 }
 
-func (c clause) match(d Device) bool {
-	// Group by key: every key needs one matching term. Addresses and
-	// prefixes form one "address" group.
+func (c clause) match(d Device, aliases []string, partial bool) bool {
 	groups := map[string]bool{}
 	for _, t := range c {
-		k := t.key
-		if k == "prefix" {
-			k = "addr"
+		key := t.key
+		if key == "hostname" {
+			key = "name"
 		}
-		groups[k] = groups[k] || t.match(d)
+		groups[key] = groups[key] || t.match(d, aliases, partial)
 	}
-	for _, ok := range groups {
-		if !ok {
+	for _, matched := range groups {
+		if !matched {
 			return false
 		}
 	}
 	return true
 }
 
-func (t term) String() string {
+func (t term) isPatternField() bool {
 	switch t.key {
-	case "addr", "prefix", "name":
-		return t.value
+	case "name", "hostname", "model", "vendor":
+		return true
+	default:
+		return false
 	}
-	return t.key + "=" + t.value
 }
 
-func (t term) match(d Device) bool {
+func (t term) matchesText(value string) bool {
+	if value == "" {
+		return false
+	}
+	value, pattern := strings.ToLower(value), strings.ToLower(t.value)
+	if strings.ContainsAny(pattern, "*?[") {
+		matched, _ := path.Match(pattern, value)
+		return matched
+	}
+	if t.key == "name" {
+		return strings.Contains(value, pattern)
+	}
+	return value == pattern
+}
+
+func (t term) match(d Device, aliases []string, partial bool) bool {
+	var value string
 	switch t.key {
-	case "addr":
-		return d.Mgmt == t.addr
-	case "prefix":
-		return t.pfx.Contains(d.Mgmt)
-	case "name":
-		name := strings.ToLower(d.Name)
-		if strings.ContainsAny(t.value, "*?[") {
-			ok, _ := path.Match(t.value, name)
-			return ok
-		}
-		return strings.Contains(name, t.value)
+	case "ip":
+		return partial && !d.Mgmt.IsValid() || t.address.Contains(d.Mgmt.Unmap())
+	case "name", "hostname":
+		return partial || t.matchesText(d.Name) || slices.ContainsFunc(aliases, t.matchesText)
 	case "id":
-		return d.ID == t.value
+		value = d.ID
 	case "role":
-		return d.Role == t.value
+		value = d.Role
 	case "site":
-		return d.Site == t.value
+		value = d.Site
 	case "platform":
-		return d.Platform == t.value
+		value = d.Platform
 	case "vendor":
-		return strings.EqualFold(d.Vendor, t.value)
+		value = d.Vendor
 	case "model":
-		return strings.EqualFold(d.Model, t.value)
+		value = d.Model
+	default:
+		value = d.Labels[strings.TrimPrefix(t.key, "label:")]
 	}
-	if k, ok := strings.CutPrefix(t.key, "label:"); ok {
-		v, has := d.Labels[k]
-		return has && v == t.value
+	if partial && value == "" {
+		return true
 	}
-	return false
+	if t.key == "vendor" || t.key == "model" {
+		return t.matchesText(value)
+	}
+	return value == t.value
 }

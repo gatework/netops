@@ -94,12 +94,17 @@ func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
 // Recorded returns the oldest required answer per dimension. Dimensions
 // missing a successful timestamped answer are omitted.
 func Recorded(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension) map[evidence.Dimension]time.Time {
+	return recordedBy(p, d, c, dims, time.Time{})
+}
+
+// recordedBy only admits dimensions whose every command has a usable observation time.
+func recordedBy(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension, until time.Time) map[evidence.Dimension]time.Time {
 	out := map[evidence.Dimension]time.Time{}
 	for _, dim := range dims {
 		var oldest time.Time
-		for _, cmd := range p.ProbeCommands(d, []evidence.Dimension{dim}) {
+		for _, cmd := range dimensionCommands(p, d, dim) {
 			o, ok := c.Answer(cmd)
-			if !ok || o.RecordedAt.IsZero() {
+			if !ok || o.RecordedAt.IsZero() || (!until.IsZero() && o.RecordedAt.After(until)) {
 				oldest = time.Time{}
 				break
 			}

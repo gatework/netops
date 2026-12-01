@@ -99,6 +99,30 @@ func ExampleResolvePath() {
 	// /etc/tool/cache
 }
 
+func TestCollectionDir(t *testing.T) {
+	t.Parallel()
+	env := bootstrap.Env{Home: "/home/ops", App: "tool"}
+	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/tool" {
+		t.Fatal(got)
+	}
+	env.Environ = map[string]string{"GATEWORK_COLLECTIONS_DIR": "~/captures"}
+	if got := env.CollectionDir(); got != "/home/ops/captures/tool" {
+		t.Fatal(got)
+	}
+	if got := (bootstrap.Env{App: "tool"}).CollectionDir(); got != "" {
+		t.Fatalf("unexpected working-directory fallback %q", got)
+	}
+	env.Home = ""
+	env.Environ["GATEWORK_COLLECTIONS_DIR"] = "/srv/collections"
+	if got := env.CollectionDir(); got != "/srv/collections/tool" {
+		t.Fatalf("explicit collection root without HOME = %q", got)
+	}
+	env.App = ""
+	if got := env.CollectionDir(); got != "" {
+		t.Fatalf("unnamed tool collection directory = %q", got)
+	}
+}
+
 func TestEnv_SharedDir(t *testing.T) {
 	t.Parallel()
 	e := bootstrap.Env{App: "fabric", Home: "/home/ops", Environ: map[string]string{}}

@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store/backup"
 )
@@ -210,4 +212,61 @@ func FuzzOpenSummary(f *testing.F) {
 			t.Fatal("success without the recorded configuration")
 		}
 	})
+}
+
+func TestOperatorReportIsBackupEvidence(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	name, body := "sw1-192.0.2.1-abcdef.txt", "hostname sw1"
+	put(t, root, name, body)
+	writeJSON(t, root, "report.json", map[string]any{"schema": "netops/v1", "generated": finished, "result": map[string]any{
+		"operation": "backup.run",
+		"targets":   []any{map[string]any{"device": map[string]string{"id": "switch", "name": "sw1", "mgmt": "192.0.2.1"}, "status": "succeeded"}},
+		"artifacts": []any{map[string]any{"device": "switch", "path": name, "kind": "text", "durable": true, "bytes": len(body), "sha256": evidence.DigestString(body)}},
+	}})
+	idx := openBackup(t, root)
+	text, at, ok, err := idx.Read(t.Context(), netip.MustParseAddr("192.0.2.1"), 1000)
+	if !ok || err != nil || text != body || at.Format(time.RFC3339) != finished {
+		t.Fatalf("backup not readable: counts=%+v at=%s err=%v", idx.Counts(), at, err)
+	}
+	target := device.Device{Name: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	if _, _, reused, err := idx.Reuse(t.Context(), target, at, time.Minute); err != nil || reused || idx.Records()[0].TimeBasis != "batch_generated" {
+		t.Fatalf("batch generation time accepted as a device observation: %v, %v", reused, err)
+	}
+	put(t, root, name, "hostname sw2")
+	if _, _, _, err := idx.Read(t.Context(), netip.MustParseAddr("192.0.2.1"), 1000); !errors.Is(err, backup.ErrIntegrity) {
+		t.Fatalf("changed backup accepted: %v", err)
+	}
+}
+
+func TestVerifiedObservationsUseSelectedBytes(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	rows := []map[string]string{selected("192.0.2.1", "a.txt"), selected("192.0.2.2", "b.txt"), selected("bad-address", "bad.txt")}
+	writeJSON(t, root, "plan.json", map[string]any{"selected": rows})
+	a := success("192.0.2.1", "a.txt", "abc")
+	a["source"], a["format"] = "reused", "text"
+	summary(t, root, a, success("192.0.2.2", "b.txt", "old"))
+	put(t, root, "a.txt", "abc")
+	put(t, root, "b.txt", "new")
+	d := openBackup(t, root)
+	host := netip.MustParseAddr("192.0.2.1")
+	selectedHost := func(r backup.Record) bool { return r.Host == host }
+	one, err := d.VerifiedObservations(t.Context(), selectedHost)
+	if err != nil || one.Counts != (backup.Counts{Selected: 1, Available: 1}) || one.Records[0].Source != cache.SourceReused || one.Records[0].Format != "text" || one.Records[0].TimeBasis != "observation" {
+		t.Fatalf("selected observation: %+v, %v", one, err)
+	}
+	check := d.Verification()
+	if text, _, err := check.Read(t.Context(), host); err != nil || text != "abc" {
+		t.Fatal(text, err)
+	}
+	put(t, root, "a.txt", "bad")
+	captured, err := check.Observations(t.Context(), nil)
+	if err != nil || captured.Counts != (backup.Counts{Selected: 3, Available: 1, Invalid: 2}) || captured.Records[1].Reason != "integrity_mismatch" || !captured.Records[1].CapturedAt.IsZero() || captured.Records[2].Reason != "invalid_host" {
+		t.Fatalf("report evidence: %+v, %v", captured, err)
+	}
+	current, err := d.VerifiedObservations(t.Context(), nil)
+	if err != nil || current.Counts.Invalid != 3 || !current.Oldest.IsZero() || !current.Newest.IsZero() {
+		t.Fatalf("fresh verification: %+v, %v", current, err)
+	}
 }

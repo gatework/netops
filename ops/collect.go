@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/gatework/netops/assess"
@@ -31,6 +33,8 @@ type CollectRequest struct {
 	// merged into the store, for derived records such as sighting logs.
 	// Its error fails the device.
 	OnCapture func(ctx context.Context, d device.Device, fresh capture.Capture) error
+	// OnReceipt receives the terminal acquisition outcome for each selected device.
+	OnReceipt func(cache.Receipt)
 	// Pacing adds retries of transient failures and a per-site cap.
 	Pacing Pacing
 	// Notify publishes collect.failed for devices that failed.
@@ -40,23 +44,41 @@ type CollectRequest struct {
 
 // Collect opens one session per device, runs the probe commands, merges
 // the capture into the store (a partial capture is kept) and records the
-// refresh status. Each result's value is the merged capture.
+// attempt status. Each result contains the merged snapshot. Receipts describe the current attempt.
 func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Capture], error) {
+
 	return collect(ctx, r, false)
 }
 
-func collect(ctx context.Context, r CollectRequest, freshOnly bool) (batch.Report[capture.Capture], error) {
+func collect(ctx context.Context, r CollectRequest, currentOnly bool) (batch.Report[capture.Capture], error) {
 	if r.Dialer == nil || r.Snapshots == nil || r.Probes == nil {
 		return batch.Report[capture.Capture]{}, fmt.Errorf("ops: collect: missing dependency")
 	}
 	now := clock(r.Now)
+	receipts := map[netip.Addr]cache.Receipt{}
+	var mu sync.Mutex
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[capture.Capture]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
 		Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
-			return collectOne(ctx, r, d, now, freshOnly)
+			c, receipt, err := collectOne(ctx, r, d, now, currentOnly)
+			mu.Lock()
+			receipts[d.Mgmt] = receipt
+			mu.Unlock()
+			return c, err
 		},
 	}))
 	for _, res := range rep.Results {
+		if r.OnReceipt != nil {
+			final, ok := receipts[res.Device.Mgmt]
+			if ok {
+				if final.Failure == "" {
+					final.Failure = failure.Primary(res.Err)
+				}
+				r.OnReceipt(final)
+			} else {
+				r.OnReceipt(Receipt(res.Device, r.Probes, r.Dimensions, res.Value, cache.SourceUnavailable, errors.Join(res.Err, err)))
+			}
+		}
 		if res.State == batch.StateFailed {
 			r.Notify.emit(ctx, event.KindCollectFailed, assess.SeverityMedium, now(), res.Device,
 				"collection of "+res.Device.Label()+" failed", event.Fields("code", string(failure.Primary(res.Err)))...)
@@ -68,51 +90,64 @@ func collect(ctx context.Context, r CollectRequest, freshOnly bool) (batch.Repor
 	return rep, nil
 }
 
-func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func() time.Time, freshOnly bool) (capture.Capture, error) {
+func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func() time.Time, currentOnly bool) (capture.Capture, cache.Receipt, error) {
 	started := now().UTC()
 	commands := Commands(r.Probes, d, r.Dimensions)
 	fresh := capture.Capture{Host: d.Mgmt}
-	opErr, closeErr := r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
-		c, err := s.Collect(ctx, commands)
-		fresh = c
-		return err
-	})
-	err := errors.Join(opErr, closeErr)
-	if err == nil {
-		for _, cmd := range commands {
-			o, ok := fresh.Output(cmd)
-			if !ok {
-				err = failure.New(failure.CodeIncomplete, "ops: missing command")
-				break
-			}
-			if !o.OK() {
-				err = failure.New(o.Failure, "ops: failed command")
-				break
-			}
-		}
+	var opErr, closeErr error
+	if len(commands) == 0 {
+		opErr = failure.New(failure.CodeUnsupported, "collect")
+	} else {
+		opErr, closeErr = r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
+			c, err := s.Collect(ctx, commands)
+			fresh = c
+			return errors.Join(err, checkCommands(c, commands))
+		})
 	}
-	st, _, readErr := r.Snapshots.Status(ctx, d.Mgmt)
+	fresh.Host = d.Mgmt
+	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
 	merged := fresh
 	var hookErr, saveErr error
 	if !fresh.Empty() {
-		fresh.Host = d.Mgmt
 		if r.OnCapture != nil {
 			hookErr = r.OnCapture(ctx, d, fresh)
 		}
-		merged, saveErr = r.Snapshots.Merge(context.WithoutCancel(ctx), fresh)
+		merged, saveErr = r.Snapshots.Merge(persistCtx, fresh)
 	}
-	err = errors.Join(err, saveErr, hookErr, readErr)
-	statusErr := r.Snapshots.SetStatus(context.WithoutCancel(ctx), d.Mgmt, st.Attempted(started, err))
-	if freshOnly || saveErr != nil {
-		merged = fresh
+	source := cache.SourceCollected
+	if fresh.Empty() {
+		source = cache.SourceUnavailable
 	}
-	merged.Host = d.Mgmt
-	return merged, errors.Join(err, statusErr)
+	err := errors.Join(opErr, closeErr, hookErr, storageError(saveErr))
+	receipt := Receipt(d, r.Probes, r.Dimensions, fresh, source, err)
+	receipt.Stored = !fresh.Empty() && saveErr == nil
+	st, _, readErr := r.Snapshots.Status(persistCtx, d.Mgmt)
+	var statusErr error
+	if readErr == nil {
+		st = st.Attempted(started, err)
+		st.Receipt = &receipt
+		statusErr = r.Snapshots.SetStatus(persistCtx, d.Mgmt, st)
+	}
+	err = errors.Join(err, storageError(errors.Join(readErr, statusErr)))
+	receipt.Failure = failure.Primary(err)
+	if currentOnly || saveErr != nil {
+		return fresh, receipt, err
+	}
+	return merged, receipt, err
+}
+
+func storageError(err error) error {
+	if err != nil {
+		return failure.Wrap(failure.CodeStorage, "collect", err)
+	}
+	return nil
 }
 
 // RefreshRequest returns captures fresh enough for a query, collecting
 // only what is stale.
 type RefreshRequest struct {
+	Notify     Notify
 	Devices    []device.Device
 	Dimensions []evidence.Dimension
 	Probes     Probes
@@ -124,14 +159,19 @@ type RefreshRequest struct {
 	Workers   int
 	Timeout   time.Duration
 	Events    batch.Events[capture.Capture]
+	// OnPlan, when set, receives the number of devices that actually need
+	// collection. It runs once before the first group, only for a nonempty plan.
+	OnPlan func(devices int)
+	// Eligible checks decoded completeness before a stored dimension may be reused.
+	Eligible  func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error)
 	OnCapture func(ctx context.Context, d device.Device, fresh capture.Capture) error
 	Now       func() time.Time
 }
 
 // Refreshed is the result of Refresh.
 type Refreshed struct {
-	// Captures are the stored captures of the requested devices, in device
-	// order; devices never collected are absent.
+	Receipts []CollectionReceipt
+	// Captures contain the evidence chosen for this invocation, in device order.
 	Captures  []capture.Capture
 	Freshness []cache.Freshness
 	// Rounds are the collection summaries, one per dimension group.
@@ -183,7 +223,7 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 
 // Refresh decides per device what is stale under the policy, collects the
 // stale dimensions in groups and returns the stored captures with their
-// freshness. Collection failures fall back to the cached evidence.
+// freshness. A failed or skipped acquisition never substitutes a stale answer.
 func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	if r.Snapshots == nil || r.Probes == nil {
 		return Refreshed{}, fmt.Errorf("ops: refresh: missing dependency")
@@ -197,67 +237,161 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	}
 	devices := slices.Clone(r.Devices)
 	slices.SortFunc(devices, device.Compare)
-	entries, decisions, err := r.decide(ctx, devices, now())
-	if err != nil {
-		return Refreshed{}, err
+	entries := make([]storedDevice, len(devices))
+	decisions := make([]cache.Decision, len(devices))
+	at := now()
+	for i, d := range devices {
+		entries[i] = r.inspect(ctx, d, at)
+		if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entries[i].Recorded, r.Dimensions)) > 0 {
+			entries[i].CanConnect = r.Dialer.CanConnect(ctx, d)
+		}
+		decisions[i] = r.Policy.Decide(at, entries[i].Entry, r.Dimensions)
 	}
 	var out Refreshed
-	refreshed := map[string]bool{}
-	for _, g := range cache.Groups(decisions) {
-		rep, err := Collect(ctx, CollectRequest{
+	actual := map[netip.Addr]batch.Result[capture.Capture]{}
+	receipts := map[netip.Addr]cache.Receipt{}
+	groups := cache.Groups(decisions)
+	if r.OnPlan != nil && len(groups) > 0 && ctx.Err() == nil {
+		total := 0
+		for _, group := range groups {
+			total += len(group.Devices)
+		}
+		r.OnPlan(total)
+	}
+	for _, g := range groups {
+		if ctx.Err() != nil {
+			break
+		}
+		rep, err := collect(ctx, CollectRequest{
 			Devices: g.Devices, Dimensions: g.Dimensions, Probes: r.Probes, Dialer: r.Dialer,
 			Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events,
-			OnCapture: r.OnCapture, Now: now,
-		})
+			OnCapture: r.OnCapture, Now: now, Notify: r.Notify,
+			OnReceipt: func(receipt cache.Receipt) { receipts[receipt.Device.Mgmt] = receipt },
+		}, true)
 		out.Rounds = append(out.Rounds, rep.Summary())
 		for _, res := range rep.Results {
-			if res.State == batch.StateSucceeded {
-				refreshed[res.Device.ID] = true
-			}
+			actual[res.Device.Mgmt] = res
 		}
-		if err != nil && ctx.Err() != nil {
-			return out, err
+		if err != nil && ctx.Err() == nil {
+			return out, err // invalid batch request
 		}
 	}
 	for i, d := range devices {
-		c, ok, err := r.Snapshots.Load(ctx, d.Mgmt)
-		if err != nil {
-			return out, fmt.Errorf("ops: refresh: load %s: %w", d.ID, err)
+		result := actual[d.Mgmt]
+		current := receipts[d.Mgmt]
+		if ctx.Err() != nil && !current.Device.Mgmt.IsValid() && (decisions[i].Fetch || entries[i].readErr != nil) {
+			result = batch.Result[capture.Capture]{Device: d, State: batch.StateSkipped, Err: ctx.Err()}
+			current = Receipt(d, r.Probes, decisions[i].Stale, result.Value, cache.SourceUnavailable, ctx.Err())
 		}
-		e := entries[i]
-		if ok {
-			out.Captures = append(out.Captures, c)
-			e.Recorded = Recorded(r.Probes, d, c, r.Dimensions)
+		chosen, f := r.resolve(now(), entries[i], decisions[i], result, current)
+		if !chosen.Empty() {
+			out.Captures = append(out.Captures, chosen)
 		}
-		if st, has, _ := r.Snapshots.Status(ctx, d.Mgmt); has {
-			e.Status = st
-		}
-		out.Freshness = append(out.Freshness, r.Policy.Fresh(now(), e, r.Dimensions, decisions[i], refreshed[d.ID]))
+		out.Freshness = append(out.Freshness, f)
+		out.Receipts = append(out.Receipts, *f.Receipt)
 	}
-	return out, nil
+	return out, ctx.Err()
 }
 
-func (r RefreshRequest) decide(ctx context.Context, devices []device.Device, now time.Time) ([]cache.Entry, []cache.Decision, error) {
-	entries := make([]cache.Entry, len(devices))
-	decisions := make([]cache.Decision, len(devices))
-	for i, d := range devices {
-		e := cache.Entry{Device: d, CanConnect: false}
-		c, ok, err := r.Snapshots.Load(ctx, d.Mgmt)
-		if err != nil {
-			return nil, nil, fmt.Errorf("ops: refresh: load %s: %w", d.ID, err)
+// selectEvidence copies only explicitly reusable, unattempted commands.
+func selectEvidence(c capture.Capture, p Probes, d device.Device, dims, stale []evidence.Dimension) capture.Capture {
+	out := capture.Capture{Host: d.Mgmt, Prompt: c.Prompt}
+	exclude := Commands(p, d, stale)
+	for _, cmd := range Commands(p, d, dims) {
+		if slices.Contains(exclude, cmd) {
+			continue
 		}
-		if ok {
-			e.Recorded = Recorded(r.Probes, d, c, r.Dimensions)
+		if o, ok := c.Answer(cmd); ok {
+			out.Outputs = append(out.Outputs, o)
 		}
-		if st, has, _ := r.Snapshots.Status(ctx, d.Mgmt); has {
-			e.Status = st
-		}
-		if r.Policy.Mode != cache.ModeOffline && len(r.Policy.Stale(now, e.Recorded, r.Dimensions)) > 0 && r.Dialer != nil {
-			e.CanConnect = r.Dialer.CanConnect(ctx, d)
-		}
-		entries[i], decisions[i] = e, r.Policy.Decide(now, e, r.Dimensions)
 	}
-	return entries, decisions, nil
+	return out
+}
+
+type storedDevice struct {
+	cache.Entry
+	capture capture.Capture
+	readErr error
+}
+
+func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.Time) storedDevice {
+	e := storedDevice{Entry: cache.Entry{Device: d}}
+	if err := ctx.Err(); err != nil {
+		e.readErr = err
+		return e
+	}
+	st, _, err := r.Snapshots.Status(ctx, d.Mgmt)
+	e.Status, e.readErr = st, storageError(err)
+	if r.Policy.Mode == cache.ModeLive {
+		return e
+	}
+	c, ok, err := r.Snapshots.Load(ctx, d.Mgmt)
+	if err != nil || !ok {
+		e.readErr = errors.Join(e.readErr, storageError(err))
+		return e
+	}
+	e.capture = c
+	e.Recorded = recordedBy(r.Probes, d, c, r.Dimensions, now)
+	if r.Eligible != nil && r.Policy.Mode == cache.ModeAuto {
+		eligible, err := r.Eligible(ctx, d, c)
+		if err != nil {
+			e.readErr = errors.Join(e.readErr, err)
+			clear(e.Recorded)
+		} else {
+			for dim := range e.Recorded {
+				if !eligible[dim] {
+					delete(e.Recorded, dim)
+				}
+			}
+		}
+	}
+	return e
+}
+
+func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.Decision, result batch.Result[capture.Capture], current cache.Receipt) (capture.Capture, cache.Freshness) {
+	d := e.Device
+	attempted := current.Device.Mgmt.IsValid()
+	chosen := e.capture
+	source := cache.SourceStored
+	if r.Policy.Mode != cache.ModeOffline {
+		source = cache.SourceReused
+		chosen = selectEvidence(e.capture, r.Probes, d, r.Dimensions, decision.Stale)
+		// An attempted command also wins when two dimensions share it.
+		chosen.Outputs = append(chosen.Outputs, result.Value.Outputs...)
+		if result.Value.Prompt != "" {
+			chosen.Prompt = result.Value.Prompt
+		}
+	}
+
+	e.Recorded = recordedBy(r.Probes, d, chosen, r.Dimensions, now)
+	receipt := Receipt(d, r.Probes, r.Dimensions, chosen, source, e.readErr)
+	receipt.Stored = !chosen.Empty()
+	if attempted {
+		receipt.Failure = current.Failure
+		if current.Source != cache.SourceUnavailable || chosen.Empty() {
+			receipt.Source, receipt.Stored = current.Source, current.Stored
+		}
+		e.Status = e.Status.Attempted(now, result.Err)
+		receipt.ApplyAttempt(current)
+	} else if decision.Skip != cache.SkipNone && r.Policy.Mode != cache.ModeOffline {
+		if decision.Skip == cache.SkipNoCredentials {
+			receipt.Failure = failure.CodeNoCreds
+		} else {
+			receipt.Failure = e.Status.Failure
+		}
+		for j, dim := range receipt.Dimensions {
+			if slices.Contains(decision.Stale, dim.Dimension) {
+				receipt.Dimensions[j].Source = cache.SourceUnavailable
+			}
+		}
+	}
+	if chosen.Empty() {
+		receipt.Source = cache.SourceUnavailable
+	}
+	f := r.Policy.Fresh(now, e.Entry, r.Dimensions, decision, attempted && result.State == batch.StateSucceeded)
+	f.Receipt = &receipt
+	f.Failure = receipt.Failure
+	return chosen, f
 }
 
 // live reports only this invocation's outputs, including partial captures.
@@ -265,15 +399,18 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 	if r.Dialer == nil {
 		return Refreshed{}, failure.New(failure.CodeNoCreds, "ops: live")
 	}
-	rep, err := collect(ctx, CollectRequest{Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
+	var receipts []cache.Receipt
+	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
 	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
-	for _, item := range rep.Results {
+	out.Receipts = receipts
+	for i, item := range rep.Results {
 		c := item.Value
 		if !c.Empty() {
 			out.Captures = append(out.Captures, c)
 		}
 		entry := cache.Entry{Device: item.Device, Recorded: Recorded(r.Probes, item.Device, c, r.Dimensions)}
 		fr := r.Policy.Fresh(now(), entry, r.Dimensions, cache.Decision{}, item.State == batch.StateSucceeded)
+		fr.Receipt = &out.Receipts[i]
 		if item.Err != nil {
 			fr.Failure = failure.Primary(item.Err)
 			err = errors.Join(err, item.Err)

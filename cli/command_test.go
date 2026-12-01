@@ -3,11 +3,14 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
 )
 
 func TestOutputContract(t *testing.T) {
@@ -51,6 +54,35 @@ func TestOutputContract(t *testing.T) {
 		}
 		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "inventory.list.v1" || doc.Result == nil {
 			t.Fatalf("%v: %s", tc.args, &out)
+		}
+	}
+}
+
+func TestDeviceFlagsArePairedAndValidatedBeforeRun(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		fail bool
+	}{
+		{[]string{"--exclude", "192.0.2.10-20", "query", "--select", "vendor=h3c"}, false},
+		{[]string{"query", "--exclude", "192.0.2.10-300"}, true},
+		{[]string{"query", "--exclude="}, true},
+	} {
+		root := &cobra.Command{Use: "test", SilenceUsage: true, SilenceErrors: true}
+		root.PersistentFlags().StringArray("select", nil, "")
+		called := false
+		root.AddCommand(&cobra.Command{Use: "query", RunE: func(cmd *cobra.Command, _ []string) error {
+			called = true
+			s, err := cli.DeviceSelector(cmd)
+			if err == nil && s.Match(device.Device{Mgmt: netip.MustParseAddr("192.0.2.11"), Vendor: "h3c"}) {
+				t.Fatal("excluded device selected")
+			}
+			return err
+		}})
+		cli.Configure(root)
+		root.SetArgs(tc.args)
+		err := root.ExecuteContext(t.Context())
+		if tc.fail && (err == nil || !strings.Contains(err.Error(), "--exclude")) || !tc.fail && err != nil || called == tc.fail {
+			t.Fatalf("%v: called %v, error %v", tc.args, called, err)
 		}
 	}
 }

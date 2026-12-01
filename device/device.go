@@ -61,7 +61,8 @@ func (d Device) Validate() error {
 	if !d.Mgmt.IsValid() {
 		return fmt.Errorf("device: %q has no management address", d.ID)
 	}
-	if !idPattern.MatchString(d.ID) {
+	// A default ID can be a compressed IPv6 address starting with "::".
+	if !idPattern.MatchString(d.ID) && (d.Mgmt.Zone() != "" || d.ID != d.Mgmt.String()) {
 		return fmt.Errorf("device: invalid id %q", d.ID)
 	}
 	for _, k := range slices.Sorted(maps.Keys(d.Labels)) {
