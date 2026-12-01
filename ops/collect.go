@@ -399,6 +399,9 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 	if r.Dialer == nil {
 		return Refreshed{}, failure.New(failure.CodeNoCreds, "ops: live")
 	}
+	if r.OnPlan != nil && len(r.Devices) > 0 && ctx.Err() == nil {
+		r.OnPlan(len(r.Devices))
+	}
 	var receipts []cache.Receipt
 	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
 	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
