@@ -66,6 +66,9 @@ func configureCommand(cmd *cobra.Command, run *Invocation) {
 }
 
 func validateFlags(cmd *cobra.Command) error {
+	if err := cmd.ValidateFlagGroups(); err != nil {
+		return fmt.Errorf("%w: %w", ErrUsage, err)
+	}
 	flags := cmd.Flags()
 	if flags.Changed("select") || flags.Changed("exclude") {
 		if _, err := DeviceSelector(cmd); err != nil {

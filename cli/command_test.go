@@ -3,6 +3,8 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/netip"
 	"strings"
 	"testing"
@@ -12,6 +14,28 @@ import (
 	"github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 )
+
+func TestCommandErrorsPreserveTheirCause(t *testing.T) {
+	root := &cobra.Command{Use: "app", SilenceUsage: true, SilenceErrors: true, RunE: func(*cobra.Command, []string) error {
+		t.Fatal("invalid flags reached handler")
+		return nil
+	}}
+	root.Flags().Bool("online", false, "")
+	root.Flags().Bool("offline", false, "")
+	root.MarkFlagsMutuallyExclusive("online", "offline")
+	cli.Configure(root)
+	root.SetArgs([]string{"--online", "--offline"})
+	if err := root.ExecuteContext(t.Context()); !errors.Is(err, cli.ErrUsage) {
+		t.Fatalf("expected usage error, got %v", err)
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	out := cli.CheckedWriter(writer)
+	if _, err := io.WriteString(out, "result"); !errors.Is(err, io.ErrClosedPipe) || !errors.Is(out.Err(), err) {
+		t.Fatalf("write %v, recorded %v", err, out.Err())
+	}
+}
 
 func TestOutputContract(t *testing.T) {
 	for _, tc := range []struct {
