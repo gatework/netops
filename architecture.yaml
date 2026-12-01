@@ -39,6 +39,7 @@ declared:
   - ./bootstrap
   - ./cli
   - ./cli/settings
+  - ./cli/cachecmd
   - ./term
   - ./ops
   - ./event

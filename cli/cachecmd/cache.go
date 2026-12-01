@@ -1,0 +1,138 @@
+// Package cachecmd provides operator commands for environment-scoped runtime evidence.
+package cachecmd
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/cli"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/term"
+)
+
+// Scope identifies the environment and devices visible to a cache operation.
+type Scope struct {
+	Profile bootstrap.Environment
+	Members *device.Inventory
+}
+
+// Open reads the local inventory and limits it to the operator selection and supported devices.
+func Open(ctx context.Context, profile bootstrap.Environment, selection device.Selector, supports func(device.Device) bool) (Scope, error) {
+	inv, err := inventory.ReadFile(ctx, profile.Inventory)
+	if err != nil {
+		return Scope{}, err
+	}
+	var targets []device.Device
+	for _, d := range inv.Select(selection) {
+		if supports == nil || supports(d) {
+			targets = append(targets, d)
+		}
+	}
+	selected, _ := device.New(targets)
+	return Scope{Profile: profile, Members: selected}, nil
+}
+
+// Command uses the application's settings and selectors to resolve its local cache.
+func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
+	parent := &cobra.Command{Use: "cache", Short: "管理环境中的设备运行回显"}
+	var preview bool
+	imp := &cobra.Command{Use: "import DIR", Short: "按设备清单合并离线回显", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		scope, err := resolve(cmd)
+		if err != nil {
+			return err
+		}
+		fleet := snapshot.NewFleet(scope.Profile.CacheDir, scope.Members)
+		result, err := fleet.Import(cmd.Context(), args[0], preview)
+		if err != nil {
+			return err
+		}
+		doc := struct {
+			snapshot.ImportResult
+
+			Environment string `json:"environment"`
+			DryRun      bool   `json:"dry_run"`
+		}{ImportResult: result, Environment: scope.Profile.Name, DryRun: preview}
+		if jsonOutput(cmd) {
+			return cli.WriteCommandResult(cmd, doc, nil)
+		}
+		action := "已更新"
+		if preview {
+			action = "预计更新"
+		}
+		return term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", scope.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped))
+	}}
+	imp.Flags().BoolVar(&preview, "dry-run", false, "仅预览导入结果")
+	status := &cobra.Command{Use: "status", Short: "显示所选设备的缓存覆盖与最近采集状态", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		scope, err := resolve(cmd)
+		if err != nil {
+			return err
+		}
+		return scope.status(cmd)
+	}}
+	parent.AddCommand(imp, status)
+	return parent
+}
+
+func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }
+
+type deviceStatus struct {
+	ID         string        `json:"device"`
+	Answers    int           `json:"answers"`
+	RecordedAt time.Time     `json:"recorded_at,omitzero"`
+	Attempt    *cache.Status `json:"attempt,omitempty"`
+}
+
+func (s Scope) status(cmd *cobra.Command) error {
+	f := snapshot.NewFleet(s.Profile.CacheDir, s.Members)
+	rows := make([]deviceStatus, 0)
+	for _, d := range s.Members.All() {
+		c, _, err := f.Load(cmd.Context(), d.Mgmt)
+		if err != nil {
+			return err
+		}
+		row := deviceStatus{ID: d.ID, RecordedAt: c.RecordedAt()}
+		for _, out := range c.Outputs {
+			if out.OK() {
+				row.Answers++
+			}
+		}
+		st, ok, err := f.Status(cmd.Context(), d.Mgmt)
+		if err != nil {
+			return err
+		}
+		if ok {
+			row.Attempt = &st
+		}
+		rows = append(rows, row)
+	}
+	if jsonOutput(cmd) {
+		return cli.WriteCommandResult(cmd, struct {
+			Environment string         `json:"environment"`
+			Devices     []deviceStatus `json:"devices"`
+		}{s.Profile.Name, rows}, nil)
+	}
+	w := cmd.OutOrStdout()
+	if err := term.Printf(w, "环境 %s，设备 %d 台\n", s.Profile.Name, len(rows)); err != nil {
+		return err
+	}
+	table := term.NewTable("设备", "成功回显", "采集时间", "最近失败")
+	for _, row := range rows {
+		at, reason := "—", "—"
+		if !row.RecordedAt.IsZero() {
+			at = row.RecordedAt.Format(time.RFC3339)
+		}
+		if row.Attempt != nil && row.Attempt.Failed() {
+			reason = string(row.Attempt.Failure)
+		}
+		table.Add(row.ID, fmt.Sprint(row.Answers), at, reason)
+	}
+	_, err := table.Render(w, 0)
+	return err
+}
