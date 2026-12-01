@@ -30,6 +30,8 @@ type CollectRequest struct {
 	Workers    int
 	Timeout    time.Duration
 	Events     batch.Events[capture.Capture]
+	// RequireIdentity binds stored captures to this inventory device and view.
+	RequireIdentity bool
 	// OnCapture, when set, sees each device's fresh capture before it is
 	// merged into the store, for derived records such as sighting logs.
 	// Its error fails the device.
@@ -140,6 +142,10 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		})
 	}
 	fresh.Host = d.Mgmt
+	key := cache.DeviceKey(d, d.Labels["view"])
+	if r.RequireIdentity {
+		fresh.DeviceKey = key
+	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	merged := fresh
@@ -160,6 +166,9 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	st, _, readErr := r.Snapshots.Status(persistCtx, d.Mgmt)
 	var statusErr error
 	if readErr == nil {
+		if st.Receipt != nil && st.Receipt.DeviceKey() != key {
+			st = cache.Status{}
+		}
 		st = st.Attempted(started, err)
 		st.Receipt = &receipt
 		statusErr = r.Snapshots.SetStatus(persistCtx, d.Mgmt, st)
@@ -197,6 +206,9 @@ type RefreshRequest struct {
 	// OnPlan, when set, receives the number of devices that actually need
 	// collection. It runs once before the first group, only for a nonempty plan.
 	OnPlan func(devices int)
+	// RequireIdentity permits automatic reuse only for captures bound to the
+	// selected device, platform and logical view. Offline replay supports legacy files.
+	RequireIdentity bool
 	// Eligible checks decoded completeness before a stored dimension may be reused.
 	Eligible  func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error)
 	OnCapture func(ctx context.Context, d device.Device, fresh capture.Capture) error
@@ -328,7 +340,7 @@ func (r RefreshRequest) refresh(ctx context.Context) (Refreshed, error) {
 		request := CollectRequest{
 			Devices: g.Devices, Dimensions: g.Dimensions, Probes: r.Probes, Dialer: r.Dialer,
 			Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events,
-			OnCapture: r.OnCapture, Now: now, Notify: r.Notify,
+			OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now, Notify: r.Notify,
 			OnReceipt: func(receipt cache.Receipt) { receipts[receipt.Device.Mgmt] = receipt },
 		}
 		rep, err := runCollection(ctx, request, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
@@ -406,7 +418,7 @@ func (r RefreshRequest) refreshOne(ctx context.Context, request CollectRequest, 
 
 // selectEvidence copies only explicitly reusable, unattempted commands.
 func selectEvidence(c capture.Capture, p Probes, d device.Device, dims, stale []evidence.Dimension) capture.Capture {
-	out := capture.Capture{Host: d.Mgmt, Prompt: c.Prompt}
+	out := capture.Capture{Host: d.Mgmt, Prompt: c.Prompt, DeviceKey: c.DeviceKey}
 	var exclude []string
 	if len(stale) > 0 {
 		exclude = Commands(p, d, stale)
@@ -436,12 +448,20 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 	}
 	st, _, err := r.Snapshots.Status(ctx, d.Mgmt)
 	e.Status, e.readErr = st, storageError(err)
+	key := cache.DeviceKey(d, d.Labels["view"])
+	otherDevice := st.Receipt != nil && st.Receipt.DeviceKey() != key
+	if otherDevice || st.Receipt == nil && r.RequireIdentity {
+		e.Status = cache.Status{}
+	}
 	if r.Policy.Mode == cache.ModeLive {
 		return e
 	}
 	c, ok, err := r.Snapshots.Load(ctx, d.Mgmt)
 	if err != nil || !ok {
 		e.readErr = errors.Join(e.readErr, storageError(err))
+		return e
+	}
+	if r.Policy.Mode != cache.ModeOffline && c.DeviceKey != key && (r.RequireIdentity || c.DeviceKey != "" || otherDevice) {
 		return e
 	}
 	e.capture = c
@@ -471,6 +491,9 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		source = cache.SourceReused
 		chosen = selectEvidence(e.capture, r.Probes, d, r.Dimensions, decision.Stale)
 		// An attempted command also wins when two dimensions share it.
+		if chosen.Empty() {
+			chosen.DeviceKey = result.Value.DeviceKey
+		}
 		chosen.Outputs = append(chosen.Outputs, result.Value.Outputs...)
 		if result.Value.Prompt != "" {
 			chosen.Prompt = result.Value.Prompt
@@ -517,7 +540,7 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		r.OnPlan(len(r.Devices))
 	}
 	var receipts []cache.Receipt
-	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
+	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now}, true)
 	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
 	out.Receipts = receipts
 	for i, item := range rep.Results {

@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
@@ -299,14 +300,18 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C]) Outcome
 			o.Record.Identity.PlanDigest = pd
 		}
 		if opErr != nil || closeErr != nil {
-			_ = journal.Write(context.WithoutCancel(ctx), o.Record)
+			if err := persistFinal(ctx, journal, &o.Record); err != nil {
+				o.Codes = append(o.Codes, failure.CodeStorage)
+			}
 		}
 	} else if opErr != nil && o.Record.Status.Success() && len(o.Codes) == 0 {
 		o.Codes = append(o.Codes, failure.Primary(opErr))
 	}
 	if rec, changed := apply.Settle(o.Record, closeErr); changed {
 		o.Record = rec
-		_ = journal.Write(context.WithoutCancel(ctx), rec)
+		if err := persistFinal(ctx, journal, &o.Record); err != nil {
+			o.Codes = append(o.Codes, failure.CodeStorage)
+		}
 	}
 	return o
 }
@@ -455,12 +460,27 @@ func Rollback[C any](ctx context.Context, r RollbackRequest[C]) (apply.Record, e
 	})
 	if settled, changed := apply.Settle(rec, closeErr); changed && rec.Status != "" {
 		rec = settled
-		_ = r.Journal.Write(context.WithoutCancel(ctx), rec)
+		runErr = errors.Join(runErr, persistFinal(ctx, r.Journal, &rec))
 	}
-	if err := errors.Join(runErr, opErr); err != nil {
+	if err := errors.Join(runErr, opErr, closeErr); err != nil {
 		return rec, fmt.Errorf("ops: rollback: %w", err)
 	}
 	return rec, nil
+}
+
+// persistFinal records outcomes learned after apply.Run (including close).
+func persistFinal(ctx context.Context, journal apply.Journal, rec *apply.Record) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), apply.DefaultPersistTimeout)
+	defer cancel()
+	if journal == nil {
+		rec.Unconfirmed = true
+		return failure.New(failure.CodeStorage, "ops: missing journal")
+	}
+	if err := journal.Write(ctx, *rec); err != nil {
+		rec.Unconfirmed = true
+		return failure.Wrap(failure.CodeStorage, "ops: final journal", err)
+	}
+	return nil
 }
 
 // scheduled checks that waves name every planned device exactly once.
@@ -470,6 +490,10 @@ func scheduled[C any](waves []rollout.Wave, byID map[string]*change.Plan[C]) err
 		for _, d := range w.Devices {
 			if byID[d.ID] == nil || seen[d.ID] {
 				return fmt.Errorf("ops: deploy: wave %d names %s without a plan or twice", w.Index, d.ID)
+			}
+			target := byID[d.ID].Target()
+			if cache.DeviceKey(d, d.Labels["view"]) != cache.DeviceKey(target, target.Labels["view"]) {
+				return fmt.Errorf("ops: deploy: wave %d target differs from plan for %s", w.Index, d.ID)
 			}
 			seen[d.ID] = true
 		}

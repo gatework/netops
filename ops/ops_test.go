@@ -2,6 +2,7 @@ package ops_test
 
 import (
 	"context"
+	"errors"
 	"net/netip"
 	"slices"
 	"strings"
@@ -197,8 +198,9 @@ func TestBackupCompareCompliance(t *testing.T) {
 }
 
 type journals struct {
-	mu   sync.Mutex
-	recs map[string][]apply.Record
+	mu              sync.Mutex
+	closePersistErr error
+	recs            map[string][]apply.Record
 }
 
 func (j *journals) For(p *change.Plan[fake.Config]) apply.Journal {
@@ -217,7 +219,13 @@ type writer struct {
 	key string
 }
 
-func (w writer) Write(_ context.Context, r apply.Record) error {
+func (w writer) Write(ctx context.Context, r apply.Record) error {
+	if r.Stage == apply.StageClose && w.j.closePersistErr != nil {
+		if _, ok := ctx.Deadline(); !ok {
+			return errors.New("missing final journal deadline")
+		}
+		return w.j.closePersistErr
+	}
 	w.j.mu.Lock()
 	defer w.j.mu.Unlock()
 	if w.j.recs == nil {
@@ -530,5 +538,26 @@ func TestReuseRequiresEveryCommandAndEligibleDimension(t *testing.T) {
 	}
 	if opens := dialer.Opens(); opens != 2 {
 		t.Fatalf("expected 2 actual sessions, got %d", opens)
+	}
+}
+
+func TestDeployAndRollbackReportFailedFinalJournal(t *testing.T) {
+	t.Parallel()
+	dialer, lab := lab(1, "hostname sw")
+	ps := plans(t, 1, "ntp 1", lab)
+	j := &journals{closePersistErr: errors.New("journal unavailable")}
+	dialer.CloseErr = failure.New(failure.CodeClosed, "logout")
+	req := ops.DeployRequest[fake.Config]{Plans: ps, Dialer: dialer, Read: fake.Read, Journal: j.For, Now: func() time.Time { return t0 }}
+	rep, err := ops.Deploy(t.Context(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := rep.Waves[0].Outcomes[0]
+	if o.Record.Status != apply.StatusUncertain || !o.Record.Unconfirmed || !slices.Contains(o.Codes, failure.CodeStorage) || j.last("chg/sw1").Status != apply.StatusVerified {
+		t.Fatalf("deploy: %+v", o)
+	}
+	rec, err := ops.Rollback(t.Context(), ops.RollbackRequest[fake.Config]{Plan: ps[0], Observed: o.Record.Observed, Meta: change.Meta{ID: "undo", Created: t0, Author: "operator"}, Read: fake.Read, Dialer: dialer, Journal: j.For(ps[0]), Now: func() time.Time { return t0 }})
+	if !errors.Is(err, dialer.CloseErr) || !errors.Is(err, j.closePersistErr) || !rec.Unconfirmed || rec.Status != apply.StatusUncertain || len(lab["sw1"].Writes()) != 2 {
+		t.Fatalf("rollback: %+v %v, writes %v", rec, err, lab["sw1"].Writes())
 	}
 }

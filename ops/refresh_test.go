@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -264,5 +265,46 @@ func TestAutoRefreshRechecksAfterConcurrentMiss(t *testing.T) {
 	}
 	if reused != 1 || dialer.Opens() != 1 {
 		t.Fatalf("reused %d, opened %d", reused, dialer.Opens())
+	}
+}
+
+func TestRefreshRequiresKnownInventoryIdentity(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ds := devices(2)
+	ds[1].Mgmt = ds[0].Mgmt
+	dialer, lab := lab(2)
+	if err := st.Save(t.Context(), capture.Capture{Host: ds[0].Mgmt, Outputs: []capture.Output{{Command: "show clients", Raw: "legacy", RecordedAt: t0}}}); err != nil {
+		t.Fatal(err)
+	}
+	req := ops.RefreshRequest{Dimensions: []evidence.Dimension{"clients"}, Probes: probes, Dialer: dialer, Snapshots: st, RequireIdentity: true, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour}, Now: func() time.Time { return t0 }}
+	req.Devices = ds[:1]
+	req.Policy.Mode = cache.ModeOffline
+	old, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(old.Captures) != 1 || old.Captures[0].Outputs[0].Raw != "legacy" {
+		t.Fatalf("offline legacy: %+v, %v", old, err)
+	}
+	req.Policy.Mode = cache.ModeAuto
+	targets := []device.Device{ds[0], ds[1], ds[1].Clone(), ds[1].Clone()}
+	targets[2].Platform = "another"
+	targets[3].Platform = "another"
+	targets[3].Labels = map[string]string{"view": "other"}
+	for i, d := range targets {
+		want := "fresh " + d.ID + d.Platform + d.Labels["view"]
+		lab[d.ID].Answer("show clients", want)
+		req.Devices = []device.Device{d}
+		for _, source := range []cache.Source{cache.SourceCollected, cache.SourceReused} {
+			res, err := ops.Refresh(t.Context(), req)
+			if err != nil || len(res.Captures) != 1 || len(res.Receipts) != 1 || res.Receipts[0].Source != source || dialer.Opens() != i+1 {
+				t.Fatalf("%s: opens %d, result %+v, %v", want, dialer.Opens(), res, err)
+			}
+			c := res.Captures[0]
+			if len(c.Outputs) != 1 || !strings.Contains(c.Outputs[0].Raw, want) || c.DeviceKey != cache.DeviceKey(d, d.Labels["view"]) {
+				t.Fatalf("wrong capture: %+v", c)
+			}
+		}
 	}
 }

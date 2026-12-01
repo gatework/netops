@@ -101,9 +101,12 @@ func (o Output) Body(ctx context.Context, isPrompt func(string) bool) ([]parse.L
 
 // Capture is every output collected from one device.
 type Capture struct {
-	Host    netip.Addr `json:"host"`
-	Prompt  string     `json:"prompt,omitempty"`
-	Outputs []Output   `json:"outputs"`
+	// DeviceKey identifies the inventory device, platform and logical view
+	// that supplied these outputs. Earlier portable captures may omit it.
+	DeviceKey string     `json:"device_key,omitempty"`
+	Host      netip.Addr `json:"host"`
+	Prompt    string     `json:"prompt,omitempty"`
+	Outputs   []Output   `json:"outputs"`
 }
 
 // Output returns the output for command. When a command appears more than
@@ -154,7 +157,11 @@ func (c Capture) Empty() bool { return len(c.Outputs) == 0 }
 // Command order follows first appearance, older capture first. The newer
 // prompt wins when set. Neither input is modified.
 func (c Capture) Merge(newer Capture) Capture {
-	out := Capture{Host: c.Host, Prompt: c.Prompt}
+	if c.DeviceKey != newer.DeviceKey {
+		newer.Outputs = slices.Clone(newer.Outputs)
+		return newer
+	}
+	out := Capture{Host: c.Host, Prompt: c.Prompt, DeviceKey: c.DeviceKey}
 	if newer.Host.IsValid() {
 		out.Host = newer.Host
 	}

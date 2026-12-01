@@ -44,6 +44,7 @@ var ErrCorrupt = errors.New("snapshot: corrupt capture")
 // Sidecar describes one stored output. Field names follow the
 // net-connector batch layout.
 type Sidecar struct {
+	DeviceKey    string    `json:"device_key,omitempty"`
 	Schema       int       `json:"schema,omitempty"`
 	Command      string    `json:"command"`
 	Success      bool      `json:"success"`
@@ -277,14 +278,17 @@ func (s *Store) SetStatus(ctx context.Context, host netip.Addr, st cache.Status)
 	}
 	if ok {
 		// A slower, older attempt cannot replace a newer failure or success.
-		lastSuccess := st.LastSuccess
-		if prev.LastSuccess.After(lastSuccess) {
-			lastSuccess = prev.LastSuccess
+		sameDevice := st.Receipt == nil || prev.Receipt == nil || st.Receipt.DeviceKey() == prev.Receipt.DeviceKey()
+		latestSuccess := st.LastSuccess
+		if prev.LastSuccess.After(latestSuccess) {
+			latestSuccess = prev.LastSuccess
 		}
 		if prev.LastAttempt.After(st.LastAttempt) {
 			st = prev
 		}
-		st.LastSuccess = lastSuccess
+		if sameDevice {
+			st.LastSuccess = latestSuccess
+		}
 	}
 	_, err = s.root.WriteJSON(ctx, statusDir+"/"+host.String()+".json", st)
 	return err
@@ -292,11 +296,21 @@ func (s *Store) SetStatus(ctx context.Context, host netip.Addr, st cache.Status)
 
 // StatusHosts includes devices that failed before producing any command output.
 func (s *Store) StatusHosts() ([]netip.Addr, error) {
-	hosts, err := s.Hosts()
+	return statusHosts(s.Root(), true)
+}
+
+// ListStatusHosts enumerates capture and status-only hosts in an existing
+// snapshot directory without opening or creating a private store.
+func ListStatusHosts(root string) ([]netip.Addr, error) {
+	return statusHosts(root, false)
+}
+
+func statusHosts(root string, includeBackup bool) ([]netip.Addr, error) {
+	hosts, err := hosts(root, includeBackup)
 	if err != nil {
 		return nil, err
 	}
-	files, err := os.ReadDir(filepath.Join(s.Root(), statusDir))
+	files, err := os.ReadDir(filepath.Join(root, statusDir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return hosts, nil
 	}
@@ -553,6 +567,10 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 		if err != nil {
 			return capture.Capture{}, err
 		}
+		if len(c.Outputs) != 0 && c.DeviceKey != meta.DeviceKey {
+			return capture.Capture{}, fmt.Errorf("%w: conflicting device identity", ErrCorrupt)
+		}
+		c.DeviceKey = meta.DeviceKey
 		if p := cleanPrompt(meta.PromptAfter); p != "" {
 			c.Prompt = p
 		}
@@ -653,7 +671,7 @@ func WriteDir(ctx context.Context, dir string, c capture.Capture) (err error) {
 		}
 	}()
 	for i, o := range c.Outputs {
-		if err := writeOutput(ctx, staging, i+1, c.Prompt, o); err != nil {
+		if err := writeOutput(ctx, staging, i+1, c.Prompt, c.DeviceKey, o); err != nil {
 			return err
 		}
 	}
@@ -663,7 +681,7 @@ func WriteDir(ctx context.Context, dir string, c capture.Capture) (err error) {
 	return replaceDir(staging, dir)
 }
 
-func writeOutput(ctx context.Context, dir string, n int, prompt string, o capture.Output) error {
+func writeOutput(ctx context.Context, dir string, n int, prompt, deviceKey string, o capture.Output) error {
 	if len(o.Raw) > MaxOutput {
 		return fmt.Errorf("snapshot: output of %q exceeds %d bytes", o.Command, MaxOutput)
 	}
@@ -677,7 +695,7 @@ func writeOutput(ctx context.Context, dir string, n int, prompt string, o captur
 		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
 	}
 	meta := Sidecar{
-		Schema: Schema, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
+		Schema: Schema, DeviceKey: deviceKey, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
 		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
 	}
