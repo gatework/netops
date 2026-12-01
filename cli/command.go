@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // ErrUsage identifies an invalid command or incompatible output options.
@@ -17,11 +18,22 @@ func Configure(root *cobra.Command) *Invocation {
 	if root.PersistentFlags().Lookup("env-file") == nil {
 		root.PersistentFlags().String("env-file", "", "凭据文件")
 	}
-	root.PersistentFlags().String("format", "", "输出格式（text、json，其他格式见子命令帮助）")
+	FormatFlags(root.PersistentFlags())
 	root.SetFlagErrorFunc(flagError)
 	configureHelp(root)
 	configureCommand(root, run)
 	return run
+}
+
+// FormatFlags binds the common output options on the root persistent flag set.
+// It preserves options already bound by the application.
+func FormatFlags(flags *pflag.FlagSet) {
+	if flags.Lookup("format") == nil {
+		flags.String("format", "", "输出格式（text、json，其他格式见子命令帮助）")
+	}
+	if flags.Lookup("json") == nil {
+		flags.Bool("json", false, "输出 JSON")
+	}
 }
 
 func configureCommand(cmd *cobra.Command, run *Invocation) {
@@ -72,6 +84,14 @@ func validateFlags(cmd *cobra.Command) error {
 			return fmt.Errorf("%w: --max-age 需要 --collect", ErrUsage)
 		}
 	}
+	return ValidateFormat(cmd)
+}
+
+// ValidateFormat checks --format against --json before a command runs. A JSON
+// format selection sets the command's existing --json option. Subcommands may
+// validate additional formats when they declare their own --format flag.
+func ValidateFormat(cmd *cobra.Command) error {
+	flags := cmd.Flags()
 	if !flags.Changed("format") {
 		return nil
 	}

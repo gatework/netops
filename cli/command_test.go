@@ -58,6 +58,30 @@ func TestOutputContract(t *testing.T) {
 	}
 }
 
+func TestFormatFlagsSupportStandaloneCommands(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		fail bool
+	}{
+		{[]string{"read", "--format=json"}, false},
+		{[]string{"--json", "read"}, false},
+		{[]string{"read", "--format=json", "--json=false"}, true},
+		{[]string{"read", "--format=unknown"}, true},
+	} {
+		root := &cobra.Command{Use: "test", SilenceUsage: true, SilenceErrors: true}
+		var asJSON bool
+		root.PersistentFlags().BoolVar(&asJSON, "json", false, "machine output")
+		cli.FormatFlags(root.PersistentFlags())
+		called := false
+		root.AddCommand(&cobra.Command{Use: "read", PreRunE: func(cmd *cobra.Command, _ []string) error { return cli.ValidateFormat(cmd) }, Run: func(_ *cobra.Command, _ []string) { called = true }})
+		root.SetArgs(tt.args)
+		err := root.ExecuteContext(t.Context())
+		if (err != nil) != tt.fail || called == tt.fail || called && !asJSON || root.PersistentFlags().Lookup("env-file") != nil {
+			t.Errorf("%v: called %v, JSON %v, err %v", tt.args, called, asJSON, err)
+		}
+	}
+}
+
 func TestDeviceFlagsArePairedAndValidatedBeforeRun(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 )
@@ -24,6 +25,7 @@ const (
 )
 
 type receipt struct {
+	Identity           *device.Device `json:"device"`
 	Source             cache.Source
 	Format             string
 	timeBasis          string
@@ -127,7 +129,10 @@ func (rs receipts) match(e Entry) Record {
 		r.Status, r.Reason = StatusMissing, "receipt_missing"
 	case (e.Name != "" && e.Name != row.Name) || (e.Vendor != "" && e.Vendor != row.Vendor):
 		r.Status, r.Reason = StatusConflict, "receipt_identity"
+	case e.identity != nil && row.Identity != nil && !e.matchesTarget(*row.Identity):
+		r.Status, r.Reason = StatusConflict, "receipt_identity"
 	default:
+		r.identityVerified = e.identity != nil && e.identity.ID != "" && row.Identity != nil && row.Identity.ID != ""
 		r.Source, r.Format = row.Source, row.Format
 		switch row.Status {
 		case "backed_up":

@@ -383,8 +383,10 @@ func TestDeploy(t *testing.T) {
 
 // configDialer hands out sessions that read the configuration themselves.
 type configDialer struct {
-	text string
-	err  error
+	text     string
+	err      error
+	closeErr error
+	legacy   map[string]ops.Dialer
 }
 
 type configSession struct {
@@ -396,8 +398,11 @@ func (s configSession) Config(context.Context) (string, error) { return s.d.text
 
 func (d *configDialer) CanConnect(context.Context, device.Device) bool { return true }
 
-func (d *configDialer) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
-	return fn(ctx, configSession{d: d}), nil
+func (d *configDialer) Open(ctx context.Context, target device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	if legacy := d.legacy[target.ID]; legacy != nil {
+		return legacy.Open(ctx, target, fn)
+	}
+	return fn(ctx, configSession{d: d}), d.closeErr
 }
 
 // Backup prefers the session's own configuration reader, so platform
@@ -423,6 +428,38 @@ func TestBackupPrefersConfigReader(t *testing.T) {
 	rep, _ = ops.Backup(t.Context(), req(&configDialer{err: failure.New(failure.CodeIncomplete, "x").Because("config_truncated")}, a))
 	if len(rep.Results) != 1 || failure.Primary(rep.Results[0].Err) != failure.CodeIncomplete {
 		t.Fatalf("truncated: %+v", rep)
+	}
+}
+
+func TestConfigurationFallbackIsPerSession(t *testing.T) {
+	t.Parallel()
+	fallback, _ := lab(2)
+	targets := devices(2)
+	d := &configDialer{text: "hostname sw1", legacy: map[string]ops.Dialer{targets[1].ID: fallback}}
+	a, err := archive.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ops.BackupRequest{Devices: targets, Dialer: d, Archive: a, Dialect: func(device.Device) config.Dialect { return config.Cisco() }}
+	for _, want := range []failure.Code{failure.CodeUnset, failure.CodeClosed} {
+		if want == failure.CodeClosed {
+			d.closeErr = failure.New(want, "close")
+			d.text = "hostname updated"
+		}
+		b, err := ops.Backup(t.Context(), req)
+		if err != nil || len(b.Results) != 2 || failure.Primary(b.Results[0].Err) != want || failure.Primary(b.Results[1].Err) != failure.CodeUnsupported {
+			t.Fatalf("backup with optional command: %+v, %v", b.Results, err)
+		}
+		s, err := ops.CheckSync(t.Context(), ops.CheckSyncRequest{Devices: targets, Dialer: d, Versions: a, Dialect: req.Dialect})
+		if err != nil || len(s.Results) != 2 || failure.Primary(s.Results[0].Err) != want || failure.Primary(s.Results[1].Err) != failure.CodeUnsupported {
+			t.Fatalf("check sync with optional command: %+v, %v", s.Results, err)
+		}
+		if want == failure.CodeUnset && s.Results[0].Value.Status != ops.SyncInSync {
+			t.Errorf("verified configuration: %+v", s.Results[0])
+		}
+	}
+	if versions, err := a.Versions(t.Context(), targets[0].ID); err != nil || len(versions) != 1 {
+		t.Fatalf("archived after close failure: %+v, %v", versions, err)
 	}
 }
 

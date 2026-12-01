@@ -5,18 +5,104 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/internal/fake"
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/snapshot"
 )
+
+func TestReadPlansOnceAndDeliversEveryTarget(t *testing.T) {
+	t.Parallel()
+	for _, mode := range []cache.Mode{cache.ModeAuto, cache.ModeLive} {
+		for _, scenario := range []string{"mixed result", "cancel between groups", "reuse first"} {
+			if mode == cache.ModeLive && scenario == "reuse first" {
+				continue
+			}
+			t.Run(string(mode)+"/"+scenario, func(t *testing.T) {
+				t.Parallel()
+				store, err := snapshot.Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				targets := devices(2)
+				dialer, lab := lab(2)
+				wantPlan := 2
+				wantSources := []cache.Source{cache.SourceCollected, cache.SourceCollected}
+				wantFailures := make([]failure.Code, 2)
+				switch scenario {
+				case "mixed result":
+					lab[targets[0].ID].Unreachable = true
+					wantSources[0], wantFailures[0] = cache.SourceUnavailable, failure.CodeUnreachable
+				case "cancel between groups":
+					wantSources[1], wantFailures[1] = cache.SourceUnavailable, failure.CodeCancelled
+				case "reuse first":
+					if err := store.Save(t.Context(), capture.Capture{Host: targets[0].Mgmt, Outputs: []capture.Output{{Command: "show clients", Raw: "stored", RecordedAt: t0}}}); err != nil {
+						t.Fatal(err)
+					}
+					wantPlan, wantSources[0] = 1, cache.SourceReused
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var plans []int
+				var received int
+				err = ops.Read(ctx, ops.RefreshRequest{Devices: []device.Device{targets[1], targets[0]}, Dimensions: []evidence.Dimension{"clients"},
+					Probes: probes, Snapshots: store, Dialer: dialer, Workers: 1, Now: func() time.Time { return t0 },
+					Policy: cache.Policy{Mode: mode, DefaultTTL: time.Hour}, OnPlan: func(n int) {
+						if dialer.Opens() != 0 {
+							t.Error("plan delivered after opening a session")
+						}
+						plans = append(plans, n)
+					},
+				}, func(group ops.Refreshed) error {
+					if len(group.Receipts) != 1 || len(group.Freshness) != 1 || received >= len(targets) {
+						t.Fatalf("unexpected group: %+v", group)
+					}
+					r := group.Receipts[0]
+					if r.Device.ID != targets[received].ID || r.Source != wantSources[received] || r.Failure != wantFailures[received] || group.Freshness[0].Failure != r.Failure {
+						t.Errorf("receipt %d: %+v, freshness %+v", received, r, group.Freshness[0])
+					}
+					if r.Source == cache.SourceUnavailable && (r.Stored || len(group.Captures) != 0) {
+						t.Errorf("unavailable result returned evidence: %+v", r)
+					}
+					received++
+					if received == 1 {
+						if dialer.Opens() > 1 {
+							t.Errorf("next group already contacted: %d sessions", dialer.Opens())
+						}
+						if scenario == "cancel between groups" {
+							cancel()
+						}
+					}
+					return nil
+				})
+				if received != 2 || !slices.Equal(plans, []int{wantPlan}) {
+					t.Fatalf("received %d, plans %v", received, plans)
+				}
+				switch {
+				case scenario == "cancel between groups":
+					if !errors.Is(err, context.Canceled) || dialer.Opens() != 1 {
+						t.Errorf("cancelled read: %d sessions, %v", dialer.Opens(), err)
+					}
+				case mode == cache.ModeLive:
+					if failure.Primary(err) != failure.CodeUnreachable {
+						t.Errorf("live read: %v", err)
+					}
+				case err != nil:
+					t.Error(err)
+				}
+			})
+		}
+	}
+}
 
 func TestRefreshValidatesEveryCommandTime(t *testing.T) {
 	t.Parallel()

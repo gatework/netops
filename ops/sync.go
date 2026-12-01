@@ -47,7 +47,8 @@ type Synced struct {
 // CheckSyncRequest compares running configurations with the archive
 // without writing to it.
 type CheckSyncRequest struct {
-	Devices  []device.Device
+	Devices []device.Device
+	// Command supplies the fallback for sessions without ConfigReader.
 	Command  func(device.Device) string
 	Dialect  func(device.Device) config.Dialect
 	Dialer   Dialer
@@ -65,7 +66,7 @@ type CheckSyncRequest struct {
 // version, publishing config.out_of_sync for devices that changed. It is
 // read-only on both the devices and the archive.
 func CheckSync(ctx context.Context, r CheckSyncRequest) (batch.Report[Synced], error) {
-	if r.Dialer == nil || r.Versions == nil || r.Command == nil || r.Dialect == nil {
+	if r.Dialer == nil || r.Versions == nil || r.Dialect == nil {
 		return batch.Report[Synced]{}, fmt.Errorf("ops: check sync: missing dependency")
 	}
 	now := clock(r.Now)

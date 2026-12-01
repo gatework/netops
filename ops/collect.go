@@ -186,7 +186,9 @@ type Refreshed struct {
 }
 
 // Read delivers each bounded group of refreshed devices to consume in device order.
-// The callback may discard raw captures after processing the group.
+// The callback may discard raw captures after processing the group. If the
+// context ends, later groups report cancelled receipts without opening sessions.
+// Returning an error from consume stops delivery.
 func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) error {
 	if consume == nil || r.Probes == nil || r.Snapshots == nil {
 		return fmt.Errorf("ops: read: missing dependency")
@@ -205,27 +207,59 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 	slices.SortFunc(devices, device.Compare)
 	seen := make(map[string]struct{}, len(devices))
 	for _, d := range devices {
+		if err := d.Validate(); err != nil {
+			return fmt.Errorf("%w: %w", batch.ErrInvalid, err)
+		}
 		if _, ok := seen[d.ID]; ok {
 			return fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
 		}
 		seen[d.ID] = struct{}{}
 	}
+	if r.OnPlan != nil && len(devices) > width {
+		r.notifyReadPlan(ctx, devices)
+		r.OnPlan = nil
+	}
 	var result error
 	for group := range slices.Chunk(devices, width) {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(result, err)
-		}
+		interrupted := ctx.Err() != nil
 		r.Devices = group
 		out, err := Refresh(ctx, r)
-		result = errors.Join(result, err)
-		if err := consume(out); err != nil {
-			return errors.Join(result, err)
+		if !interrupted {
+			result = errors.Join(result, err)
 		}
-		if err != nil && (r.Policy.Mode != cache.ModeLive || len(out.Freshness) == 0) {
+		if err := consume(out); err != nil {
+			return errors.Join(result, err, ctx.Err())
+		}
+		if err != nil && ctx.Err() == nil && (r.Policy.Mode != cache.ModeLive || len(out.Freshness) == 0) {
 			break
 		}
 	}
-	return result
+	return errors.Join(result, ctx.Err())
+}
+
+// A progress observer needs the size of the initial plan before the first
+// device starts. Auto mode inspects each snapshot independently and releases
+// its body here. The bounded execution pass verifies the then-current evidence.
+func (r RefreshRequest) notifyReadPlan(ctx context.Context, devices []device.Device) {
+	if r.Policy.Mode == cache.ModeOffline || r.Dialer == nil || ctx.Err() != nil {
+		return
+	}
+	total := len(devices)
+	if r.Policy.Mode == cache.ModeAuto {
+		at := clock(r.Now)()
+		total = 0
+		for _, d := range devices {
+			if ctx.Err() != nil {
+				return
+			}
+			if _, plan := r.planDevice(ctx, d, at); plan.Fetch {
+				total++
+			}
+		}
+	}
+	if total > 0 && ctx.Err() == nil {
+		r.OnPlan(total)
+	}
 }
 
 // Refresh decides per device what is stale under the policy, collects the
@@ -248,11 +282,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	decisions := make([]cache.Decision, len(devices))
 	at := now()
 	for i, d := range devices {
-		entries[i] = r.inspect(ctx, d, at)
-		if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entries[i].Recorded, r.Dimensions)) > 0 {
-			entries[i].CanConnect = r.Dialer.CanConnect(ctx, d)
-		}
-		decisions[i] = r.Policy.Decide(at, entries[i].Entry, r.Dimensions)
+		entries[i], decisions[i] = r.planDevice(ctx, d, at)
 	}
 	var out Refreshed
 	actual := map[netip.Addr]batch.Result[capture.Capture]{}
@@ -292,6 +322,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		result := actual[d.Mgmt]
 		current := receipts[d.Mgmt]
 		if ctx.Err() != nil && !current.Device.Mgmt.IsValid() && (decisions[i].Fetch || entries[i].readErr != nil) {
+			decisions[i].Skip = cache.SkipNone
 			result = batch.Result[capture.Capture]{Device: d, State: batch.StateSkipped, Err: ctx.Err()}
 			current = Receipt(d, r.Probes, decisions[i].Stale, result.Value, cache.SourceUnavailable, ctx.Err())
 		}
@@ -303,6 +334,14 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		out.Receipts = append(out.Receipts, *f.Receipt)
 	}
 	return out, ctx.Err()
+}
+
+func (r RefreshRequest) planDevice(ctx context.Context, d device.Device, at time.Time) (storedDevice, cache.Decision) {
+	e := r.inspect(ctx, d, at)
+	if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, e.Recorded, r.Dimensions)) > 0 {
+		e.CanConnect = r.Dialer.CanConnect(ctx, d)
+	}
+	return e, r.Policy.Decide(at, e.Entry, r.Dimensions)
 }
 
 func notifyPlan(ctx context.Context, notify func(int), groups []cache.Group) {
@@ -464,8 +503,8 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		entry := cache.Entry{Device: item.Device, Recorded: Recorded(r.Probes, item.Device, c, r.Dimensions)}
 		fr := r.Policy.Fresh(now(), entry, r.Dimensions, cache.Decision{}, item.State == batch.StateSucceeded)
 		fr.Receipt = &out.Receipts[i]
+		fr.Failure = fr.Receipt.Failure
 		if item.Err != nil {
-			fr.Failure = failure.Primary(item.Err)
 			err = errors.Join(err, item.Err)
 		}
 		out.Freshness = append(out.Freshness, fr)

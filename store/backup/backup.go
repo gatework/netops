@@ -52,6 +52,8 @@ const (
 // Record describes one selected row, including selections with no usable file.
 type Record struct {
 	Entry
+	// identityVerified binds the planned identity to the successful receipt.
+	identityVerified bool
 
 	Status Status `json:"status"`
 	// Reason is a stable code. Collector diagnostic text is never exposed.
