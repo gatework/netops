@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/batch"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/internal/fake"
@@ -146,5 +147,92 @@ func TestAutoRefreshRechecksAfterConcurrentMiss(t *testing.T) {
 	}
 	if reused != 1 || dialer.Opens() != 1 {
 		t.Fatalf("reused %d, opened %d", reused, dialer.Opens())
+	}
+}
+
+func TestAutoReturnsVerifiedFallbackAndActualAttempt(t *testing.T) {
+	t.Parallel()
+	target := devices(1)
+	d := target[0]
+	old := t0.Add(-time.Hour)
+	store, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(t.Context(), capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+		{Command: "show absent", Raw: "historical", RecordedAt: old},
+		{Command: "show others", Raw: "irrelevant", RecordedAt: old},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	dialer, _ := lab(1)
+	req := ops.RefreshRequest{Devices: target, Dimensions: []evidence.Dimension{"clients", "absent"},
+		Probes: ops.ProbeTable{"clients": "show clients", "absent": "show absent"},
+		Dialer: dialer, Snapshots: store, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Minute}, Now: func() time.Time { return t0 }}
+	res, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(res.Captures) != 1 || len(res.Freshness) != 1 {
+		t.Fatalf("refresh: %+v, %v", res, err)
+	}
+	f := res.Freshness[0]
+	actual := f.Attempt
+	if f.Receipt == nil || actual == nil || actual.Failure != failure.CodeRejected || f.Failure != actual.Failure || f.Refreshed || !f.Oldest.Equal(old) {
+		t.Fatalf("incorrect mixed evidence: %+v", f)
+	}
+	used := f.Receipt.Dimensions[1].Commands[0]
+	rejected := actual.Dimensions[1].Commands[0]
+	if used.Source != cache.SourceFallback || used.Failure != "" || used.Digest != evidence.DigestString("historical") || !used.ObservedAt.Equal(old) ||
+		rejected.Source != cache.SourceCollected || rejected.Failure != failure.CodeRejected || f.Receipt.Dimensions[0].Source != cache.SourceCollected {
+		t.Fatalf("used %+v, attempted %+v", used, rejected)
+	}
+	if o, ok := res.Captures[0].Answer("show absent"); !ok || o.Raw != "historical" || len(res.Captures[0].Outputs) != 2 {
+		t.Fatal("wrong chosen bytes")
+	}
+	req.Dialer = nil
+	req.Eligible = func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error) {
+		return map[evidence.Dimension]bool{"clients": true}, nil
+	}
+	res, err = ops.Refresh(t.Context(), req)
+	if err != nil || len(res.Captures) != 1 || res.Freshness[0].Attempt != nil {
+		t.Fatalf("skipped: %v, %+v", err, res.Freshness)
+	}
+	if _, ok := res.Captures[0].Answer("show absent"); ok {
+		t.Fatal("semantically ineligible evidence used as fallback")
+	}
+	// Two decoders share exactly one command. Only one accepts the stored bytes.
+	req.Probes = ops.ProbeTable{"clients": "show clients", "absent": "show clients"}
+	res, err = ops.Refresh(t.Context(), req)
+	if err != nil || len(res.Freshness) != 1 || len(res.Receipts) != 1 {
+		t.Fatalf("overlapping dimensions: %+v, %v", res, err)
+	}
+	shared := res.Receipts[0].Dimensions
+	if !shared[0].Status.Complete() || shared[1].Status != evidence.StatusFailed || shared[1].Source != cache.SourceUnavailable ||
+		shared[1].Commands[0].Digest != "" || !res.Freshness[0].Oldest.IsZero() {
+		t.Fatalf("shared command concealed a rejected dimension: %+v", shared)
+	}
+	req.Eligible = nil
+	req.Probes = ops.ProbeTable{"clients": "show absent", "absent": "show absent"}
+	req.Policy.TTL = map[evidence.Dimension]time.Duration{"clients": 2 * time.Hour, "absent": time.Minute}
+	res, err = ops.Refresh(t.Context(), req)
+	if err != nil || len(res.Receipts) != 1 {
+		t.Fatalf("independent TTLs: %v", err)
+	}
+	shared = res.Receipts[0].Dimensions
+	if shared[0].Source != cache.SourceReused || shared[1].Source != cache.SourceFallback ||
+		shared[1].Commands[0].Source != cache.SourceFallback || shared[0].Commands[0].Digest != shared[1].Commands[0].Digest {
+		t.Fatalf("shared command concealed an expired dimension: %+v", shared)
+	}
+	req.Probes = ops.ProbeTable{"clients": "show clients", "absent": "show absent"}
+	// A damaged unrequested body must not invalidate the requested evidence.
+	extra, err := filepath.Glob(filepath.Join(store.Root(), d.Mgmt.String(), "*show-others.output"))
+	if err != nil || len(extra) != 1 {
+		t.Fatalf("unrelated file %v: %v", extra, err)
+	}
+	if err := os.WriteFile(extra[0], []byte("damaged"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req.Policy.Mode, req.Eligible = cache.ModeOffline, nil
+	res, err = ops.Refresh(t.Context(), req)
+	if err != nil || len(res.Captures) != 1 || len(res.Captures[0].Outputs) != 2 || res.Receipts[0].Failure != "" {
+		t.Fatalf("scoped offline evidence: %v, %+v", err, res.Receipts)
 	}
 }

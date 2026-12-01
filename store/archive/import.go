@@ -7,6 +7,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
@@ -55,11 +56,12 @@ func Import(ctx context.Context, root string, e config.Backup, preview bool) (bo
 			if idx.Versions[n-1].Digest != e.Normalized {
 				return false, fmt.Errorf("archive: conflicting configuration at %s", e.At)
 			}
-			return false, nil
+			_, err := a.readObject(ctx, e.Normalized)
+			return false, err
 		}
 	}
 	if !preview {
-		if _, err := a.putLocked(ctx, e, idx); err != nil {
+		if _, err := a.putLocked(ctx, e, idx, e.Normalized); err != nil {
 			return false, err
 		}
 	}
@@ -83,12 +85,26 @@ type Head struct {
 
 // Head reads version metadata and observation time from one committed index.
 func (a *Archive) Head(ctx context.Context, key string) (Head, error) {
-	idx, err := a.index(ctx, key)
+	head, _, err := a.Status(ctx, key)
 	if err != nil {
 		return Head{}, err
 	}
-	if len(idx.Versions) == 0 {
+	if head == nil {
 		return Head{}, ErrNotFound
 	}
-	return Head{Version: idx.Versions[len(idx.Versions)-1], Checked: idx.Checked}, nil
+	return *head, nil
+}
+
+// Status reads the last successful observation and latest refresh attempt from
+// one committed index. A failed first attempt has no head. Imports have no
+// refresh receipt of their own. An unknown key returns ErrNotFound.
+func (a *Archive) Status(ctx context.Context, key string) (*Head, *cache.Status, error) {
+	idx, err := a.index(ctx, key)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(idx.Versions) == 0 {
+		return nil, idx.Attempt, nil
+	}
+	return &Head{Version: idx.Versions[len(idx.Versions)-1], Checked: idx.Checked}, idx.Attempt, nil
 }

@@ -12,4 +12,11 @@
 // digest. Versions, Latest and At answer "what changed and when"; Get
 // returns the text for diffing or restore. Prune applies a retention
 // policy and removes unreferenced objects.
+//
+// ObserveSession and Import preserve the exact text they receive.
+// ObserveSession commits a verified configuration and its acquisition receipt
+// in the same index, including when closing the session failed. A failed read
+// updates only the attempt. If persistence fails, the caller still receives
+// the current attempt and any verified configuration. Offline reads and fresh
+// auto hits leave the index untouched.
 package archive

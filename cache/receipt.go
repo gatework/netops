@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/device"
@@ -15,16 +16,18 @@ type Source string
 const (
 	SourceCollected   Source = "collected" // observed during this request
 	SourceReused      Source = "reused"    // verified within an explicit age limit
+	SourceFallback    Source = "fallback"  // verified historical evidence used after a refresh gap
 	SourceStored      Source = "stored"    // a query of stored observations
 	SourceUnavailable Source = "unavailable"
 )
 
 // CommandReceipt contains metadata only. Device responses stay in the private store.
 type CommandReceipt struct {
-	Source     Source       `json:"source"`
-	Command    string       `json:"command"`
-	ObservedAt time.Time    `json:"observed_at,omitzero"`
-	Failure    failure.Code `json:"failure,omitempty"`
+	Digest     evidence.Digest `json:"sha256,omitempty"`
+	Source     Source          `json:"source"`
+	Command    string          `json:"command"`
+	ObservedAt time.Time       `json:"observed_at,omitzero"`
+	Failure    failure.Code    `json:"failure,omitempty"`
 }
 
 // DimensionReceipt records command coverage independently for each dimension.
@@ -38,11 +41,25 @@ type DimensionReceipt struct {
 
 // Receipt reports the evidence and persistence outcome for one selected device.
 type Receipt struct {
-	Device     device.Device      `json:"device"`
-	Source     Source             `json:"source"`
-	Stored     bool               `json:"stored"`
-	Failure    failure.Code       `json:"failure,omitempty"`
-	Dimensions []DimensionReceipt `json:"dimensions"`
+	CloseFailure   failure.Code       `json:"close_failure,omitempty"`
+	StorageFailure failure.Code       `json:"storage_failure,omitempty"`
+	Device         device.Device      `json:"device"`
+	Source         Source             `json:"source"`
+	Stored         bool               `json:"stored"`
+	Failure        failure.Code       `json:"failure,omitempty"`
+	Dimensions     []DimensionReceipt `json:"dimensions"`
+}
+
+// Clone makes an independent receipt so a decoder can refine its evidence
+// without changing what was actually attempted.
+func (r *Receipt) Clone() Receipt {
+	out := *r
+	out.Device = r.Device.Clone()
+	out.Dimensions = slices.Clone(r.Dimensions)
+	for i := range out.Dimensions {
+		out.Dimensions[i].Commands = slices.Clone(r.Dimensions[i].Commands)
+	}
+	return out
 }
 
 // ApplyAttempt marks shared commands as collected even when a fresh dimension

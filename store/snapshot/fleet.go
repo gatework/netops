@@ -25,6 +25,17 @@ func NewFleet(root string, members *device.Inventory) *Fleet {
 	return &Fleet{root: root, members: members}
 }
 
+// ValidateDevice checks the request against the inventory identity and view
+// used to select its runtime store. It performs no I/O.
+func (f *Fleet) ValidateDevice(d device.Device) error {
+	d = d.Normalize()
+	member, ok := f.members.ByAddr(d.Mgmt)
+	if !ok || member.ID != d.ID || member.Platform != d.Platform || member.Labels["view"] != d.Labels["view"] {
+		return fmt.Errorf("snapshot: %s outside selected inventory or view", d.Mgmt)
+	}
+	return nil
+}
+
 // LockRefresh coordinates online readers of the same inventory identity.
 func (f *Fleet) LockRefresh(ctx context.Context, host netip.Addr) (io.Closer, error) {
 	st, err := f.deviceStore(host, true)
@@ -36,6 +47,11 @@ func (f *Fleet) LockRefresh(ctx context.Context, host netip.Addr) (io.Closer, er
 
 // Load reads the available capture for a selected device.
 func (f *Fleet) Load(ctx context.Context, host netip.Addr) (capture.Capture, bool, error) {
+	return f.LoadCommands(ctx, host, nil)
+}
+
+// LoadCommands reads selected command bodies in the device's environment and view.
+func (f *Fleet) LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return capture.Capture{}, false, err
 	}
@@ -46,7 +62,7 @@ func (f *Fleet) Load(ctx context.Context, host netip.Addr) (capture.Capture, boo
 	if err != nil {
 		return capture.Capture{}, false, err
 	}
-	return st.Load(ctx, host)
+	return st.LoadCommands(ctx, host, commands)
 }
 
 // Merge persists observations in the selected device store.
@@ -56,6 +72,18 @@ func (f *Fleet) Merge(ctx context.Context, c capture.Capture) (capture.Capture, 
 		return capture.Capture{}, err
 	}
 	return st.Merge(ctx, c)
+}
+
+// MergeCommands updates only the observed commands in the selected device store.
+func (f *Fleet) MergeCommands(ctx context.Context, fresh capture.Capture) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	st, err := f.deviceStore(fresh.Host, true)
+	if err != nil {
+		return err
+	}
+	return st.MergeCommands(ctx, fresh)
 }
 
 // Status reads the most recent refresh status for a device.

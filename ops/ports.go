@@ -100,11 +100,12 @@ func Recorded(p Probes, d device.Device, c capture.Capture, dims []evidence.Dime
 // recordedBy only admits dimensions whose every command has a usable observation time.
 func recordedBy(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension, until time.Time) map[evidence.Dimension]time.Time {
 	out := map[evidence.Dimension]time.Time{}
+	outputs := commandOutputs(c)
 	for _, dim := range dims {
 		var oldest time.Time
 		for _, cmd := range dimensionCommands(p, d, dim) {
-			o, ok := c.Answer(cmd)
-			if !ok || o.RecordedAt.IsZero() || (!until.IsZero() && o.RecordedAt.After(until)) {
+			o, ok := outputs[cmd]
+			if !ok || !o.OK() || o.RecordedAt.IsZero() || (!until.IsZero() && o.RecordedAt.After(until)) {
 				oldest = time.Time{}
 				break
 			}
@@ -115,6 +116,15 @@ func recordedBy(p Probes, d device.Device, c capture.Capture, dims []evidence.Di
 		if !oldest.IsZero() {
 			out[dim] = oldest
 		}
+	}
+	return out
+}
+
+// commandOutputs indexes each command's last response, including failures.
+func commandOutputs(c capture.Capture) map[string]capture.Output {
+	out := make(map[string]capture.Output, len(c.Outputs))
+	for _, o := range c.Outputs {
+		out[o.Command] = o
 	}
 	return out
 }

@@ -123,13 +123,14 @@ type CollectionReceipt = cache.Receipt
 // Stored only after the observed evidence has been persisted.
 func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Capture, source cache.Source, err error) cache.Receipt {
 	r := cache.Receipt{Device: d, Source: source, Failure: failure.Primary(err)}
+	outputs := commandOutputs(c)
+	digests := make(map[string]evidence.Digest)
 	for _, dim := range dims {
 		dr := cache.DimensionReceipt{Dimension: dim, Source: source, Status: evidence.StatusUnsupported}
 		cmds := dimensionCommands(p, d, dim)
-		var successes, answered int
-		timed := true
+		var answered int
 		for _, cmd := range cmds {
-			o, ok := c.Output(cmd)
+			o, ok := outputs[cmd]
 			cr := cache.CommandReceipt{Command: cmd, Source: source, ObservedAt: o.RecordedAt, Failure: o.Failure}
 			if !ok {
 				cr.Source = cache.SourceUnavailable
@@ -138,33 +139,50 @@ func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Cap
 					cr.Failure = failure.CodeIncomplete
 				}
 			} else {
-				answered++
-			}
-			if cr.Failure == "" {
-				successes++
-				timed = timed && !o.RecordedAt.IsZero()
-				if dr.ObservedAt.IsZero() || o.RecordedAt.Before(dr.ObservedAt) {
-					dr.ObservedAt = o.RecordedAt
+				if _, seen := digests[cmd]; !seen {
+					digests[cmd] = o.Digest()
 				}
+				cr.Digest = digests[cmd]
+				answered++
 			}
 			dr.Commands = append(dr.Commands, cr)
 		}
 		if answered == 0 {
 			dr.Source = cache.SourceUnavailable
 		}
-		if !timed {
-			dr.ObservedAt = time.Time{}
-		}
-		switch {
-		case len(cmds) == 0:
-		case successes == 0:
-			dr.Status = evidence.StatusFailed
-		case successes != len(cmds):
-			dr.Status = evidence.StatusPartial
-		default:
-			dr.Status = evidence.StatusComplete
-		}
+		summarizeCommands(&dr)
 		r.Dimensions = append(r.Dimensions, dr)
 	}
 	return r
+}
+
+// summarizeCommands derives coverage from the commands admitted for this dimension.
+func summarizeCommands(dim *cache.DimensionReceipt) {
+	successes := 0
+	timed := true
+	var oldest time.Time
+	for _, cmd := range dim.Commands {
+		if cmd.Failure != "" {
+			continue
+		}
+		successes++
+		timed = timed && !cmd.ObservedAt.IsZero()
+		if oldest.IsZero() || cmd.ObservedAt.Before(oldest) {
+			oldest = cmd.ObservedAt
+		}
+	}
+	dim.ObservedAt = time.Time{}
+	if timed {
+		dim.ObservedAt = oldest
+	}
+	switch {
+	case len(dim.Commands) == 0:
+		dim.Status = evidence.StatusUnsupported
+	case successes == 0:
+		dim.Status = evidence.StatusFailed
+	case successes < len(dim.Commands):
+		dim.Status = evidence.StatusPartial
+	default:
+		dim.Status = evidence.StatusComplete
+	}
 }

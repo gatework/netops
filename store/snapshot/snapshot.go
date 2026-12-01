@@ -158,23 +158,32 @@ func hosts(root string, includeBackup bool) ([]netip.Addr, error) {
 }
 
 // Load returns the capture of host; ok is false when none is stored.
-func (s *Store) Load(ctx context.Context, host netip.Addr) (c capture.Capture, ok bool, err error) {
+func (s *Store) Load(ctx context.Context, host netip.Addr) (capture.Capture, bool, error) {
+	return s.LoadCommands(ctx, host, nil)
+}
+
+// LoadCommands verifies only the requested command bodies. A nil list loads all commands.
+func (s *Store) LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error) {
 	dir := s.dir(host)
 	lock, err := s.lockCapture(ctx, host)
 	if err != nil {
 		return capture.Capture{}, false, err
 	}
 	defer lock.Close()
-	return loadStored(ctx, dir, host)
+	var keep func(string) bool
+	if commands != nil {
+		keep = func(cmd string) bool { return slices.Contains(commands, cmd) }
+	}
+	return loadStored(ctx, dir, host, keep)
 }
 
-func loadStored(ctx context.Context, dir string, host netip.Addr) (capture.Capture, bool, error) {
-	c, err := ReadDir(ctx, dir)
+func loadStored(ctx context.Context, dir string, host netip.Addr, keep func(string) bool) (capture.Capture, bool, error) {
+	c, err := readCapture(ctx, dir, host.Unmap(), keep, false)
 	if err != nil {
 		var pathErr *fs.PathError
 		if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == dir {
 			backup := dir + ".old"
-			c, err = readCapture(ctx, backup, host.Unmap(), nil)
+			c, err = readCapture(ctx, backup, host.Unmap(), keep, false)
 			if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == backup {
 				return capture.Capture{}, false, nil
 			}
@@ -419,7 +428,7 @@ func importSnapshots(ctx context.Context, src string, preview bool, destination 
 
 func importCapture(ctx context.Context, dst string, fresh capture.Capture, preview bool) (bool, error) {
 	if preview {
-		old, found, err := loadStored(ctx, filepath.Join(dst, fresh.Host.String()), fresh.Host)
+		old, found, err := loadStored(ctx, filepath.Join(dst, fresh.Host.String()), fresh.Host, nil)
 		if err != nil {
 			return false, err
 		}
@@ -517,10 +526,19 @@ func ReadDirSome(ctx context.Context, dir string, keep func(command string) bool
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %s is not a device directory", filepath.Base(dir))
 	}
-	return readCapture(ctx, dir, host, keep)
+	return readCapture(ctx, dir, host, keep, false)
 }
 
-func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(string) bool) (capture.Capture, error) {
+// ReadLegacyDir reads an exported device directory whose unversioned receipts
+// may omit the byte count and success flag. Such a receipt needs a body file to
+// supply an answer. Declared failures, lengths and digests remain authoritative.
+// An export with an arbitrary directory name has an unspecified host.
+func ReadLegacyDir(ctx context.Context, dir string, keep func(string) bool) (capture.Capture, error) {
+	host, _ := netip.ParseAddr(filepath.Base(dir))
+	return readCapture(ctx, dir, host, keep, true)
+}
+
+func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(string) bool, legacy bool) (capture.Capture, error) {
 	if err := ctx.Err(); err != nil {
 		return capture.Capture{}, err
 	}
@@ -537,7 +555,7 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 		if err := ctx.Err(); err != nil {
 			return capture.Capture{}, err
 		}
-		o, meta, err := readOutput(ctx, path, keep)
+		o, meta, err := readOutput(ctx, path, keep, legacy)
 		if errors.Is(err, errSkipped) {
 			continue
 		}
@@ -554,29 +572,67 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 
 var errSkipped = errors.New("snapshot: skipped")
 
-func readOutput(ctx context.Context, path string, keep func(string) bool) (capture.Output, Sidecar, error) {
-	var meta Sidecar
+// ReadSidecar reads metadata from a command's JSON sidecar, up to 1 MiB.
+// Schema zero denotes the legacy layout. Success is false when omitted.
+// Size and digest describe the companion output; ReadDir verifies its bytes.
+func ReadSidecar(ctx context.Context, path string) (Sidecar, error) {
+	fields, err := readSidecar(ctx, path)
+	return fields.Sidecar, err
+}
+
+// Preserve the distinction between an omitted field and a declared zero.
+type sidecarFields struct {
+	Sidecar
+	DeclaredBytes   *int  `json:"bytes"`
+	DeclaredSuccess *bool `json:"success"`
+}
+
+func readSidecar(ctx context.Context, path string) (sidecarFields, error) {
 	raw, _, err := disk.ReadFile(ctx, path, maxSidecar)
 	if err != nil {
-		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
+		return sidecarFields{}, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
 	}
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.Command == "" || meta.Schema < 0 || meta.Schema > Schema {
-		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
+	var fields sidecarFields
+	if err := json.Unmarshal(raw, &fields); err != nil || fields.Command == "" || fields.Schema < 0 || fields.Schema > Schema {
+		return sidecarFields{}, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
 	}
+	if fields.DeclaredBytes != nil {
+		fields.Bytes = *fields.DeclaredBytes
+	}
+	if fields.DeclaredSuccess != nil {
+		fields.Success = *fields.DeclaredSuccess
+	}
+	if fields.Schema == 0 && fields.Error != "" {
+		fields.Success = false
+	}
+	return fields, nil
+}
+
+func readOutput(ctx context.Context, path string, keep func(string) bool, legacy bool) (capture.Output, Sidecar, error) {
+	fields, err := readSidecar(ctx, path)
+	if err != nil {
+		return capture.Output{}, Sidecar{}, err
+	}
+	meta := fields.Sidecar
 	if keep != nil && !keep(meta.Command) {
 		return capture.Output{}, meta, errSkipped
 	}
+	optional := legacy && meta.Schema == 0
 	outPath := strings.TrimSuffix(path, ".json") + ".output"
 	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
+	declaredFailure := meta.Error != "" || fields.DeclaredSuccess != nil && !*fields.DeclaredSuccess
 	switch {
-	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0:
+	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0 && (!optional || fields.DeclaredBytes != nil || declaredFailure):
 		body = nil
 		sha = string(evidence.DigestString(""))
 	case err != nil:
 		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(outPath), err)
 	}
-	if len(body) != meta.Bytes || (meta.Schema == Schema || meta.SHA256 != "") && sha != meta.SHA256 {
+	if (!optional || fields.DeclaredBytes != nil) && len(body) != meta.Bytes || (meta.Schema == Schema || meta.SHA256 != "") && sha != meta.SHA256 {
 		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(outPath))
+	}
+	if optional && fields.DeclaredSuccess == nil && meta.Error == "" && err == nil {
+		meta.Success = true
 	}
 	o := capture.Output{
 		Command: meta.Command, Raw: string(body), Prompt: cleanPrompt(meta.PromptAfter),
@@ -615,7 +671,21 @@ func legacyCode(code string, partial bool) failure.Code {
 func cleanPrompt(p string) string { return strings.TrimSpace(strings.ReplaceAll(p, "\x00", "")) }
 
 // WriteDir atomically replaces dir with the capture.
-func WriteDir(ctx context.Context, dir string, c capture.Capture) (err error) {
+func WriteDir(ctx context.Context, dir string, c capture.Capture) error {
+	return writeGeneration(ctx, dir, func(staging string) error {
+		for i, o := range c.Outputs {
+			base := filepath.Join(staging, outputName(i+1, o.Command))
+			if err := writeOutput(ctx, base, c.Prompt, o); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// writeGeneration publishes the prepared directory and keeps the previous
+// generation readable if preparing any of its command pairs fails.
+func writeGeneration(ctx context.Context, dir string, prepare func(string) error) (err error) {
 	if err := disk.PrepareDir(filepath.Dir(dir)); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
@@ -628,10 +698,11 @@ func WriteDir(ctx context.Context, dir string, c capture.Capture) (err error) {
 			_ = os.RemoveAll(staging)
 		}
 	}()
-	for i, o := range c.Outputs {
-		if err := writeOutput(ctx, staging, i+1, c.Prompt, o); err != nil {
-			return err
-		}
+	if err := prepare(staging); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	if err := disk.SyncDir(staging); err != nil {
 		return fmt.Errorf("snapshot: sync: %w", err)
@@ -639,11 +710,14 @@ func WriteDir(ctx context.Context, dir string, c capture.Capture) (err error) {
 	return replaceDir(staging, dir)
 }
 
-func writeOutput(ctx context.Context, dir string, n int, prompt string, o capture.Output) error {
+func outputName(n int, command string) string {
+	return fmt.Sprintf("%02d-%s", n, fileName(command))
+}
+
+func writeOutput(ctx context.Context, base, prompt string, o capture.Output) error {
 	if len(o.Raw) > MaxOutput {
 		return fmt.Errorf("snapshot: output of %q exceeds %d bytes", o.Command, MaxOutput)
 	}
-	base := filepath.Join(dir, fmt.Sprintf("%02d-%s", n, fileName(o.Command)))
 	p := o.Prompt
 	if p == "" {
 		p = prompt

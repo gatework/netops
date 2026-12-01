@@ -4,20 +4,26 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store"
 )
 
 // Observation identifies the bytes a configuration read actually used.
 type Observation struct {
+	// Receipt describes the evidence used by this read.
+	Receipt *cache.Receipt `json:"receipt,omitempty"`
+	// Attempt describes this online attempt even if its write failed. A cache hit reports the latest persisted attempt.
+	Attempt      *cache.Status   `json:"attempt,omitempty"`
 	Text         string          `json:"-"`
 	Digest       evidence.Digest `json:"digest"`
-	RecordedAt   time.Time       `json:"recorded_at"`
+	RecordedAt   time.Time       `json:"recorded_at,omitzero"`
 	Cached       bool            `json:"cached"`
 	RefreshError error           `json:"-"`
 }
@@ -27,9 +33,31 @@ func (o Observation) fresh(ttl time.Duration) bool {
 	return o.Cached && age >= 0 && age <= ttl
 }
 
+// ReadResult carries verified configuration text and the outcome of closing its session.
+// A zero ObservedAt uses the time the read completed.
+type ReadResult struct {
+	Text       string
+	ObservedAt time.Time
+	CloseErr   error
+}
+
 // Observe reads a running configuration in an environment-specific archive.
 // An auto read serializes refreshes of the same identity across processes.
 func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (string, error)) (Observation, error) {
+	var read func(context.Context) (ReadResult, error)
+	if fetch != nil {
+		read = func(ctx context.Context) (ReadResult, error) {
+			text, err := fetch(ctx)
+			return ReadResult{Text: text}, err
+		}
+	}
+	return a.ObserveSession(ctx, d, scope, mode, ttl, read)
+}
+
+// ObserveSession reads a configuration under the selected policy. A fetch error
+// invalidates its text. A close or storage failure accompanies the verified
+// observation as an error in live mode and as RefreshError in auto mode.
+func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
 	d = d.Normalize()
 	if err := d.Validate(); err != nil {
 		return Observation{}, err
@@ -39,52 +67,162 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 	}
 	key := store.DeviceKey(d, scope)
 	if mode != cache.ModeLive {
-		obs, err := a.observation(ctx, key, mode == cache.ModeAuto)
-		if err != nil || mode == cache.ModeOffline || obs.fresh(ttl) {
+		obs, err := a.observation(ctx, key, d, mode == cache.ModeAuto)
+		if err != nil || mode == cache.ModeOffline {
 			return obs, err
 		}
+		if obs.fresh(ttl) {
+			obs.Receipt = configReceipt(d, cache.SourceReused, obs.RecordedAt, nil)
+			return obs, nil
+		}
 	}
-	lock, err := a.st.Lock(ctx, "observe/"+key, lockWait)
+	lock, err := a.st.Lock(ctx, "archive/"+key, lockWait)
 	if err != nil {
 		return Observation{}, err
 	}
 	defer lock.Close()
+	idx, err := a.index(ctx, key)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return Observation{}, err
+	}
 	var old Observation
-	if mode != cache.ModeLive {
-		old, err = a.observation(ctx, key, true)
+	if mode == cache.ModeAuto && len(idx.Versions) > 0 {
+		old, err = a.readObservation(ctx, idx, d, true)
 		if err != nil {
 			return Observation{}, err
 		}
 		if old.fresh(ttl) {
+			old.Receipt = configReceipt(d, cache.SourceReused, old.RecordedAt, nil)
 			return old, nil
 		}
 	}
 	if fetch == nil {
 		return Observation{}, fmt.Errorf("archive: live configuration reader required")
 	}
-	text, err := fetch(ctx)
-	if ctx.Err() != nil {
-		return Observation{}, ctx.Err()
-	}
-	if err != nil {
-		if mode == cache.ModeAuto && old.Cached {
-			old.RefreshError = err
-			return old, nil
-		}
+	if err := ctx.Err(); err != nil {
 		return Observation{}, err
 	}
-	if text == "" {
-		return Observation{}, fmt.Errorf("archive: empty running configuration")
-	}
-	at := time.Now().UTC()
-	digest := evidence.DigestString(text)
-	_, err = a.Put(ctx, config.Backup{Device: key, Text: text, Normalized: digest, At: at, Source: "live"})
-	return Observation{Text: text, Digest: digest, RecordedAt: at}, err
+	obs, err := a.refresh(ctx, d, idx, fetch)
+	return obs.finish(ctx, mode, old, err)
 }
 
-// observation reads the digest and its observation time from the same
-// committed index. Network refreshes publish a new index only after capture.
-func (a *Archive) observation(ctx context.Context, key string, allowMissing bool) (Observation, error) {
+// refresh commits the version and receipt under the caller's archive lock.
+func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
+	result, opErr := fetch(ctx)
+	at := time.Now().UTC()
+	if ctxErr := ctx.Err(); ctxErr != nil && (opErr != nil || result.CloseErr == nil) {
+		opErr = ctxErr
+	}
+	var obs Observation
+	if opErr == nil {
+		obs, opErr = result.observation(at)
+	}
+	closeErr := readFailure("configuration close", result.CloseErr)
+	err := errors.Join(readFailure("configuration refresh", opErr), closeErr)
+	source := cache.SourceUnavailable
+	if opErr == nil {
+		source = cache.SourceCollected
+	}
+	receipt := configReceipt(d, source, obs.RecordedAt, err)
+	receipt.CloseFailure = failure.Primary(closeErr)
+	obs.Receipt = receipt
+	if opErr == nil {
+		pending := idx
+		pending.Attempt = refreshStatus(idx, at, err, receipt)
+		b := config.Backup{Device: idx.Device, Text: obs.Text, Normalized: obs.Digest, At: obs.RecordedAt, Source: "live"}
+		_, storeErr := a.putLocked(ctx, b, pending, obs.Digest)
+		if storeErr == nil {
+			obs.Attempt = pending.Attempt
+			return obs, err
+		}
+		err = errors.Join(err, failure.Wrap(failure.CodeStorage, "archive", storeErr))
+		receipt.Stored = false
+		receipt.StorageFailure = failure.CodeStorage
+		receipt.Failure = failure.Primary(err)
+	}
+	idx.Attempt = refreshStatus(idx, at, err, receipt)
+	if writeErr := a.writeIndex(context.WithoutCancel(ctx), idx); writeErr != nil {
+		err = errors.Join(err, failure.Wrap(failure.CodeStorage, "archive refresh receipt", writeErr))
+		receipt.StorageFailure = failure.CodeStorage
+	}
+	obs.Attempt = idx.Attempt
+	return obs, err
+}
+
+func (o Observation) finish(ctx context.Context, mode cache.Mode, old Observation, err error) (Observation, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		if errors.Is(err, ctxErr) {
+			return o, err
+		}
+		return o, errors.Join(ctxErr, err)
+	}
+	if mode == cache.ModeLive {
+		return o, err
+	}
+	if o.Text == "" && old.Cached && !failure.Cancelled(err) {
+		old.Attempt = o.Attempt
+		old.Receipt = configReceipt(o.Receipt.Device, cache.SourceFallback, old.RecordedAt, err)
+		old.Receipt.CloseFailure, old.Receipt.StorageFailure = o.Receipt.CloseFailure, o.Receipt.StorageFailure
+		o = old
+	}
+	if o.Text != "" {
+		o.RefreshError = err
+		return o, nil
+	}
+	return o, err
+}
+
+func (r ReadResult) observation(now time.Time) (Observation, error) {
+	if len(r.Text) > MaxConfig {
+		return Observation{}, failure.New(failure.CodeLimit, "running configuration too large")
+	}
+	if strings.TrimSpace(r.Text) == "" {
+		return Observation{}, failure.New(failure.CodeIncomplete, "empty running configuration")
+	}
+	if r.ObservedAt.IsZero() {
+		r.ObservedAt = now
+	} else if r.ObservedAt.After(now) {
+		return Observation{}, failure.New(failure.CodeInvalid, "future configuration observation")
+	}
+	return Observation{Text: r.Text, Digest: evidence.DigestString(r.Text), RecordedAt: r.ObservedAt.UTC()}, nil
+}
+
+func readFailure(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	code := failure.Primary(err)
+	if failure.Cancelled(err) {
+		code = failure.CodeCancelled
+	} else if !code.Valid() {
+		code = failure.CodeInternal
+	}
+	return failure.Wrap(code, op, err)
+}
+
+func refreshStatus(idx index, at time.Time, err error, receipt *cache.Receipt) *cache.Status {
+	var status cache.Status
+	if idx.Attempt != nil {
+		status = *idx.Attempt
+	}
+	status = status.Attempted(at, err)
+	status.Receipt = receipt
+	return &status
+}
+
+func configReceipt(d device.Device, source cache.Source, observed time.Time, err error) *cache.Receipt {
+	completeness := evidence.StatusComplete
+	if source == cache.SourceUnavailable {
+		completeness = evidence.StatusFailed
+	}
+	return &cache.Receipt{
+		Device: device.Device{ID: d.ID, Mgmt: d.Mgmt, Platform: d.Platform},
+		Source: source, Stored: !observed.IsZero(), Failure: failure.Primary(err),
+		Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: completeness, Source: source, ObservedAt: observed}},
+	}
+}
+
+func (a *Archive) observation(ctx context.Context, key string, d device.Device, allowMissing bool) (Observation, error) {
 	idx, err := a.index(ctx, key)
 	if allowMissing && errors.Is(err, ErrNotFound) {
 		return Observation{}, nil
@@ -93,15 +231,26 @@ func (a *Archive) observation(ctx context.Context, key string, allowMissing bool
 		return Observation{}, err
 	}
 	if len(idx.Versions) == 0 {
+		obs := Observation{Attempt: idx.Attempt}
 		if allowMissing {
-			return Observation{}, nil
+			return obs, nil
 		}
-		return Observation{}, fmt.Errorf("%w: %s has no versions", ErrNotFound, key)
+		return obs, ErrNotFound
 	}
+	return a.readObservation(ctx, idx, d, allowMissing)
+}
+
+func (a *Archive) readObservation(ctx context.Context, idx index, d device.Device, auto bool) (Observation, error) {
 	v := idx.Versions[len(idx.Versions)-1]
+	if auto && (v.At.IsZero() || idx.Checked.IsZero() || v.At.After(idx.Checked) || idx.Checked.After(time.Now())) {
+		return Observation{Attempt: idx.Attempt}, nil
+	}
 	text, err := a.Get(ctx, v)
 	if err != nil {
 		return Observation{}, err
 	}
-	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true}, nil
+	if auto && strings.TrimSpace(text) == "" {
+		return Observation{Attempt: idx.Attempt}, nil
+	}
+	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true, Receipt: configReceipt(d, cache.SourceStored, idx.Checked, nil), Attempt: idx.Attempt}, nil
 }

@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/disk"
 )
 
 // Schema is the version of the device index document.
@@ -29,6 +32,7 @@ type index struct {
 	Device string `json:"device"`
 	// Checked is when the latest backup was taken, changed or not.
 	Checked  time.Time        `json:"checked,omitzero"`
+	Attempt  *cache.Status    `json:"attempt,omitempty"`
 	Versions []config.Version `json:"versions"`
 }
 
@@ -64,7 +68,7 @@ func (a *Archive) Put(ctx context.Context, e config.Backup) (config.Archived, er
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return config.Archived{}, err
 	}
-	return a.putLocked(ctx, e, idx)
+	return a.putLocked(ctx, e, idx, "")
 }
 
 // Versions returns the versions of a device, oldest first.
@@ -73,28 +77,22 @@ func (a *Archive) Versions(ctx context.Context, deviceID string) ([]config.Versi
 	if err != nil {
 		return nil, err
 	}
+	if len(idx.Versions) == 0 {
+		return nil, ErrNotFound
+	}
 	return idx.Versions, nil
 }
 
 // Checked returns when the device was last backed up, changed or not.
 func (a *Archive) Checked(ctx context.Context, deviceID string) (time.Time, error) {
-	idx, err := a.index(ctx, deviceID)
-	if err != nil {
-		return time.Time{}, err
-	}
-	return idx.Checked, nil
+	head, err := a.Head(ctx, deviceID)
+	return head.Checked, err
 }
 
 // Latest returns the newest version of a device.
 func (a *Archive) Latest(ctx context.Context, deviceID string) (config.Version, error) {
-	vs, err := a.Versions(ctx, deviceID)
-	if err != nil {
-		return config.Version{}, err
-	}
-	if len(vs) == 0 {
-		return config.Version{}, fmt.Errorf("%w: %s has no versions", ErrNotFound, deviceID)
-	}
-	return vs[len(vs)-1], nil
+	head, err := a.Head(ctx, deviceID)
+	return head.Version, err
 }
 
 // At returns the version that was current at t: the newest collected at or
@@ -132,17 +130,8 @@ func (a *Archive) Seq(ctx context.Context, deviceID string, seq int) (config.Ver
 
 // Get returns the text of a version, verified against its digest.
 func (a *Archive) Get(ctx context.Context, v config.Version) (string, error) {
-	body, err := a.st.Read(ctx, objectPath(v.Digest), MaxConfig)
-	if errors.Is(err, store.ErrNotFound) {
-		return "", fmt.Errorf("%w: object %s", ErrNotFound, v.Digest.Short())
-	}
-	if err != nil {
-		return "", err
-	}
-	if evidence.DigestOf(body) != v.Digest {
-		return "", fmt.Errorf("archive: object %s is corrupt", v.Digest.Short())
-	}
-	return string(body), nil
+	body, err := a.readObject(ctx, v.Digest)
+	return string(body), err
 }
 
 // Devices returns the archived device IDs, sorted.
@@ -154,7 +143,7 @@ func (a *Archive) Devices(ctx context.Context) ([]string, error) {
 	var out []string
 	for _, n := range names {
 		var idx index
-		if err := a.st.ReadJSON(ctx, "devices/"+n+"/index.json", 0, &idx); err == nil {
+		if err := a.st.ReadJSON(ctx, "devices/"+n+"/index.json", 0, &idx); err == nil && len(idx.Versions) > 0 {
 			out = append(out, idx.Device)
 		}
 	}
@@ -212,7 +201,7 @@ func (a *Archive) Changes(ctx context.Context) (map[string]bool, error) {
 	return out, nil
 }
 
-func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index) (config.Archived, error) {
+func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index, rawDigest evidence.Digest) (config.Archived, error) {
 	var prev *config.Version
 	if n := len(idx.Versions); n > 0 {
 		p := idx.Versions[n-1]
@@ -220,7 +209,10 @@ func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index) (co
 		if e.At.Before(p.At) || e.At.Before(idx.Checked) {
 			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
 		}
-		if p.Normalized == e.Normalized {
+		if p.Normalized == e.Normalized && (rawDigest == "" || p.Digest == rawDigest) {
+			if _, err := a.readObject(ctx, p.Digest); err != nil {
+				return config.Archived{}, err
+			}
 			idx.Checked = e.At.UTC()
 			if err := a.writeIndex(ctx, idx); err != nil {
 				return config.Archived{}, err
@@ -228,12 +220,14 @@ func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index) (co
 			return config.Archived{Version: p, Changed: false, Previous: prev}, nil
 		}
 	}
-	digest := evidence.DigestString(e.Text)
-	if err := a.putObject(ctx, digest, e.Text); err != nil {
+	if rawDigest == "" {
+		rawDigest = evidence.DigestString(e.Text)
+	}
+	if err := a.putObject(ctx, rawDigest, e.Text); err != nil {
 		return config.Archived{}, err
 	}
 	v := config.Version{
-		Seq: len(idx.Versions) + 1, At: e.At.UTC(), Digest: digest, Normalized: e.Normalized,
+		Seq: len(idx.Versions) + 1, At: e.At.UTC(), Digest: rawDigest, Normalized: e.Normalized,
 		Bytes: len(e.Text), Source: e.Source, Note: e.Note,
 	}
 	if prev != nil {
@@ -248,12 +242,33 @@ func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index) (co
 }
 
 func (a *Archive) putObject(ctx context.Context, digest evidence.Digest, text string) error {
-	rel := objectPath(digest)
-	if _, err := a.st.Read(ctx, rel, MaxConfig); err == nil {
-		return nil
+	if _, err := a.readObject(ctx, digest); !errors.Is(err, ErrNotFound) {
+		return err
 	}
-	_, err := a.st.Write(ctx, rel, []byte(text))
+	_, err := a.st.Write(ctx, objectPath(digest), []byte(text))
 	return err
+}
+
+func (a *Archive) readObject(ctx context.Context, digest evidence.Digest) ([]byte, error) {
+	if !digest.Valid() {
+		return nil, fmt.Errorf("archive: invalid object digest")
+	}
+	rel := objectPath(digest)
+	path, err := a.st.Path(rel)
+	if err != nil {
+		return nil, err
+	}
+	body, sum, err := disk.ReadFile(ctx, path, MaxConfig)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("%w: object %s", ErrNotFound, digest.Short())
+	}
+	if err != nil {
+		return nil, fmt.Errorf("archive: read %s: %w", rel, err)
+	}
+	if evidence.Digest(sum) != digest {
+		return nil, fmt.Errorf("archive: object %s is corrupt", digest.Short())
+	}
+	return body, nil
 }
 
 func (a *Archive) pruneDevice(ctx context.Context, id string, r Retention, now time.Time, live map[evidence.Digest]bool) (int, error) {

@@ -158,6 +158,33 @@ func TestEmptySnapshotOutputIntegrity(t *testing.T) {
 	}
 }
 
+func TestLegacyUnversionedBodies(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "show")
+	if err := os.WriteFile(path+".output", []byte("answer"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		meta        string
+		ok, corrupt bool
+	}{
+		{`{"command":"show"}`, true, false},
+		{`{"command":"show","success":false}`, false, false},
+		{`{"command":"show","error":"command_failed"}`, false, false},
+		{`{"command":"show","bytes":0}`, false, true},
+		{fmt.Sprintf(`{"command":"show","schema":1,"success":true,"sha256":%q}`, sha("answer")), false, true},
+		{`{"command":"show","schema":1,"success":true,"bytes":6}`, false, true},
+	} {
+		if err := os.WriteFile(path+".json", []byte(tc.meta), 0600); err != nil {
+			t.Fatal(err)
+		}
+		c, err := snapshot.ReadLegacyDir(t.Context(), dir, nil)
+		if errors.Is(err, snapshot.ErrCorrupt) != tc.corrupt || !tc.corrupt && (err != nil || len(c.Outputs) != 1 || c.Outputs[0].OK() != tc.ok) {
+			t.Errorf("%s: %+v, %v", tc.meta, c, err)
+		}
+	}
+}
+
 func TestReadDirUsesLiteralDirectory(t *testing.T) {
 	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "backups[1]", host.String())

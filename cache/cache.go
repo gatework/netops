@@ -188,6 +188,8 @@ func key(dims []evidence.Dimension) string {
 
 // Freshness reports the age of the evidence a query used for one device.
 type Freshness struct {
+	// Attempt records the actual online read, including errors even when older evidence was used.
+	Attempt   *Receipt             `json:"attempt,omitempty"`
 	Receipt   *Receipt             `json:"receipt,omitempty"`
 	Device    device.Device        `json:"device"`
 	Oldest    time.Time            `json:"oldest,omitzero"`

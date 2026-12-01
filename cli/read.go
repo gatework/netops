@@ -2,6 +2,7 @@ package cli
 
 import (
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"github.com/gatework/netops/cache"
 )
@@ -15,12 +16,12 @@ type ReadOptions struct {
 
 // Bind registers read options on commands which can consume device evidence.
 func (o *ReadOptions) Bind(cmd *cobra.Command) {
-	f := cmd.Flags()
-	f.StringVar(&o.Environment, "environment", "", "设备清单与缓存所属环境")
-	f.StringArrayVar(&o.Select, "select", nil, "设备选择器，可重复")
-	f.BoolVar(&o.Live, "live", false, "仅使用本次联机读取的证据")
-	f.BoolVar(&o.Offline, "offline", false, "只读取本地证据")
-	cmd.MarkFlagsMutuallyExclusive("live", "offline")
+	o.bind(cmd, cmd.Flags())
+}
+
+// BindPersistent makes the same read contract available to a whole command tree.
+func (o *ReadOptions) BindPersistent(cmd *cobra.Command) {
+	o.bind(cmd, cmd.PersistentFlags())
 }
 
 // Mode returns the selected cache policy.
@@ -32,4 +33,12 @@ func (o *ReadOptions) Mode() cache.Mode {
 		return cache.ModeLive
 	}
 	return cache.ModeAuto
+}
+
+func (o *ReadOptions) bind(cmd *cobra.Command, f *pflag.FlagSet) {
+	f.StringVar(&o.Environment, "environment", "", "设备清单与缓存所属环境")
+	f.StringArrayVar(&o.Select, "select", nil, "设备选择器，可重复")
+	f.BoolVar(&o.Live, "live", false, "仅使用本次联机读取的证据")
+	f.BoolVar(&o.Offline, "offline", false, "只读取本地证据")
+	cmd.MarkFlagsMutuallyExclusive("live", "offline")
 }

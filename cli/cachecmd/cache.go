@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"time"
@@ -94,11 +95,12 @@ func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
 func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }
 
 type deviceStatus struct {
-	Configuration *archive.Head `json:"configuration,omitempty"`
-	ID            string        `json:"device"`
-	Answers       int           `json:"answers"`
-	RecordedAt    time.Time     `json:"recorded_at,omitzero"`
-	Attempt       *cache.Status `json:"attempt,omitempty"`
+	ConfigurationAttempt *cache.Status `json:"configuration_attempt,omitempty"`
+	Configuration        *archive.Head `json:"configuration,omitempty"`
+	ID                   string        `json:"device"`
+	Answers              int           `json:"answers"`
+	RecordedAt           time.Time     `json:"recorded_at,omitzero"`
+	Attempt              *cache.Status `json:"attempt,omitempty"`
 }
 
 // Status reports cached command coverage and last acquisition attempts.
@@ -116,9 +118,9 @@ func (s Scope) Status(cmd *cobra.Command) error {
 		}
 		row := deviceStatus{ID: d.ID, RecordedAt: c.RecordedAt()}
 		if a != nil {
-			head, err := a.Head(cmd.Context(), store.DeviceKey(d, d.Labels["view"]))
+			head, attempt, err := a.Status(cmd.Context(), store.DeviceKey(d, d.Labels["view"]))
 			if err == nil {
-				row.Configuration = &head
+				row.Configuration, row.ConfigurationAttempt = head, attempt
 			} else if !errors.Is(err, archive.ErrNotFound) {
 				return err
 			}
@@ -143,11 +145,14 @@ func (s Scope) Status(cmd *cobra.Command) error {
 			Devices     []deviceStatus `json:"devices"`
 		}{s.Profile.Name, rows}, nil)
 	}
-	w := cmd.OutOrStdout()
-	if err := term.Printf(w, "环境 %s，设备 %d 台\n", s.Profile.Name, len(rows)); err != nil {
+	return renderStatus(cmd.OutOrStdout(), s.Profile.Name, rows)
+}
+
+func renderStatus(w io.Writer, environment string, rows []deviceStatus) error {
+	if err := term.Printf(w, "环境 %s，设备 %d 台\n", environment, len(rows)); err != nil {
 		return err
 	}
-	table := term.NewTable("设备", "成功回显", "采集时间", "配置观测时间", "最近失败")
+	table := term.NewTable("设备", "成功回显", "采集时间", "配置观测时间", "最近失败", "配置刷新时间", "配置刷新失败")
 	for _, row := range rows {
 		at, reason := "—", "—"
 		if !row.RecordedAt.IsZero() {
@@ -160,9 +165,16 @@ func (s Scope) Status(cmd *cobra.Command) error {
 		if row.Configuration != nil {
 			configAt = row.Configuration.Checked.Format(time.RFC3339)
 		}
-		table.Add(row.ID, fmt.Sprint(row.Answers), at, configAt, reason)
+		attemptAt, configReason := "—", "—"
+		if st := row.ConfigurationAttempt; st != nil {
+			attemptAt = st.LastAttempt.Format(time.RFC3339)
+			if st.Failed() {
+				configReason = string(st.Failure)
+			}
+		}
+		table.Add(row.ID, fmt.Sprint(row.Answers), at, configAt, reason, attemptAt, configReason)
 	}
-	_, err = table.Render(w, 0)
+	_, err := table.Render(w, 0)
 	return err
 }
 

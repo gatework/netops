@@ -107,3 +107,81 @@ func TestImportObservationOrder(t *testing.T) {
 		t.Fatalf("head %+v, err %v", h, err)
 	}
 }
+
+func TestPutVerifiesSharedObjectBeforeUpdatingHead(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	a, err := archive.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	entry := backup("configuration A", day)
+	entry.Normalized = evidence.DigestString("normalized")
+	saved, err := a.Put(ctx, entry)
+	raw := evidence.DigestString(entry.Text)
+	if err != nil || saved.Version.Digest != raw {
+		t.Fatalf("initial version %+v, %v", saved, err)
+	}
+	path := filepath.Join(root, "objects", string(raw[:2]), string(raw))
+	if err := os.WriteFile(path, []byte("configuration B"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	other := entry
+	other.Device = "sw2"
+	if _, err := a.Put(ctx, other); err == nil {
+		t.Error("published another device's head over a corrupt object")
+	}
+	if _, err := a.Head(ctx, other.Device); !errors.Is(err, archive.ErrNotFound) {
+		t.Errorf("second head: %v", err)
+	}
+	if changed, err := archive.Import(ctx, root, entry, false); err == nil || changed {
+		t.Errorf("accepted repeat import of corrupt object: changed %t, %v", changed, err)
+	}
+	entry.At = day.Add(time.Hour)
+	entry.Text += "\n"
+	if _, err := a.Put(ctx, entry); err == nil {
+		t.Error("advanced an unchanged normalized version over a corrupt object")
+	}
+	if checked, err := a.Checked(ctx, entry.Device); err != nil || !checked.Equal(day) {
+		t.Errorf("first head advanced: %s, %v", checked, err)
+	}
+}
+
+func TestConcurrentPutSharesVerifiedObject(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	a, err := archive.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	const text = "shared configuration"
+	devices := []string{"sw1", "sw2"}
+	for _, id := range devices {
+		go func() {
+			entry := backup(text, day)
+			entry.Device = id
+			<-start
+			_, err := a.Put(ctx, entry)
+			done <- err
+		}()
+	}
+	close(start)
+	for range devices {
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}
+	for _, id := range devices {
+		v, err := a.Latest(ctx, id)
+		if err != nil || v.Seq != 1 || v.Digest != evidence.DigestString(text) {
+			t.Fatalf("%s version: %+v, %v", id, v, err)
+		}
+		if body, err := a.Get(ctx, v); err != nil || body != text {
+			t.Fatalf("%s content: %q, %v", id, body, err)
+		}
+	}
+}
