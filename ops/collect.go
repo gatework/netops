@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"slices"
 	"sync"
@@ -55,12 +56,18 @@ func collect(ctx context.Context, r CollectRequest, currentOnly bool) (batch.Rep
 		return batch.Report[capture.Capture]{}, fmt.Errorf("ops: collect: missing dependency")
 	}
 	now := clock(r.Now)
+	return runCollection(ctx, r, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
+		return collectOne(ctx, r, d, now, currentOnly)
+	})
+}
+
+func runCollection(ctx context.Context, r CollectRequest, now func() time.Time, task func(context.Context, device.Device) (capture.Capture, cache.Receipt, error)) (batch.Report[capture.Capture], error) {
 	receipts := map[netip.Addr]cache.Receipt{}
 	var mu sync.Mutex
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[capture.Capture]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
 		Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
-			c, receipt, err := collectOne(ctx, r, d, now, currentOnly)
+			c, receipt, err := task(ctx, d)
 			mu.Lock()
 			receipts[d.Mgmt] = receipt
 			mu.Unlock()
@@ -262,12 +269,39 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		if ctx.Err() != nil {
 			break
 		}
-		rep, err := collect(ctx, CollectRequest{
+		request := CollectRequest{
 			Devices: g.Devices, Dimensions: g.Dimensions, Probes: r.Probes, Dialer: r.Dialer,
 			Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events,
 			OnCapture: r.OnCapture, Now: now, Notify: r.Notify,
 			OnReceipt: func(receipt cache.Receipt) { receipts[receipt.Device.Mgmt] = receipt },
-		}, true)
+		}
+		index := make(map[string]int, len(devices))
+		for i, d := range devices {
+			index[d.ID] = i
+		}
+		rep, err := runCollection(ctx, request, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
+			rr := request
+			if locker, ok := r.Snapshots.(interface {
+				LockRefresh(context.Context, netip.Addr) (io.Closer, error)
+			}); ok {
+				lock, err := locker.LockRefresh(ctx, d.Mgmt)
+				if err != nil {
+					return capture.Capture{}, Receipt(d, r.Probes, rr.Dimensions, capture.Capture{}, cache.SourceUnavailable, storageError(err)), storageError(err)
+				}
+				defer lock.Close()
+				i := index[d.ID]
+				at := now()
+				entry := r.inspect(ctx, d, at)
+				entry.CanConnect = entries[i].CanConnect
+				decision := r.Policy.Decide(at, entry.Entry, r.Dimensions)
+				entries[i], decisions[i] = entry, decision
+				if !decision.Fetch {
+					return capture.Capture{}, cache.Receipt{}, nil
+				}
+				rr.Dimensions = decision.Stale
+			}
+			return collectOne(ctx, rr, d, now, true)
+		})
 		out.Rounds = append(out.Rounds, rep.Summary())
 		for _, res := range rep.Results {
 			actual[res.Device.Mgmt] = res

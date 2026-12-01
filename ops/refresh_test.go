@@ -106,3 +106,45 @@ func TestRefreshCancellationPreservesSelectedEvidence(t *testing.T) {
 		t.Fatalf("finished %+v, waiting %+v", done, waiting)
 	}
 }
+
+func TestAutoRefreshRechecksAfterConcurrentMiss(t *testing.T) {
+	root := t.TempDir()
+	dialer, _ := lab(1)
+	ready := make(chan struct{}, 2)
+	start := make(chan struct{})
+	type outcome struct {
+		result ops.Refreshed
+		err    error
+	}
+	done := make(chan outcome, 2)
+	for range 2 {
+		st, err := snapshot.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() {
+			result, err := ops.Refresh(t.Context(), ops.RefreshRequest{
+				Devices: devices(1), Dimensions: []evidence.Dimension{"clients"}, Probes: probes,
+				Dialer: dialer, Snapshots: st, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour},
+				Now: func() time.Time { return t0 }, OnPlan: func(int) { ready <- struct{}{}; <-start },
+			})
+			done <- outcome{result, err}
+		}()
+	}
+	<-ready
+	<-ready
+	close(start)
+	reused := 0
+	for range 2 {
+		out := <-done
+		if out.err != nil || len(out.result.Captures) != 1 {
+			t.Fatalf("refresh: %+v", out)
+		}
+		if out.result.Receipts[0].Source == cache.SourceReused {
+			reused++
+		}
+	}
+	if reused != 1 || dialer.Opens() != 1 {
+		t.Fatalf("reused %d, opened %d", reused, dialer.Opens())
+	}
+}

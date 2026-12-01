@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
 	"time"
@@ -22,6 +23,15 @@ type Fleet struct {
 // NewFleet limits runtime reads and writes to the given inventory.
 func NewFleet(root string, members *device.Inventory) *Fleet {
 	return &Fleet{root: root, members: members}
+}
+
+// LockRefresh coordinates online readers of the same inventory identity.
+func (f *Fleet) LockRefresh(ctx context.Context, host netip.Addr) (io.Closer, error) {
+	st, err := f.deviceStore(host, true)
+	if err != nil {
+		return nil, err
+	}
+	return st.LockRefresh(ctx, host)
 }
 
 // Load reads the available capture for a selected device.

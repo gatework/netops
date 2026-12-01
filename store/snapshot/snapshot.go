@@ -230,6 +230,11 @@ func (s *Store) Lock(ctx context.Context, host netip.Addr) (io.Closer, error) {
 	return s.root.Lock(ctx, "snapshot/"+host.Unmap().String(), lockWait)
 }
 
+// LockRefresh serializes online refreshes independently of short snapshot writes.
+func (s *Store) LockRefresh(ctx context.Context, host netip.Addr) (io.Closer, error) {
+	return s.root.Lock(ctx, "refresh/"+host.Unmap().String(), 10*time.Minute)
+}
+
 // Status returns the refresh status of host; ok is false when none is
 // recorded or the record is unreadable (a damaged status only loses
 // back-off, so it is not an error).
