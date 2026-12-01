@@ -11,6 +11,7 @@ import (
 
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/store/snapshot"
 )
@@ -206,5 +207,26 @@ func TestStore_ImportAndPrune(t *testing.T) {
 	_ = os.Mkdir(filepath.Join(dst.Root(), ".192.0.2.1.123"), 0o700)
 	if n, _ := dst.Prune(time.Now().Add(time.Hour)); n != 1 {
 		t.Errorf("pruned %d", n)
+	}
+}
+
+func TestFleetCacheMissDoesNotCreateDeviceStores(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "absent")
+	inv, _ := device.New([]device.Device{{ID: "leaf", Mgmt: host, Platform: "cisco_nxos"}})
+	f := snapshot.NewFleet(root, inv)
+	if got, err := f.LoadAll(t.Context()); len(got) != 0 || err != nil {
+		t.Fatalf("captures %v: %v", got, err)
+	}
+	if _, ok, err := f.Status(t.Context(), host); ok || err != nil {
+		t.Fatalf("status %v: %v", ok, err)
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cache miss created root: %v", err)
+	}
+	if err := f.SetStatus(t.Context(), host, cache.Status{LastAttempt: t0}); err != nil {
+		t.Fatal(err)
+	}
+	if st, ok, err := f.Status(t.Context(), host); !ok || err != nil || !st.LastAttempt.Equal(t0) {
+		t.Fatalf("persisted status %+v: %v", st, err)
 	}
 }

@@ -26,7 +26,13 @@ func NewFleet(root string, members *device.Inventory) *Fleet {
 
 // Load reads the available capture for a selected device.
 func (f *Fleet) Load(ctx context.Context, host netip.Addr) (capture.Capture, bool, error) {
-	st, err := f.deviceStore(host)
+	if err := ctx.Err(); err != nil {
+		return capture.Capture{}, false, err
+	}
+	st, err := f.deviceStore(host, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return capture.Capture{}, false, nil
+	}
 	if err != nil {
 		return capture.Capture{}, false, err
 	}
@@ -35,7 +41,7 @@ func (f *Fleet) Load(ctx context.Context, host netip.Addr) (capture.Capture, boo
 
 // Merge persists observations in the selected device store.
 func (f *Fleet) Merge(ctx context.Context, c capture.Capture) (capture.Capture, error) {
-	st, err := f.deviceStore(c.Host)
+	st, err := f.deviceStore(c.Host, true)
 	if err != nil {
 		return capture.Capture{}, err
 	}
@@ -44,7 +50,13 @@ func (f *Fleet) Merge(ctx context.Context, c capture.Capture) (capture.Capture, 
 
 // Status reads the most recent refresh status for a device.
 func (f *Fleet) Status(ctx context.Context, host netip.Addr) (cache.Status, bool, error) {
-	st, err := f.deviceStore(host)
+	if err := ctx.Err(); err != nil {
+		return cache.Status{}, false, err
+	}
+	st, err := f.deviceStore(host, false)
+	if errors.Is(err, os.ErrNotExist) {
+		return cache.Status{}, false, nil
+	}
 	if err != nil {
 		return cache.Status{}, false, err
 	}
@@ -53,7 +65,7 @@ func (f *Fleet) Status(ctx context.Context, host netip.Addr) (cache.Status, bool
 
 // SetStatus records the refresh status for a selected device.
 func (f *Fleet) SetStatus(ctx context.Context, host netip.Addr, status cache.Status) error {
-	st, err := f.deviceStore(host)
+	st, err := f.deviceStore(host, true)
 	if err != nil {
 		return err
 	}
@@ -92,16 +104,10 @@ func (f *Fleet) Import(ctx context.Context, src string, preview bool) (ImportRes
 func (f *Fleet) Prune(now time.Time) (int, error) {
 	total := 0
 	for _, d := range f.members.All() {
-		root, err := deviceRoot(f.root, d)
-		if err != nil {
-			return total, err
-		}
-		if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		st, err := f.deviceStore(d.Mgmt, false)
+		if errors.Is(err, os.ErrNotExist) {
 			continue
-		} else if err != nil {
-			return total, err
 		}
-		st, err := Open(root)
 		if err != nil {
 			return total, err
 		}
@@ -114,10 +120,19 @@ func (f *Fleet) Prune(now time.Time) (int, error) {
 	return total, nil
 }
 
-func (f *Fleet) deviceStore(host netip.Addr) (*Store, error) {
+func (f *Fleet) deviceStore(host netip.Addr, create bool) (*Store, error) {
 	d, ok := f.members.ByAddr(host)
 	if !ok {
 		return nil, fmt.Errorf("snapshot: %s outside selected inventory", host)
 	}
-	return OpenDevice(f.root, d)
+	root, err := deviceRoot(f.root, d)
+	if err != nil {
+		return nil, err
+	}
+	if !create {
+		if _, err := os.Stat(root); err != nil {
+			return nil, err
+		}
+	}
+	return Open(root)
 }
