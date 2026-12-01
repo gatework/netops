@@ -138,6 +138,49 @@ type Refreshed struct {
 	Rounds []batch.Summary
 }
 
+// Read delivers each bounded group of refreshed devices to consume in device order.
+// The callback may discard raw captures after processing the group.
+func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) error {
+	if consume == nil || r.Probes == nil || r.Snapshots == nil {
+		return fmt.Errorf("ops: read: missing dependency")
+	}
+	if err := r.Policy.Validate(); err != nil {
+		return err
+	}
+	width := r.Workers
+	if width == 0 {
+		width = batch.DefaultWorkers
+	}
+	if width < 1 || width > batch.MaxWorkers || r.Timeout < 0 {
+		return fmt.Errorf("%w: workers %d timeout %s", batch.ErrInvalid, width, r.Timeout)
+	}
+	devices := slices.Clone(r.Devices)
+	slices.SortFunc(devices, device.Compare)
+	seen := make(map[string]struct{}, len(devices))
+	for _, d := range devices {
+		if _, ok := seen[d.ID]; ok {
+			return fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
+		}
+		seen[d.ID] = struct{}{}
+	}
+	var result error
+	for group := range slices.Chunk(devices, width) {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(result, err)
+		}
+		r.Devices = group
+		out, err := Refresh(ctx, r)
+		result = errors.Join(result, err)
+		if err := consume(out); err != nil {
+			return errors.Join(result, err)
+		}
+		if err != nil && (r.Policy.Mode != cache.ModeLive || len(out.Freshness) == 0) {
+			break
+		}
+	}
+	return result
+}
+
 // Refresh decides per device what is stale under the policy, collects the
 // stale dimensions in groups and returns the stored captures with their
 // freshness. Collection failures fall back to the cached evidence.

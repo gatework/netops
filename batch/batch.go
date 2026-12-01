@@ -17,6 +17,9 @@ import (
 // SchemaVersion is the version of the Summary document.
 const SchemaVersion = 1
 
+// DefaultWorkers is the concurrency used when Workers is zero.
+const DefaultWorkers = 8
+
 // MaxWorkers bounds concurrency.
 const MaxWorkers = 500
 
@@ -154,7 +157,7 @@ func validate[T any](devices []device.Device, o *Options[T]) error {
 		return fmt.Errorf("%w: nil task", ErrInvalid)
 	}
 	if o.Workers == 0 {
-		o.Workers = 8
+		o.Workers = DefaultWorkers
 	}
 	if o.Workers < 1 || o.Workers > MaxWorkers || o.Timeout < 0 {
 		return fmt.Errorf("%w: workers %d timeout %s", ErrInvalid, o.Workers, o.Timeout)
