@@ -41,7 +41,7 @@ func TestObserveEnvironmentIsolation(t *testing.T) {
 	}
 }
 
-func TestOfflineReadDuringLiveRefresh(t *testing.T) {
+func TestCachedReadDuringLiveRefresh(t *testing.T) {
 	a, err := archive.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -72,8 +72,10 @@ func TestOfflineReadDuringLiveRefresh(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	got, err := a.Observe(ctx, d, "", cache.ModeOffline, time.Hour, nil)
-	if err != nil || !got.Cached || got.Digest != old.Digest || got.Text != old.Text || !got.RecordedAt.Equal(old.RecordedAt) {
-		t.Fatalf("offline read during refresh: %+v %v", got, err)
+	for _, mode := range []cache.Mode{cache.ModeOffline, cache.ModeAuto} {
+		got, err := a.Observe(ctx, d, "", mode, time.Hour, nil)
+		if err != nil || !got.Cached || got.Digest != old.Digest || got.Text != old.Text || !got.RecordedAt.Equal(old.RecordedAt) {
+			t.Fatalf("%s read during refresh: %+v %v", mode, got, err)
+		}
 	}
 }

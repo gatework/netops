@@ -22,6 +22,11 @@ type Observation struct {
 	RefreshError error           `json:"-"`
 }
 
+func (o Observation) fresh(ttl time.Duration) bool {
+	age := time.Since(o.RecordedAt)
+	return o.Cached && age >= 0 && age <= ttl
+}
+
 // Observe reads a running configuration in an environment-specific archive.
 // An auto read serializes refreshes of the same identity across processes.
 func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (string, error)) (Observation, error) {
@@ -33,8 +38,11 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 		return Observation{}, fmt.Errorf("archive: invalid configuration observation request")
 	}
 	key := store.DeviceKey(d, scope)
-	if mode == cache.ModeOffline {
-		return a.observation(ctx, key, false)
+	if mode != cache.ModeLive {
+		obs, err := a.observation(ctx, key, mode == cache.ModeAuto)
+		if err != nil || mode == cache.ModeOffline || obs.fresh(ttl) {
+			return obs, err
+		}
 	}
 	lock, err := a.st.Lock(ctx, "observe/"+key, lockWait)
 	if err != nil {
@@ -47,8 +55,7 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 		if err != nil {
 			return Observation{}, err
 		}
-		age := time.Since(old.RecordedAt)
-		if old.Cached && age >= 0 && age <= ttl {
+		if old.fresh(ttl) {
 			return old, nil
 		}
 	}
