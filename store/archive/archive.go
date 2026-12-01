@@ -64,38 +64,7 @@ func (a *Archive) Put(ctx context.Context, e config.Backup) (config.Archived, er
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return config.Archived{}, err
 	}
-	var prev *config.Version
-	if n := len(idx.Versions); n > 0 {
-		p := idx.Versions[n-1]
-		prev = &p
-		if e.At.Before(p.At) || e.At.Before(idx.Checked) {
-			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
-		}
-		if p.Normalized == e.Normalized {
-			idx.Checked = e.At.UTC()
-			if err := a.writeIndex(ctx, idx); err != nil {
-				return config.Archived{}, err
-			}
-			return config.Archived{Version: p, Changed: false, Previous: prev}, nil
-		}
-	}
-	digest := evidence.DigestString(e.Text)
-	if err := a.putObject(ctx, digest, e.Text); err != nil {
-		return config.Archived{}, err
-	}
-	v := config.Version{
-		Seq: len(idx.Versions) + 1, At: e.At.UTC(), Digest: digest, Normalized: e.Normalized,
-		Bytes: len(e.Text), Source: e.Source, Note: e.Note,
-	}
-	if prev != nil {
-		v.Seq = prev.Seq + 1
-	}
-	idx.Versions = append(idx.Versions, v)
-	idx.Checked = v.At
-	if err := a.writeIndex(ctx, idx); err != nil {
-		return config.Archived{}, err
-	}
-	return config.Archived{Version: v, Changed: true, Previous: prev}, nil
+	return a.putLocked(ctx, e, idx)
 }
 
 // Versions returns the versions of a device, oldest first.
@@ -241,6 +210,41 @@ func (a *Archive) Changes(ctx context.Context) (map[string]bool, error) {
 		out[id] = len(vs) > 1 && vs[len(vs)-1].Normalized != vs[len(vs)-2].Normalized
 	}
 	return out, nil
+}
+
+func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index) (config.Archived, error) {
+	var prev *config.Version
+	if n := len(idx.Versions); n > 0 {
+		p := idx.Versions[n-1]
+		prev = &p
+		if e.At.Before(p.At) || e.At.Before(idx.Checked) {
+			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
+		}
+		if p.Normalized == e.Normalized {
+			idx.Checked = e.At.UTC()
+			if err := a.writeIndex(ctx, idx); err != nil {
+				return config.Archived{}, err
+			}
+			return config.Archived{Version: p, Changed: false, Previous: prev}, nil
+		}
+	}
+	digest := evidence.DigestString(e.Text)
+	if err := a.putObject(ctx, digest, e.Text); err != nil {
+		return config.Archived{}, err
+	}
+	v := config.Version{
+		Seq: len(idx.Versions) + 1, At: e.At.UTC(), Digest: digest, Normalized: e.Normalized,
+		Bytes: len(e.Text), Source: e.Source, Note: e.Note,
+	}
+	if prev != nil {
+		v.Seq = prev.Seq + 1
+	}
+	idx.Versions = append(idx.Versions, v)
+	idx.Checked = v.At
+	if err := a.writeIndex(ctx, idx); err != nil {
+		return config.Archived{}, err
+	}
+	return config.Archived{Version: v, Changed: true, Previous: prev}, nil
 }
 
 func (a *Archive) putObject(ctx context.Context, digest evidence.Digest, text string) error {

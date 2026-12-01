@@ -335,3 +335,15 @@ func (d *Directory) readRecord(ctx context.Context, r Record, limit int64) ([]by
 	}
 	return body, at, nil
 }
+
+// Matches checks the recorded identity against a selected inventory member.
+// Legacy backups identify a device by address, name and vendor when present.
+func (e Entry) Matches(d device.Device) bool {
+	if e.Host != d.Mgmt.Unmap() {
+		return false
+	}
+	if e.identity != nil {
+		return e.identity.Normalize().ID == d.Normalize().ID && e.identity.Platform == d.Platform && e.identity.Labels["view"] == d.Labels["view"]
+	}
+	return d.Labels["view"] == "" && (e.Name == "" || strings.EqualFold(e.Name, d.Name) || strings.EqualFold(e.Name, d.ID)) && (e.Vendor == "" || strings.EqualFold(e.Vendor, d.Vendor) || strings.EqualFold(e.Vendor, d.Platform))
+}

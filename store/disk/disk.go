@@ -105,6 +105,9 @@ func PrepareDir(dir string) error {
 	return checkPrivate(dir)
 }
 
+// CheckPrivate verifies the permissions of an existing private directory.
+func CheckPrivate(dir string) error { return checkPrivate(dir) }
+
 // SyncDir flushes the directory entry list of dir.
 func SyncDir(dir string) error {
 	d, err := os.Open(dir)

@@ -2,6 +2,8 @@ package archive_test
 
 import (
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -69,5 +71,39 @@ func TestArchive(t *testing.T) {
 	ids, _ := a.Devices(ctx)
 	if len(ids) != 1 || ids[0] != "sw1" {
 		t.Errorf("devices %v", ids)
+	}
+}
+
+func TestImportObservationOrder(t *testing.T) {
+	t.Parallel()
+	root := filepath.Join(t.TempDir(), "configurations")
+	ctx := t.Context()
+	entry := backup("hostname sw1", day)
+	for _, tc := range []struct {
+		e                          config.Backup
+		preview, changed, conflict bool
+	}{
+		{entry, true, true, false}, {entry, false, true, false}, {entry, false, false, false},
+		{backup("different", day), false, false, true},
+		{backup("older", day.Add(-time.Hour)), false, false, false},
+		{backup(entry.Text, day.Add(time.Hour)), false, true, false},
+	} {
+		changed, err := archive.Import(ctx, root, tc.e, tc.preview)
+		if changed != tc.changed || (err != nil) != tc.conflict {
+			t.Fatalf("changed %t, err %v", changed, err)
+		}
+		if tc.preview {
+			if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("preview created destination")
+			}
+		}
+	}
+	a, err := archive.OpenExisting(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := a.Head(ctx, entry.Device)
+	if err != nil || h.Version.Seq != 1 || h.Version.Digest != entry.Normalized || !h.Checked.Equal(day.Add(time.Hour)) {
+		t.Fatalf("head %+v, err %v", h, err)
 	}
 }

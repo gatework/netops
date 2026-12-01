@@ -3,8 +3,14 @@ package cachecmd
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
+
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/archive"
 
 	"github.com/spf13/cobra"
 
@@ -41,9 +47,9 @@ func Open(ctx context.Context, profile bootstrap.Environment, selection device.S
 
 // Command uses the application's settings and selectors to resolve its local cache.
 func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
-	parent := &cobra.Command{Use: "cache", Short: "管理环境中的设备运行回显"}
+	parent := &cobra.Command{Use: "cache", Short: "管理环境中的配置备份与运行回显"}
 	var preview bool
-	imp := &cobra.Command{Use: "import DIR", Short: "按设备清单合并离线回显", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	imp := &cobra.Command{Use: "import DIR", Short: "按设备清单导入配置备份或运行回显", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
 		scope, err := resolve(cmd)
 		if err != nil {
 			return err
@@ -63,40 +69,45 @@ func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 }
 
 // Import merges runtime evidence and reports the result using the command's output settings.
-func (scope Scope) Import(cmd *cobra.Command, src string, preview bool) error {
-	fleet := snapshot.NewFleet(scope.Profile.CacheDir, scope.Members)
-	result, err := fleet.Import(cmd.Context(), src, preview)
-	if err != nil {
-		return err
+func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
+	result, kind, importErr := s.importEvidence(cmd.Context(), src, preview)
+	if kind == "" {
+		return importErr
 	}
 	doc := struct {
 		snapshot.ImportResult
 
 		Environment string `json:"environment"`
+		Kind        string `json:"kind"`
 		DryRun      bool   `json:"dry_run"`
-	}{ImportResult: result, Environment: scope.Profile.Name, DryRun: preview}
+	}{ImportResult: result, Environment: s.Profile.Name, DryRun: preview, Kind: kind}
 	if jsonOutput(cmd) {
-		return cli.WriteCommandResult(cmd, doc, nil)
+		return errors.Join(importErr, cli.WriteCommandResult(cmd, doc, nil))
 	}
 	action := "已更新"
 	if preview {
 		action = "预计更新"
 	}
-	return term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", scope.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped))
+	return errors.Join(importErr, term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", s.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped)))
 }
 
 func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }
 
 type deviceStatus struct {
-	ID         string        `json:"device"`
-	Answers    int           `json:"answers"`
-	RecordedAt time.Time     `json:"recorded_at,omitzero"`
-	Attempt    *cache.Status `json:"attempt,omitempty"`
+	Configuration *archive.Head `json:"configuration,omitempty"`
+	ID            string        `json:"device"`
+	Answers       int           `json:"answers"`
+	RecordedAt    time.Time     `json:"recorded_at,omitzero"`
+	Attempt       *cache.Status `json:"attempt,omitempty"`
 }
 
 // Status reports cached command coverage and last acquisition attempts.
 func (s Scope) Status(cmd *cobra.Command) error {
 	f := snapshot.NewFleet(s.Profile.CacheDir, s.Members)
+	a, err := archive.OpenExisting(s.configRoot())
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	rows := make([]deviceStatus, 0)
 	for _, d := range s.Members.All() {
 		c, _, err := f.Load(cmd.Context(), d.Mgmt)
@@ -104,6 +115,14 @@ func (s Scope) Status(cmd *cobra.Command) error {
 			return err
 		}
 		row := deviceStatus{ID: d.ID, RecordedAt: c.RecordedAt()}
+		if a != nil {
+			head, err := a.Head(cmd.Context(), store.DeviceKey(d, d.Labels["view"]))
+			if err == nil {
+				row.Configuration = &head
+			} else if !errors.Is(err, archive.ErrNotFound) {
+				return err
+			}
+		}
 		for _, out := range c.Outputs {
 			if out.OK() {
 				row.Answers++
@@ -128,7 +147,7 @@ func (s Scope) Status(cmd *cobra.Command) error {
 	if err := term.Printf(w, "环境 %s，设备 %d 台\n", s.Profile.Name, len(rows)); err != nil {
 		return err
 	}
-	table := term.NewTable("设备", "成功回显", "采集时间", "最近失败")
+	table := term.NewTable("设备", "成功回显", "采集时间", "配置观测时间", "最近失败")
 	for _, row := range rows {
 		at, reason := "—", "—"
 		if !row.RecordedAt.IsZero() {
@@ -137,8 +156,14 @@ func (s Scope) Status(cmd *cobra.Command) error {
 		if row.Attempt != nil && row.Attempt.Failed() {
 			reason = string(row.Attempt.Failure)
 		}
-		table.Add(row.ID, fmt.Sprint(row.Answers), at, reason)
+		configAt := "—"
+		if row.Configuration != nil {
+			configAt = row.Configuration.Checked.Format(time.RFC3339)
+		}
+		table.Add(row.ID, fmt.Sprint(row.Answers), at, configAt, reason)
 	}
-	_, err := table.Render(w, 0)
+	_, err = table.Render(w, 0)
 	return err
 }
+
+func (s Scope) configRoot() string { return filepath.Join(s.Profile.CacheDir, "configurations") }

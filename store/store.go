@@ -41,11 +41,18 @@ type Store struct {
 // Open creates root (mode 0700) when missing and checks that it is a
 // directory owned by the current user and not writable by others.
 func Open(root string) (*Store, error) {
+	return open(root, disk.PrepareDir)
+}
+
+// OpenExisting validates root without creating directories.
+func OpenExisting(root string) (*Store, error) { return open(root, disk.CheckPrivate) }
+
+func open(root string, prepare func(string) error) (*Store, error) {
 	abs, err := filepath.Abs(root)
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	if err := disk.PrepareDir(abs); err != nil {
+	if err := prepare(abs); err != nil {
 		return nil, fmt.Errorf("store: prepare %s: %w", abs, err)
 	}
 	return &Store{root: abs}, nil
