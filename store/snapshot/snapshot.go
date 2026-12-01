@@ -174,7 +174,7 @@ func loadStored(ctx context.Context, dir string, host netip.Addr) (capture.Captu
 		var pathErr *fs.PathError
 		if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == dir {
 			backup := dir + ".old"
-			c, err = readCapture(ctx, backup, host.Unmap(), nil)
+			c, err = readCapture(ctx, backup, host.Unmap(), nil, false)
 			if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == backup {
 				return capture.Capture{}, false, nil
 			}
@@ -517,10 +517,19 @@ func ReadDirSome(ctx context.Context, dir string, keep func(command string) bool
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %s is not a device directory", filepath.Base(dir))
 	}
-	return readCapture(ctx, dir, host, keep)
+	return readCapture(ctx, dir, host, keep, false)
 }
 
-func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(string) bool) (capture.Capture, error) {
+// ReadLegacyDir reads an exported device directory whose unversioned receipts
+// may omit the byte count and success flag. Such a receipt needs a body file to
+// supply an answer. Declared failures, lengths and digests remain authoritative.
+// An export with an arbitrary directory name has an unspecified host.
+func ReadLegacyDir(ctx context.Context, dir string, keep func(string) bool) (capture.Capture, error) {
+	host, _ := netip.ParseAddr(filepath.Base(dir))
+	return readCapture(ctx, dir, host, keep, true)
+}
+
+func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(string) bool, legacy bool) (capture.Capture, error) {
 	if err := ctx.Err(); err != nil {
 		return capture.Capture{}, err
 	}
@@ -537,7 +546,7 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 		if err := ctx.Err(); err != nil {
 			return capture.Capture{}, err
 		}
-		o, meta, err := readOutput(ctx, path, keep)
+		o, meta, err := readOutput(ctx, path, keep, legacy)
 		if errors.Is(err, errSkipped) {
 			continue
 		}
@@ -554,29 +563,44 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 
 var errSkipped = errors.New("snapshot: skipped")
 
-func readOutput(ctx context.Context, path string, keep func(string) bool) (capture.Output, Sidecar, error) {
-	var meta Sidecar
+func readOutput(ctx context.Context, path string, keep func(string) bool, legacy bool) (capture.Output, Sidecar, error) {
+	var fields struct {
+		Sidecar
+		Bytes   *int  `json:"bytes"`
+		Success *bool `json:"success"`
+	}
+	meta := &fields.Sidecar
 	raw, _, err := disk.ReadFile(ctx, path, maxSidecar)
 	if err != nil {
-		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
+		return capture.Output{}, *meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
 	}
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.Command == "" || meta.Schema < 0 || meta.Schema > Schema {
-		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
+	if err := json.Unmarshal(raw, &fields); err != nil || meta.Command == "" || meta.Schema < 0 || meta.Schema > Schema {
+		return capture.Output{}, *meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
 	}
 	if keep != nil && !keep(meta.Command) {
-		return capture.Output{}, meta, errSkipped
+		return capture.Output{}, *meta, errSkipped
+	}
+	optional := legacy && meta.Schema == 0
+	if fields.Bytes != nil {
+		meta.Bytes = *fields.Bytes
+	}
+	if fields.Success != nil {
+		meta.Success = *fields.Success
 	}
 	outPath := strings.TrimSuffix(path, ".json") + ".output"
 	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
 	switch {
-	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0:
+	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0 && (!optional || fields.Bytes != nil):
 		body = nil
 		sha = string(evidence.DigestString(""))
 	case err != nil:
-		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(outPath), err)
+		return capture.Output{}, *meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(outPath), err)
 	}
-	if len(body) != meta.Bytes || (meta.Schema == Schema || meta.SHA256 != "") && sha != meta.SHA256 {
-		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(outPath))
+	if optional && fields.Success == nil && meta.Error == "" && err == nil {
+		meta.Success = true
+	}
+	if (!optional || fields.Bytes != nil) && len(body) != meta.Bytes || (meta.Schema == Schema || meta.SHA256 != "") && sha != meta.SHA256 {
+		return capture.Output{}, *meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(outPath))
 	}
 	o := capture.Output{
 		Command: meta.Command, Raw: string(body), Prompt: cleanPrompt(meta.PromptAfter),
@@ -586,7 +610,7 @@ func readOutput(ctx context.Context, path string, keep func(string) bool) (captu
 	if !meta.Success {
 		o.Failure = legacyCode(meta.Error, len(body) > 0)
 	}
-	return o, meta, nil
+	return o, *meta, nil
 }
 
 // legacyCode maps a stored error to a failure code; earlier layouts used
