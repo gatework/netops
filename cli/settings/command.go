@@ -1,0 +1,136 @@
+// Package settings provides the shared operator settings commands.
+package settings
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+
+	"github.com/google/renameio/v2"
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cli"
+)
+
+// Schema validates a document against an application's YAML configuration type.
+func Schema[T any](body []byte) error {
+	var config T
+	return bootstrap.DecodeYAML(body, &config)
+}
+
+// Command constructs a command group for an application's typed YAML settings.
+// The schema callback receives the document bytes and must have no side effects.
+func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
+	group := &cobra.Command{Use: "settings", Short: "查看、校验和导入工具设置"}
+	// Management commands can repair an invalid active configuration.
+	group.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
+	var jsonOutput, dryRun, replace bool
+	show := &cobra.Command{Use: "show", Short: "显示当前设置的路径与来源", Args: cobra.NoArgs}
+	group.PersistentFlags().BoolVar(&jsonOutput, "json", false, "输出 JSON")
+	check := &cobra.Command{Use: "validate [FILE]", Short: "校验设置文件", Args: cobra.MaximumNArgs(1)}
+	imp := &cobra.Command{Use: "import FILE", Short: "将源设置文件链接为用户默认设置", Args: cobra.ExactArgs(1)}
+	imp.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并显示目标路径")
+	imp.Flags().BoolVar(&replace, "replace", false, "替换现有默认设置")
+	run := func(cmd *cobra.Command, args []string) error {
+		doc, err := readSettings(cmd, args, env, validate)
+		if err != nil {
+			return err
+		}
+		out := cmd.OutOrStdout()
+		write := func(result any) error {
+			return cli.WriteResult(out, "settings."+cmd.Name()+".v1", result, nil)
+		}
+		switch cmd {
+		case show:
+			source := doc.Source
+			if source == "" {
+				source = "defaults"
+			}
+			if jsonOutput {
+				return write(map[string]string{"path": doc.Path, "source": source})
+			}
+			_, err = fmt.Fprintln(out, source, doc.Path)
+		case check:
+			if jsonOutput {
+				return write(map[string]any{"valid": true, "path": doc.Path})
+			}
+			_, err = fmt.Fprintln(out, "设置有效", doc.Path)
+		case imp:
+			dest := env.ConfigPath()
+			if err := install(doc.Path, dest, dryRun, replace); err != nil {
+				return err
+			}
+			if jsonOutput {
+				return write(map[string]any{"path": doc.Path, "destination": dest, "dry_run": dryRun})
+			}
+			_, err = fmt.Fprintln(out, dest)
+		}
+		return err
+	}
+	for _, child := range []*cobra.Command{show, check, imp} {
+		child.RunE = func(cmd *cobra.Command, args []string) error {
+			if err := run(cmd, args); err != nil {
+				return fmt.Errorf("%w: %w", bootstrap.ErrConfig, err)
+			}
+			return nil
+		}
+	}
+	group.Args = cobra.NoArgs
+	group.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+	group.AddCommand(show, check, imp)
+	return group
+}
+
+func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func([]byte) error) (bootstrap.SettingsFile, error) {
+	path, _ := cmd.Flags().GetString("settings")
+	disabled, _ := cmd.Flags().GetBool("no-settings")
+	if len(args) > 0 {
+		if path != "" {
+			return bootstrap.SettingsFile{}, errors.New("请仅指定一个设置文件")
+		}
+		path = args[0]
+	}
+	doc, err := env.ReadSettings(cmd.Context(), path, disabled)
+	if err != nil {
+		return bootstrap.SettingsFile{}, err
+	}
+	if doc.Path != "" {
+		if err := validate(doc.Body); err != nil {
+			// YAML type errors may quote the rejected scalar, including secrets.
+			return bootstrap.SettingsFile{}, fmt.Errorf("设置文件格式或字段无效：%s", doc.Path)
+		}
+	}
+	return doc, nil
+}
+
+func install(source, dest string, dryRun, replace bool) error {
+	if dest == "" {
+		return errors.New("无法确定用户设置目录")
+	}
+	old, oldErr := os.Stat(dest)
+	current, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	if oldErr == nil && os.SameFile(old, current) {
+		return nil
+	}
+	if _, err := os.Lstat(dest); err == nil && !replace {
+		return fmt.Errorf("设置文件已存在：%s；使用 --replace 替换", dest)
+	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if dryRun {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return err
+	}
+	if replace {
+		return renameio.Symlink(source, dest)
+	}
+	return os.Symlink(source, dest)
+}

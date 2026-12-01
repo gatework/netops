@@ -2,14 +2,17 @@ package term
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 	"unicode"
 
+	"github.com/muesli/cancelreader"
 	"golang.org/x/text/width"
 )
 
@@ -25,12 +28,24 @@ const (
 // Sanitize escapes control and invisible format characters except newline
 // and tab as \uXXXX.
 func Sanitize(s string) string {
-	if !strings.ContainsFunc(s, hidden) {
+	return escape(s, hidden)
+}
+
+// SingleLine renders untrusted text inside a single terminal row or column.
+// Separators are made visible so separate field values stay distinguishable.
+func SingleLine(s string) string {
+	return escape(s, func(r rune) bool {
+		return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029'
+	})
+}
+
+func escape(s string, unsafe func(rune) bool) string {
+	if !strings.ContainsFunc(s, unsafe) {
 		return s
 	}
 	var b strings.Builder
 	for _, r := range s {
-		if hidden(r) {
+		if unsafe(r) {
 			fmt.Fprintf(&b, "\\u%04x", r)
 			continue
 		}
@@ -82,13 +97,19 @@ type Table struct {
 }
 
 // NewTable returns a table with a header row.
-func NewTable(header ...string) *Table { return &Table{header: header} }
+func NewTable(header ...string) *Table {
+	labels := make([]string, len(header))
+	for i, label := range header {
+		labels[i] = SingleLine(label)
+	}
+	return &Table{header: labels}
+}
 
 // Add appends a row; empty cells render as "-".
 func (t *Table) Add(cells ...string) {
 	row := make([]string, len(cells))
 	for i, c := range cells {
-		row[i] = Dash(Sanitize(c))
+		row[i] = Dash(SingleLine(c))
 	}
 	t.rows = append(t.rows, row)
 }
@@ -168,6 +189,25 @@ func Time(t time.Time) string {
 // ErrAborted reports a change the operator did not confirm.
 var ErrAborted = errors.New("term: aborted by operator")
 
+func inputUnchanged() error { return nil }
+
+// RunQuiet runs a foreground CLI with terminal echo suppressed between prompts.
+// It restores the original terminal settings and discards unread input on exit.
+func RunQuiet(ctx context.Context, in *os.File, stderr io.Writer, run func(context.Context) int) (code int) {
+	ctx, restore, err := quietInputMode(ctx, in)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	defer func() {
+		if err := restore(); err != nil {
+			fmt.Fprintln(stderr, err)
+			code = 1
+		}
+	}()
+	return run(ctx)
+}
+
 // Prompt is where a confirmation reads and writes.
 type Prompt struct {
 	In          io.Reader
@@ -180,16 +220,57 @@ type Prompt struct {
 // explicitly. message is printed before the prompt and should state what
 // will change.
 func (p Prompt) Confirm(message, want string, yes bool) error {
+	return p.ConfirmContext(context.Background(), message, want, yes)
+}
+
+// ConfirmContext also observes cancellation while waiting for terminal input.
+// Other readers must provide their own interruption mechanism if reads block.
+func (p Prompt) ConfirmContext(ctx context.Context, message, want string, yes bool) (result error) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if yes {
 		return nil
 	}
 	if !p.Interactive {
 		return fmt.Errorf("%w: confirmation needs a terminal or an explicit --yes", ErrAborted)
 	}
+	if file, ok := p.In.(*os.File); ok {
+		quiet, err := promptInput(ctx, file)
+		if err != nil {
+			return err
+		}
+		defer func() { result = errors.Join(result, quiet()) }()
+	}
 	if err := Printf(p.Out, "%s\n> %s: ", message, want); err != nil {
 		return fmt.Errorf("term: %w", err)
 	}
-	line, err := bufio.NewReader(p.In).ReadString('\n')
+	input := p.In
+	if file, ok := input.(*os.File); ok && ctx.Done() != nil {
+		info, err := file.Stat()
+		if err != nil {
+			return fmt.Errorf("term: %w", err)
+		}
+		if !info.Mode().IsRegular() {
+			reader, err := cancelreader.NewReader(file)
+			if err != nil {
+				return fmt.Errorf("term: %w", err)
+			}
+			defer reader.Close()
+			done := make(chan struct{})
+			stop := context.AfterFunc(ctx, func() { reader.Cancel(); close(done) })
+			defer func() {
+				if !stop() {
+					<-done
+				}
+			}()
+			input = reader
+		}
+	}
+	line, err := bufio.NewReader(input).ReadString('\n')
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		return fmt.Errorf("%w: %w", ErrAborted, err)
 	}

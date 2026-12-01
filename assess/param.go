@@ -65,6 +65,24 @@ func (p Param) Name() string { return p.name }
 // Kind returns the parameter kind.
 func (p Param) Kind() ParamKind { return p.kind }
 
+// DefaultValue returns the declared default in its native Go type. Lists
+// are copied so reporting a default cannot mutate the catalog.
+func (p Param) DefaultValue() any {
+	switch p.kind {
+	case ParamNumber:
+		return p.value.num
+	case ParamInteger:
+		return int(p.value.num)
+	case ParamBool:
+		return p.value.b
+	case ParamText:
+		return p.value.str
+	case ParamList:
+		return slices.Clone(p.value.list)
+	}
+	return nil
+}
+
 // override converts a decoded policy value to p's kind. YAML and JSON
 // decoders produce int, int64, uint64, float64, bool, string and []any.
 func (p Param) override(raw any) (value, error) {

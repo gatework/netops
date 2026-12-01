@@ -78,8 +78,10 @@ func (t ProbeTable) Command(_ device.Device, dim evidence.Dimension) (string, bo
 func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
 	var out []string
 	for _, dim := range dims {
-		if c, ok := p.Command(d, dim); ok && !slices.Contains(out, c) {
-			out = append(out, c)
+		for _, c := range dimensionCommands(p, d, dim) {
+			if !slices.Contains(out, c) {
+				out = append(out, c)
+			}
 		}
 	}
 	return out
@@ -88,14 +90,26 @@ func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
 // Recorded returns when each dimension of c was last answered
 // successfully.
 func Recorded(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension) map[evidence.Dimension]time.Time {
+	return recordedBy(p, d, c, dims, time.Time{})
+}
+
+// recordedBy only admits dimensions whose every command has a usable observation time.
+func recordedBy(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension, until time.Time) map[evidence.Dimension]time.Time {
 	out := map[evidence.Dimension]time.Time{}
 	for _, dim := range dims {
-		cmd, ok := p.Command(d, dim)
-		if !ok {
-			continue
+		var oldest time.Time
+		for _, cmd := range dimensionCommands(p, d, dim) {
+			o, ok := c.Answer(cmd)
+			if !ok || o.RecordedAt.IsZero() || (!until.IsZero() && o.RecordedAt.After(until)) {
+				oldest = time.Time{}
+				break
+			}
+			if oldest.IsZero() || o.RecordedAt.Before(oldest) {
+				oldest = o.RecordedAt
+			}
 		}
-		if o, ok := c.Answer(cmd); ok && !o.RecordedAt.IsZero() {
-			out[dim] = o.RecordedAt
+		if !oldest.IsZero() {
+			out[dim] = oldest
 		}
 	}
 	return out

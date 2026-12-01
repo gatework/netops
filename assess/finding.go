@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
@@ -135,17 +136,49 @@ func (s Subject) String() string {
 	return strings.Join(parts, "/")
 }
 
-// MarshalText encodes the subject in String form.
-func (s Subject) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+// MarshalText uses the familiar display path for ordinary subjects. A leading
+// slash identifies a path whose components are percent-encoded to preserve
+// literal separators in names, such as an interface or a tenant-qualified ID.
+func (s Subject) MarshalText() ([]byte, error) {
+	for _, p := range s.parts {
+		if strings.ContainsAny(p.Kind, "/:") || strings.Contains(p.Key, "/") {
+			var b strings.Builder
+			for _, part := range s.parts {
+				b.WriteByte('/')
+				b.WriteString(url.QueryEscape(part.Kind))
+				b.WriteByte(':')
+				b.WriteString(url.QueryEscape(part.Key))
+			}
+			return []byte(b.String()), nil
+		}
+	}
+	return []byte(s.String()), nil
+}
 
-// UnmarshalText decodes the String form.
+// UnmarshalText accepts both the encoded path and previous display paths.
 func (s *Subject) UnmarshalText(b []byte) error {
 	var out Subject
-	if len(b) > 0 {
-		for part := range strings.SplitSeq(string(b), "/") {
+	value, encoded := strings.CutPrefix(string(b), "/")
+	if value != "" {
+		for part := range strings.SplitSeq(value, "/") {
 			kind, key, ok := strings.Cut(part, ":")
+			if !ok && !encoded && len(out.parts) > 0 {
+				out.parts[len(out.parts)-1].Key += "/" + part
+				continue
+			}
 			if !ok || kind == "" {
-				return fmt.Errorf("%w: subject %q", ErrInvalid, string(b))
+				return fmt.Errorf("%w: malformed subject", ErrInvalid)
+			}
+			if encoded {
+				var err error
+				kind, err = url.QueryUnescape(kind)
+				if err != nil {
+					return fmt.Errorf("%w: malformed subject", ErrInvalid)
+				}
+				key, err = url.QueryUnescape(key)
+				if err != nil {
+					return fmt.Errorf("%w: malformed subject", ErrInvalid)
+				}
 			}
 			out.parts = append(out.parts, SubjectPart{kind, key})
 		}

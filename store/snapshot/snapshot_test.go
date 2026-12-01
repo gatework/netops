@@ -27,7 +27,7 @@ func TestStore_roundTripAndMerge(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := capture.Capture{Host: host, Prompt: "<AC1>", Outputs: []capture.Output{
-		{Command: "display clients", Raw: "display clients\r\n3 clients\r\n<AC1>", RecordedAt: t0, Duration: 12 * time.Millisecond},
+		{Command: "display clients", Raw: "display clients\r\n3 clients\r\n<AC1>", RecordedPrompts: &capture.Prompts{Before: "\x00<AC1>", After: "<AC1>"}, RecordedAt: t0, Duration: 12 * time.Millisecond},
 		{Command: "display rf", Failure: failure.CodeRejected, RecordedAt: t0},
 	}}
 	if err := st.Save(t.Context(), c); err != nil {
@@ -37,7 +37,7 @@ func TestStore_roundTripAndMerge(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatal(ok, err)
 	}
-	if o, _ := got.Answer("display clients"); o.Raw != c.Outputs[0].Raw || !o.RecordedAt.Equal(t0) || o.Duration != 12*time.Millisecond {
+	if o, _ := got.Answer("display clients"); o.Raw != c.Outputs[0].Raw || !o.RecordedAt.Equal(t0) || o.Duration != 12*time.Millisecond || o.RecordedPrompts == nil || *o.RecordedPrompts != *c.Outputs[0].RecordedPrompts {
 		t.Errorf("output %+v", o)
 	}
 	if o, _ := got.Output("display rf"); o.Failure != failure.CodeRejected {
@@ -90,17 +90,118 @@ func TestReadDir_netConnectorLayout(t *testing.T) {
 	}
 }
 
+func TestLoadMissingDeviceAndMissingOutput(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := st.Load(t.Context(), host); ok || err != nil {
+		t.Fatalf("missing device: found=%t err=%v", ok, err)
+	}
+	dir := filepath.Join(st.Root(), host.String())
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "01-clock.json"), []byte(`{"command":"clock","success":true,"bytes":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.LoadAll(t.Context()); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing output: %v", err)
+	}
+}
+
+func TestInterruptedReplacementPreservesCapture(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := capture.Capture{Host: host, Outputs: []capture.Output{{Command: "show clock", Raw: "before", RecordedAt: t0}}}
+	if err := st.Save(t.Context(), c); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(st.Root(), host.String())
+	if err := os.Rename(dir, dir+".old"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.LoadAll(t.Context())
+	if err != nil || len(got) != 1 || len(got[0].Outputs) != 1 || got[0].Outputs[0].Raw != "before" {
+		t.Fatalf("recover capture: %v %v", got, err)
+	}
+}
+
+func TestEmptySnapshotOutputIntegrity(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), host.String())
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		schema int
+		digest string
+		want   error
+	}{
+		{0, "", nil},
+		{0, sha(""), nil},
+		{0, sha("different"), snapshot.ErrCorrupt},
+		{1, sha(""), os.ErrNotExist},
+	} {
+		body := fmt.Sprintf(`{"command":"clock","schema":%d,"bytes":0,"sha256":%q}`, tc.schema, tc.digest)
+		if err := os.WriteFile(filepath.Join(dir, "01-clock.json"), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := snapshot.ReadDir(t.Context(), dir); !errors.Is(err, tc.want) {
+			t.Errorf("schema %d digest %q: got %v want %v", tc.schema, tc.digest, err, tc.want)
+		}
+	}
+}
+
+func TestReadDirUsesLiteralDirectory(t *testing.T) {
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "backups[1]", host.String())
+	if _, err := snapshot.ReadDir(t.Context(), dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing device directory: %v", err)
+	}
+	want := capture.Output{Command: "show clock", Raw: "ok", RecordedAt: t0}
+	if err := os.MkdirAll(filepath.Dir(dir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := snapshot.WriteDir(t.Context(), dir, capture.Capture{Host: host, Outputs: []capture.Output{want}}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := snapshot.ReadDir(t.Context(), dir)
+	if err != nil || len(got.Outputs) != 1 || got.Outputs[0].Raw != want.Raw {
+		t.Fatalf("literal directory: %d outputs, err %v", len(got.Outputs), err)
+	}
+}
+
 func TestStore_ImportAndPrune(t *testing.T) {
 	t.Parallel()
 	src, _ := snapshot.Open(t.TempDir())
 	_ = src.Save(t.Context(), capture.Capture{Host: host, Outputs: []capture.Output{{Command: "a", Raw: "x", RecordedAt: t0}}})
 	dst, _ := snapshot.Open(t.TempDir())
-	r, err := dst.Import(t.Context(), src.Root())
-	if err != nil || r.Devices != 1 || r.Updated != 1 {
-		t.Fatalf("import %+v %v", r, err)
+	results := make(chan snapshot.ImportResult, 2)
+	for range cap(results) {
+		go func() {
+			r, err := dst.Import(t.Context(), src.Root())
+			if err != nil {
+				t.Errorf("import: %v", err)
+			}
+			results <- r
+		}()
+	}
+	first, second := <-results, <-results
+	if first.Devices != 1 || second.Devices != 1 || first.Updated+second.Updated != 1 {
+		t.Fatalf("concurrent imports: %+v, %+v", first, second)
 	}
 	if r, _ := dst.Import(t.Context(), src.Root()); r.Updated != 0 {
 		t.Error("re-import of older data updated the store")
+	}
+	for _, name := range []string{"192.0.2.99.old", ".192.0.2.1.notes"} {
+		if err := os.Mkdir(filepath.Join(dst.Root(), name), 0o700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	_ = os.Mkdir(filepath.Join(dst.Root(), ".192.0.2.1.123"), 0o700)
 	if n, _ := dst.Prune(time.Now().Add(time.Hour)); n != 1 {

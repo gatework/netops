@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/bootstrap"
@@ -26,6 +27,13 @@ func TestLoadEnv(t *testing.T) {
 	if err != nil || got["NC_DEVICE_USERNAME"] != "admin" || got["NC_DEVICE_PASSWORD"] != "process" {
 		t.Errorf("env %v %v", got, err)
 	}
+	if err := os.WriteFile(env, []byte("PASSWORD='sensitive-test-value"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err = bootstrap.LoadEnv(t.Context(), "", cfg, nil)
+	if !errors.Is(err, bootstrap.ErrConfig) || strings.Contains(err.Error(), "sensitive-test-value") {
+		t.Fatal("malformed credential must return a redacted configuration error")
+	}
 }
 
 func TestDecodeYAML_strict(t *testing.T) {
@@ -41,7 +49,11 @@ func TestDecodeYAML_strict(t *testing.T) {
 func TestEnv_Discover(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
-	p := filepath.Join(home, ".config", "tool", "tool.yml")
+	e0 := bootstrap.Env{App: "tool", Home: home, Environ: map[string]string{}}
+	if got := e0.Discover(); got != "" {
+		t.Errorf("Discover without a file = %q", got)
+	}
+	p := filepath.Join(home, ".gatework", "tool.yml")
 	_ = os.MkdirAll(filepath.Dir(p), 0o700)
 	_ = os.WriteFile(p, nil, 0o600)
 	e := bootstrap.Env{App: "tool", Home: home, Environ: map[string]string{}}
@@ -54,10 +66,71 @@ func TestEnv_Discover(t *testing.T) {
 	}
 }
 
+func TestEnv_DataDir(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name string
+		env  bootstrap.Env
+		want string
+	}{
+		{"home", bootstrap.Env{App: "tool", Home: "/home/ops"}, "/home/ops/.local/share/gatework/tool"},
+		{"xdg ignored", bootstrap.Env{App: "tool", Home: "/home/ops", Environ: map[string]string{"XDG_DATA_HOME": "/data"}},
+			"/home/ops/.local/share/gatework/tool"},
+		{"no home", bootstrap.Env{App: "tool"}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := tt.env.DataDir(); got != tt.want {
+				t.Errorf("DataDir = %q, want %q", got, tt.want)
+			}
+		})
+	}
+	if got := (bootstrap.Env{App: "tool", Home: "/home/ops"}).ConfigPath(); got != "/home/ops/.gatework/tool.yml" {
+		t.Errorf("ConfigPath = %q", got)
+	}
+}
+
 func ExampleResolvePath() {
 	fmt.Println(bootstrap.ResolvePath("~/cache", "/etc/tool", "/home/ops"))
 	fmt.Println(bootstrap.ResolvePath("cache", "/etc/tool", "/home/ops"))
 	// Output:
 	// /home/ops/cache
 	// /etc/tool/cache
+}
+
+func TestCollectionDir(t *testing.T) {
+	t.Parallel()
+	env := bootstrap.Env{Home: "/home/ops", App: "tool"}
+	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/tool" {
+		t.Fatal(got)
+	}
+	env.Environ = map[string]string{"GATEWORK_COLLECTIONS_DIR": "~/captures"}
+	if got := env.CollectionDir(); got != "/home/ops/captures/tool" {
+		t.Fatal(got)
+	}
+	if got := (bootstrap.Env{App: "tool"}).CollectionDir(); got != "" {
+		t.Fatalf("unexpected working-directory fallback %q", got)
+	}
+	env.Home = ""
+	env.Environ["GATEWORK_COLLECTIONS_DIR"] = "/srv/collections"
+	if got := env.CollectionDir(); got != "/srv/collections/tool" {
+		t.Fatalf("explicit collection root without HOME = %q", got)
+	}
+	env.App = ""
+	if got := env.CollectionDir(); got != "" {
+		t.Fatalf("unnamed tool collection directory = %q", got)
+	}
+}
+
+func TestEnv_SharedDir(t *testing.T) {
+	t.Parallel()
+	e := bootstrap.Env{App: "fabric", Home: "/home/ops", Environ: map[string]string{}}
+	if got := e.SharedDir(bootstrap.LeaseArea); got != filepath.Join("/home/ops", ".local", "share", "gatework", "leases") {
+		t.Errorf("SharedDir = %q", got)
+	}
+	e.Environ["GATEWORK_LEASES_DIR"] = "/srv/gatework/leases"
+	if got := e.SharedDir(bootstrap.LeaseArea); got != "/srv/gatework/leases" {
+		t.Errorf("override = %q", got)
+	}
 }

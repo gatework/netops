@@ -55,6 +55,8 @@ func Open(root string) (*Store, error) {
 // retired kernels did.
 var batchZone = time.FixedZone("UTC+8", 8*60*60)
 
+const batchTimeFormat = "2006-01-02_15-04-05"
+
 // NewBatch creates a new private batch directory under root, named after
 // at ("2006-01-02_15-04-05", with "_01", "_02"... on collision), and
 // opens it. Every run of a tool gets its own batch.
@@ -66,7 +68,7 @@ func NewBatch(root string, at time.Time) (*Store, error) {
 	if err := disk.PrepareDir(abs); err != nil {
 		return nil, fmt.Errorf("store: prepare %s: %w", abs, err)
 	}
-	base := at.In(batchZone).Format("2006-01-02_15-04-05")
+	base := at.In(batchZone).Format(batchTimeFormat)
 	for n := range 100 {
 		name := base
 		if n > 0 {

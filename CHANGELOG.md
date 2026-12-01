@@ -4,9 +4,102 @@
 
 ## [Unreleased]
 
+## [0.12.0] - 2026-12-01
+
+- `store/backup.Directory.Records` 保留清单中每个目标的状态和原因，按 schema 2 备份回执核对来源，读取时验证配置字节数与 SHA-256。重复地址或复用文件名的记录均标记冲突。
+- `assess.Subject` 在序列化含斜杠的资源名时使用带前导斜杠的转义路径，读取时也支持旧接口名路径。豁免匹配继续使用 `String()` 的可读路径。
+- `config.Document.RawDigest` 对包含 NUL 填充的配置保留采集原始字节的摘要，行号仍按解析后的配置定位。
+- `assess.Param.DefaultValue` 返回参数的类型化默认值，便于消费者解释实际生效的策略。
+
+## [0.11.0] - 2026-12-01
+
+- Add shared Chinese Cobra help, completion, output format validation, build version and terminal lifecycle in `cli`.
+- Settings JSON now carries `schema`, `generated` and `result`. Read `.result.path` and `.result.source` in place of the former top-level fields. Both `validate` and `import` support JSON. An unknown settings subcommand reports an argument error.
+- Add explicit credentials-file selection with process environment precedence.
+
+## [0.10.0] - 2026-12-01
+
+- 提供前台 CLI 终端回显管理。在 macOS 和 Linux 上抑制非交互阶段的回车回显，并在确认和退出时恢复终端设置。
+- 凭据文件语法错误只报告文件位置，避免错误消息包含凭据原文。
+
+## [0.9.0] - 2026-12-01
+
+- 提供共享的 `settings show`、`validate` 和 `import` 命令。导入通过符号链接引用源配置，保留相对路径及同目录凭据的解析位置。
+- 设置文件只接受一份 YAML 文档。已导入的源文件如果被删除，读取设置时会报告错误。
+
+## [0.8.0] - 2026-11-30
+
+- 新增离线备份目录索引与设置文件发现接口。快照导入保留原始提示符，可根据相同观测修复历史耗时。
+
+## [0.7.0] - 2026-11-30
+
+- 新增支持上下文取消的终端确认接口，等待输入期间可响应中断。
+
+## [0.6.0] - 2026-11-30
+
+- 新增 `term.SingleLine`，表头与字段统一显示控制字符，每条记录占一个逻辑行。
+- 快照读写在设备粒度隔离，中断替换后仍可读取旧数据，并校验空回显的完整性。
+
+## [0.5.4] - 2026-11-30
+
+- 快照读取支持路径中的方括号，批量读取时跳过已经移除的设备目录，并报告回显文件缺失。
+- 缓存清理保留中断写入后仅存的设备备份，并收紧临时目录名称匹配。
+
+## [0.5.3] - 2026-11-30
+
+- 快照导入在设备锁内判断新鲜度与合并，并发导入同一份快照只计一次更新。
+- 统一清单、快照、缓存与导入的 CLI 契约。
+
+
+### Fixed
+
+- 设备租约改为按管理地址（`lease.Key`）记录：各工具对设备的命名不同（交换机名、地址、清单 ID），按 ID 记录的租约无法跨工具互斥。`ops.Deploy` 已改为按 `lease.Key` 获取租约。
+
+## [0.5.1] - 2026-11-22
+
 ### Added
 
-- `ops.ConfigReader`：会话的可选能力。`ops.Backup` 在会话实现它时用平台自己的配置读取（含结尾行完整性、PAN-OS 候选守卫），不再收集 `BackupRequest.Command`；net-connector `connector.Session` 已实现。
+- `bootstrap.Env.SharedDir` 与 `bootstrap.LeaseArea`：所有工具共享的数据区（默认 `~/.local/share/gatework/<name>`，可用 `$GATEWORK_<NAME>_DIR` 覆盖），设备租约必须放在这里才能跨工具互斥。
+
+## [0.5.0] - 2026-11-22
+
+### Added
+
+- 平台能力，对照商用 NCCM 与网络自动化产品补齐（[docs/design-platform.md](docs/design-platform.md)）：
+  - `event`：运维事件模型（内容派生 ID）、过滤路由与总线；
+  - `notify`：JSONL 文件、HMAC-SHA256 签名且有界重试的 Webhook、终端投递；
+  - `job`：调度表达式（`@every`、`@hourly`、`@daily`、`@weekly`、5 段 cron）与不重叠的调度器；`store/runs` 保存运行历史；
+  - `lease`：跨工具设备租约，全部成功或全部回退，TTL 过期接管；`store/lease` 为文件实现；
+  - `lifecycle`：多厂商版本比较，以及目标、最低、禁用版本与 EOS/EOL 策略；
+  - `authz`：角色、权限与设备作用域；
+  - `report`：统一报表与文本、Markdown、CSV、JSON 渲染。
+- `batch.Options.Retry`（只读任务的有界重试，默认只重试瞬时失败）与 `Partition`/`PartitionLimit`（按分区限流）；`batch.Result.Attempts`。
+- `ops.Deploy`：
+  - `Authorize`：任何设备越权即整体拒绝（`ErrUnauthorized`，`DeployReport.Denied`）；
+  - `Leases`/`Holder`/`LeaseTTL`：按波次租约；
+  - `Notify`：发布变更事件。
+- `ops.Collect` 与 `ops.Backup` 增加 `Pacing` 与 `Notify`（`collect.failed`、`config.changed`）。
+- `ops.CheckSync`：只读的带外变更检测（`in_sync`、`out_of_sync`、`no_baseline`）与 `ops.Versions` 端口。
+
+### Changed
+
+- `store/archive.ErrNotFound` 现在就是 `config.ErrNotArchived`，只依赖端口的调用方也能识别"未归档"。`errors.Is` 的判断结果不变，只是错误文本变了。
+
+## [0.4.0] - 2026-11-21
+
+### Added
+
+- `ops.ConfigReader` 为会话提供可选的运行配置读取能力。备份优先使用会话自身的读取方式，并保留对通用命令会话的支持。
+
+### Changed
+
+- 更新 `glob`、`flock` 和 `renameio/v2`，继续支持 Go 1.26。
+
+## [0.3.0] - 2026-11-20
+
+### Changed
+
+- `bootstrap`：统一 gatework 工具目录布局。配置发现改为 `$<APP>_CONFIG` → `./<app>.yml` → `~/.gatework/<app>.yml`（不再查找 `$XDG_CONFIG_HOME/<app>/` 与 `~/.config/<app>/`）；`.env` 随之默认为 `~/.gatework/.env`。新增 `Env.ConfigPath`、`Env.DataDir`（`~/.local/share/gatework/<app>`，不随 `$XDG_DATA_HOME` 变化）与常量 `ConfigHome`、`DataHome`。
 
 ## [0.2.0] - 2026-11-20
 

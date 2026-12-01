@@ -133,36 +133,11 @@ func newRules(c NetdiscoConfig, cl Classifier) (*rules, error) {
 func addressSet(values []string) (*netipx.IPSet, error) {
 	var b netipx.IPSetBuilder
 	for _, v := range values {
-		switch {
-		case strings.Contains(v, "/"):
-			p, err := netip.ParsePrefix(v)
-			if err != nil {
-				return nil, fmt.Errorf("%w: address %q", ErrInvalid, v)
-			}
-			b.AddPrefix(p.Masked())
-		case strings.Contains(v, "-"):
-			lo, hi, _ := strings.Cut(v, "-")
-			first, err := netip.ParseAddr(lo)
-			if err != nil {
-				return nil, fmt.Errorf("%w: address %q", ErrInvalid, v)
-			}
-			if first.Is4() && !strings.Contains(hi, ".") {
-				o := first.As4()
-				hi = fmt.Sprintf("%d.%d.%d.%s", o[0], o[1], o[2], hi)
-			}
-			last, err := netip.ParseAddr(hi)
-			rng := netipx.IPRangeFrom(first, last)
-			if err != nil || !rng.IsValid() {
-				return nil, fmt.Errorf("%w: address %q", ErrInvalid, v)
-			}
-			b.AddRange(rng)
-		default:
-			a, err := netip.ParseAddr(v)
-			if err != nil || a.Zone() != "" {
-				return nil, fmt.Errorf("%w: address %q", ErrInvalid, v)
-			}
-			b.Add(a.Unmap())
+		span, err := device.ParseAddressRange(v)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 		}
+		b.AddRange(span)
 	}
 	s, err := b.IPSet()
 	if err != nil {
@@ -174,7 +149,7 @@ func addressSet(values []string) (*netipx.IPSet, error) {
 type textRules struct {
 	mode             MatchMode
 	include, exclude []string
-	globs            map[string]glob.Glob
+	globs            map[string]*glob.Pattern
 }
 
 func newTextRules(include, exclude []string, mode MatchMode) (textRules, error) {
@@ -184,7 +159,7 @@ func newTextRules(include, exclude []string, mode MatchMode) (textRules, error) 
 	if !slices.Contains([]MatchMode{MatchContains, MatchPrefix, MatchGlob}, mode) {
 		return textRules{}, fmt.Errorf("%w: name_match %q", ErrInvalid, mode)
 	}
-	t := textRules{mode: mode, globs: map[string]glob.Glob{}}
+	t := textRules{mode: mode, globs: map[string]*glob.Pattern{}}
 	for i, list := range [][]string{include, exclude} {
 		for _, v := range list {
 			if strings.TrimSpace(v) == "" || strings.IndexFunc(v, unicode.IsControl) >= 0 {

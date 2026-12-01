@@ -1,0 +1,113 @@
+package cli
+
+import (
+	"fmt"
+	"regexp"
+	"strings"
+	"text/template"
+	"unicode/utf8"
+
+	"github.com/spf13/cobra"
+)
+
+const usageTemplate = `用法：{{if .Runnable}}
+  {{useLine .UseLine}}{{end}}{{if .HasAvailableSubCommands}}
+  {{.CommandPath}} <子命令>{{end}}{{if gt (len .Aliases) 0}}
+
+别名：
+  {{.NameAndAliases}}{{end}}{{if .HasExample}}
+
+示例：
+{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+
+子命令：{{range $cmds}}{{if .IsAvailableCommand}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
+
+{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) .IsAvailableCommand)}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
+
+其他：{{range $cmds}}{{if (and (eq .GroupID "") .IsAvailableCommand)}}
+  {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
+
+参数：
+{{cleanFlags .LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+
+全局参数：
+{{cleanFlags .InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableSubCommands}}
+
+运行 "{{.CommandPath}} <子命令> --help" 查看子命令用法。{{end}}
+`
+
+var (
+	// flagType matches pflag's value placeholder after a flag name.
+	flagType = regexp.MustCompile(`^(\s*(?:-\w, )?--[\w-]+) (stringArray|strings|string|int|float64|float|duration)( +)`)
+	// flagDefault matches pflag's default suffix.
+	flagDefault = regexp.MustCompile(` \(default (.*)\)$`)
+	typeNames   = map[string]string{
+		"stringArray": "列表", "strings": "列表", "string": "文本", "int": "整数", "float": "小数", "float64": "小数", "duration": "时长",
+	}
+)
+
+// cleanFlags translates pflag's usage lines: value placeholders and
+// "(default X)" become Chinese, and "[=true|false]" on boolean flags is
+// blanked. Placeholders are padded to their English width (CJK runes are
+// two columns wide) so descriptions stay aligned.
+func cleanFlags(s string) string {
+	const marker = "[=true|false]"
+	lines := strings.Split(strings.ReplaceAll(s, marker, strings.Repeat(" ", len(marker))), "\n")
+	for i, l := range lines {
+		l = flagType.ReplaceAllStringFunc(l, func(m string) string {
+			g := flagType.FindStringSubmatch(m)
+			name := typeNames[g[2]]
+			pad := len(g[2]) + len(g[3]) - 2*utf8.RuneCountInString(name)
+			return g[1] + " " + name + strings.Repeat(" ", max(pad, 1))
+		})
+		lines[i] = flagDefault.ReplaceAllString(l, "（默认 $1）")
+	}
+	return strings.Join(lines, "\n")
+}
+
+var usage = template.Must(template.New("usage").Funcs(template.FuncMap{
+	"cleanFlags": cleanFlags, "useLine": func(s string) string { return strings.ReplaceAll(s, "[flags]", "[参数]") },
+	"trimTrailingWhitespaces": func(s string) string { return strings.TrimRight(s, " \t\r\n") },
+	"rpad":                    func(s string, width int) string { return fmt.Sprintf("%-*s", width, s) },
+}).Parse(usageTemplate))
+
+func configureHelp(root *cobra.Command) {
+	root.SetUsageFunc(func(cmd *cobra.Command) error { return usage.Execute(cmd.OutOrStderr(), cmd) })
+	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
+	if root.Flags().Lookup("version") == nil {
+		root.Flags().BoolP("version", "v", false, "显示版本")
+	}
+	skipSettings := func(*cobra.Command, []string) error { return nil }
+	root.SetHelpCommand(&cobra.Command{PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: func(cmd *cobra.Command, args []string) error {
+		target, remaining, err := root.Find(args)
+		if err != nil || len(remaining) > 0 {
+			return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
+		}
+		return target.Help()
+	}})
+	root.CompletionOptions.DisableDefaultCmd = true
+	root.AddCommand(&cobra.Command{
+		PersistentPreRunE: skipSettings,
+		Use:               "completion [bash|zsh|fish|powershell]",
+		Short:             "生成 shell 自动补全脚本",
+		Args:              cobra.ExactArgs(1),
+		ValidArgs:         []string{"bash", "zsh", "fish", "powershell"},
+		RunE: func(c *cobra.Command, args []string) error {
+			out := c.OutOrStdout()
+			switch args[0] {
+			case "bash":
+				return c.Root().GenBashCompletionV2(out, true)
+			case "zsh":
+				return c.Root().GenZshCompletion(out)
+			case "fish":
+				return c.Root().GenFishCompletion(out, true)
+			case "powershell":
+				return c.Root().GenPowerShellCompletionWithDesc(out)
+			default:
+				return fmt.Errorf("%w: 不支持的 shell %q", ErrUsage, args[0])
+			}
+		},
+	})
+}

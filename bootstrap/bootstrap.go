@@ -52,6 +52,14 @@ func ReadFile(ctx context.Context, path string, missingOK bool) (body []byte, fo
 	return body, true, nil
 }
 
+// ConfigHome is the directory, relative to the home directory, that holds
+// every gatework tool's configuration file <app>.yml.
+const ConfigHome = ".gatework"
+
+// DataHome is the directory, relative to the home directory, that holds
+// every gatework tool's data directory <app>.
+const DataHome = ".local/share/gatework"
+
 // ErrConfig reports an invalid configuration or environment file.
 var ErrConfig = errors.New("bootstrap: invalid configuration")
 
@@ -73,27 +81,74 @@ func Environ(pairs []string) map[string]string {
 	return out
 }
 
-// Discover returns the configuration path, or "" when none exists. An
-// explicit $<APP>_CONFIG is returned even when missing, so that the read
-// reports it.
+// Discover returns the configuration path, or "" when none exists:
+// $<APP>_CONFIG, ./<app>.yml, then ConfigPath. An explicit $<APP>_CONFIG is
+// returned even when missing, so that the read reports it.
 func (e Env) Discover() string {
 	if p := e.Environ[strings.ToUpper(e.App)+"_CONFIG"]; p != "" {
 		return ResolvePath(p, ".", e.Home)
 	}
-	name := e.App + ".yml"
-	candidates := []string{name}
-	if xdg := e.Environ["XDG_CONFIG_HOME"]; xdg != "" {
-		candidates = append(candidates, filepath.Join(xdg, e.App, name))
-	}
-	if e.Home != "" {
-		candidates = append(candidates, filepath.Join(e.Home, ".config", e.App, name))
+	candidates := []string{e.App + ".yml"}
+	if p := e.ConfigPath(); p != "" {
+		candidates = append(candidates, p)
 	}
 	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Lstat(p); err == nil && (info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0) {
 			return p
 		}
 	}
 	return ""
+}
+
+// ConfigPath returns the default configuration file ~/.gatework/<app>.yml,
+// whether or not it exists, or "" without a home directory.
+func (e Env) ConfigPath() string {
+	if e.Home == "" {
+		return ""
+	}
+	return filepath.Join(e.Home, ConfigHome, e.App+".yml")
+}
+
+// DataDir returns the tool's data directory ~/.local/share/gatework/<app>,
+// or "" without a home directory. Tools put caches, snapshots and journals
+// in subdirectories of it. The location deliberately ignores
+// $XDG_DATA_HOME so that every gatework tool, including libraries that
+// only see the home directory, agrees on it.
+func (e Env) DataDir() string {
+	if e.Home == "" {
+		return ""
+	}
+	return filepath.Join(e.Home, filepath.FromSlash(DataHome), e.App)
+}
+
+// CollectionDir returns DataDir unless GATEWORK_COLLECTIONS_DIR specifies
+// a different parent for every tool's collections.
+func (e Env) CollectionDir() string {
+	if e.App == "" {
+		return ""
+	}
+	if root := e.Environ["GATEWORK_COLLECTIONS_DIR"]; root != "" {
+		return filepath.Join(ResolvePath(root, ".", e.Home), e.App)
+	}
+	return e.DataDir()
+}
+
+// LeaseArea is the SharedDir every tool keeps device leases in, so that a
+// change by one tool excludes changes by the others.
+const LeaseArea = "leases"
+
+// SharedDir returns ~/.local/share/gatework/<name>, a data area shared by
+// every gatework tool rather than owned by one, or "" without a home
+// directory. $GATEWORK_<NAME>_DIR overrides it, for hosts where tools run
+// as different users and share a group directory.
+func (e Env) SharedDir(name string) string {
+	if p := e.Environ["GATEWORK_"+strings.ToUpper(name)+"_DIR"]; p != "" {
+		return ResolvePath(p, ".", e.Home)
+	}
+	if e.Home == "" {
+		return ""
+	}
+	return filepath.Join(e.Home, filepath.FromSlash(DataHome), name)
 }
 
 // ResolvePath expands "~" and "~/..." with home and makes a relative path
@@ -122,6 +177,10 @@ func DecodeYAML(body []byte, v any) error {
 	dec.KnownFields(true)
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("%w: %w", ErrConfig, err)
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("%w: expected one YAML document", ErrConfig)
 	}
 	return nil
 }
@@ -165,7 +224,8 @@ func LoadEnv(ctx context.Context, explicit, configPath string, process map[strin
 				return nil, fmt.Errorf("bootstrap: credentials %s: %w", path, err)
 			}
 			if merged, err = godotenv.UnmarshalBytes(body); err != nil {
-				return nil, fmt.Errorf("%w: credentials %s: %w", ErrConfig, path, err)
+				// The dotenv parser can quote the unparsed credential in its error.
+				return nil, fmt.Errorf("%w: invalid dotenv syntax in %s", ErrConfig, path)
 			}
 		}
 	}

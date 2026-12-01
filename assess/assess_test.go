@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	"github.com/gatework/netops/assess"
@@ -11,6 +12,14 @@ import (
 )
 
 type model struct{ Loss float64 }
+
+func ExampleParam_DefaultValue() {
+	p := assess.List("servers", "ntp.example")
+	servers := p.DefaultValue().([]string)
+	servers[0] = "other.example"
+	fmt.Println(p.DefaultValue(), assess.Integer("min", 2).DefaultValue())
+	// Output: [ntp.example] 2
+}
 
 func lossRule() assess.Rule[model] {
 	return assess.Check(assess.Meta{
@@ -127,4 +136,20 @@ func ExampleEngine_Run() {
 		fmt.Println(f.Rule, f.Severity, f.Subject)
 	}
 	// Output: test.loss medium ap:ap1
+}
+
+func TestSubjectRoundTripWithInterfacePath(t *testing.T) {
+	t.Parallel()
+	want := assess.NewSubject("device", "lab").Child("interface", "Ethernet1/0/1").Child("queue", "a/b:c+%2F")
+	wire, err := want.MarshalText()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got assess.Subject
+	if err := got.UnmarshalText(wire); err != nil || !slices.Equal(got.Parts(), want.Parts()) {
+		t.Fatalf("subject read back: %v, %v", got, err)
+	}
+	if err := got.UnmarshalText([]byte("device:lab/interface:Ethernet1/0/1")); err != nil || got.Key() != "Ethernet1/0/1" {
+		t.Fatalf("legacy: %v %v", got, err)
+	}
 }

@@ -12,6 +12,31 @@ import (
 	"github.com/gatework/netops/parse"
 )
 
+// PromptHostname extracts a hostname from a network CLI prompt, such as
+// <sw1>, [sw1], sw1(config)# or admin@fw1>. Menu prompts have no hostname.
+func PromptHostname(prompt string) string {
+	p := strings.TrimSpace(strings.ReplaceAll(prompt, "\x00", ""))
+	if strings.HasPrefix(p, ">>") {
+		return ""
+	}
+	p = strings.TrimLeft(p, "<[")
+	p = strings.TrimRight(p, ">]#$ ")
+	if i := strings.LastIndexByte(p, '@'); i >= 0 {
+		p = p[i+1:]
+	}
+	p, _, _ = strings.Cut(p, "(")
+	if strings.ContainsAny(p, " \t\r\n#<>[]") {
+		return ""
+	}
+	return p
+}
+
+// Prompts preserves the verbatim prompts recorded before and after a command.
+type Prompts struct {
+	Before string
+	After  string
+}
+
 // Output is the response to one command.
 type Output struct {
 	Command string `json:"command"`
@@ -21,6 +46,8 @@ type Output struct {
 	Raw string `json:"-"`
 	// Prompt is the device prompt observed with this response, if known.
 	Prompt string `json:"prompt,omitempty"`
+	// RecordedPrompts retains source evidence independently of the display prompt.
+	RecordedPrompts *Prompts `json:"-"`
 	// RecordedAt is when the response completed.
 	RecordedAt time.Time `json:"recorded_at"`
 	// Duration is how long the command took.

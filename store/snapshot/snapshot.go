@@ -1,6 +1,7 @@
 package snapshot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -72,12 +73,12 @@ func Open(root string) (*Store, error) {
 func (s *Store) Root() string { return s.root.Root() }
 
 // Hosts returns the stored device addresses in address order.
-func (s *Store) Hosts() ([]netip.Addr, error) { return hosts(s.root.Root()) }
+func (s *Store) Hosts() ([]netip.Addr, error) { return hosts(s.root.Root(), true) }
 
 // List returns the device directories under root in address order. It
 // only reads, so root need not be a private store (a corpus, an export).
 func List(root string) ([]string, error) {
-	hs, err := hosts(root)
+	hs, err := hosts(root, false)
 	if err != nil {
 		return nil, err
 	}
@@ -88,29 +89,44 @@ func List(root string) ([]string, error) {
 	return out, nil
 }
 
-func hosts(root string) ([]netip.Addr, error) {
+func hosts(root string, includeBackup bool) ([]netip.Addr, error) {
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return nil, fmt.Errorf("snapshot: %w", err)
 	}
 	var out []netip.Addr
 	for _, e := range entries {
-		if a, err := netip.ParseAddr(e.Name()); err == nil && e.IsDir() && a.String() == e.Name() {
+		name := e.Name()
+		if includeBackup {
+			name = strings.TrimSuffix(name, ".old")
+		}
+		if a, err := netip.ParseAddr(name); err == nil && e.IsDir() && a.String() == name {
 			out = append(out, a)
 		}
 	}
 	slices.SortFunc(out, netip.Addr.Compare)
-	return out, nil
+	return slices.Compact(out), nil
 }
 
 // Load returns the capture of host; ok is false when none is stored.
 func (s *Store) Load(ctx context.Context, host netip.Addr) (c capture.Capture, ok bool, err error) {
 	dir := s.dir(host)
-	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
-		return capture.Capture{}, false, nil
+	lock, err := s.lockCapture(ctx, host)
+	if err != nil {
+		return capture.Capture{}, false, err
 	}
+	defer lock.Close()
 	c, err = ReadDir(ctx, dir)
 	if err != nil {
+		var pathErr *fs.PathError
+		if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == dir {
+			backup := dir + ".old"
+			c, err = readCapture(ctx, backup, host.Unmap(), nil)
+			if errors.Is(err, fs.ErrNotExist) && errors.As(err, &pathErr) && pathErr.Path == backup {
+				return capture.Capture{}, false, nil
+			}
+			return c, err == nil, err
+		}
 		return capture.Capture{}, false, err
 	}
 	return c, true, nil
@@ -124,11 +140,13 @@ func (s *Store) LoadAll(ctx context.Context) ([]capture.Capture, error) {
 	}
 	out := make([]capture.Capture, 0, len(hs))
 	for _, h := range hs {
-		c, _, err := s.Load(ctx, h)
+		c, ok, err := s.Load(ctx, h)
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, c)
+		if ok {
+			out = append(out, c)
+		}
 	}
 	return out, nil
 }
@@ -139,53 +157,105 @@ func (s *Store) Save(ctx context.Context, c capture.Capture) error {
 	if !c.Host.IsValid() {
 		return fmt.Errorf("snapshot: capture without host")
 	}
+	lock, err := s.lockCapture(ctx, c.Host)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	return WriteDir(ctx, s.dir(c.Host), c)
 }
 
 // Merge combines fresh with the stored capture of the same device under the
 // device lock and saves the result, which it returns.
 func (s *Store) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
-	lock, err := s.Lock(ctx, fresh.Host)
-	if err != nil {
-		return capture.Capture{}, err
-	}
-	defer lock.Close()
-	merged := fresh
-	if old, ok, err := s.Load(ctx, fresh.Host); err != nil {
-		return capture.Capture{}, err
-	} else if ok {
-		merged = old.Merge(fresh)
-	}
-	if err := s.Save(ctx, merged); err != nil {
-		return capture.Capture{}, err
-	}
-	return merged, nil
+	merged, _, err := s.merge(ctx, fresh, false)
+	return merged, err
 }
 
 // Lock acquires the writer lock of host.
 func (s *Store) Lock(ctx context.Context, host netip.Addr) (io.Closer, error) {
-	return s.root.Lock(ctx, "snapshot/"+host.String(), lockWait)
+	return s.root.Lock(ctx, "snapshot/"+host.Unmap().String(), lockWait)
 }
 
 // Status returns the refresh status of host; ok is false when none is
 // recorded or the record is unreadable (a damaged status only loses
 // back-off, so it is not an error).
 func (s *Store) Status(ctx context.Context, host netip.Addr) (st cache.Status, ok bool, err error) {
-	var out cache.Status
-	err = s.root.ReadJSON(ctx, statusDir+"/"+host.String()+".json", 64<<10, &out)
-	switch {
-	case errors.Is(err, store.ErrNotFound):
+	return ReadStatus(ctx, s.root.Root(), host)
+}
+
+// ReadStatus reads the receipt in an existing snapshot directory without creating it.
+// Missing or invalid metadata is treated as absent, as it is in Store.Status.
+func ReadStatus(ctx context.Context, root string, host netip.Addr) (cache.Status, bool, error) {
+	if !host.IsValid() || host.Zone() != "" {
 		return cache.Status{}, false, nil
-	case err != nil:
-		return cache.Status{}, false, nil //nolint:nilerr // see doc: a damaged status is treated as absent
+	}
+	body, _, err := disk.ReadFile(ctx, filepath.Join(root, statusDir, host.Unmap().String()+".json"), maxSidecar)
+	if ctx.Err() != nil {
+		return cache.Status{}, false, ctx.Err()
+	}
+	var out cache.Status
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	decoder.DisallowUnknownFields()
+	if err != nil || decoder.Decode(&out) != nil {
+		return cache.Status{}, false, nil //nolint:nilerr // invalid history is treated as absent
+	}
+	if out.Receipt != nil && out.Receipt.Device.Mgmt.Unmap() != host.Unmap() {
+		return cache.Status{}, false, nil
 	}
 	return out, true, nil
 }
 
 // SetStatus records the refresh status of host.
 func (s *Store) SetStatus(ctx context.Context, host netip.Addr, st cache.Status) error {
-	_, err := s.root.WriteJSON(ctx, statusDir+"/"+host.String()+".json", st)
+	lock, err := s.root.Lock(ctx, "status/"+host.String(), lockWait)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	prev, ok, err := s.Status(ctx, host)
+	if err != nil {
+		return err
+	}
+	if ok {
+		// A slower, older attempt cannot replace a newer failure or success.
+		lastSuccess := st.LastSuccess
+		if prev.LastSuccess.After(lastSuccess) {
+			lastSuccess = prev.LastSuccess
+		}
+		if prev.LastAttempt.After(st.LastAttempt) {
+			st = prev
+		}
+		st.LastSuccess = lastSuccess
+	}
+	_, err = s.root.WriteJSON(ctx, statusDir+"/"+host.String()+".json", st)
 	return err
+}
+
+// StatusHosts includes devices that failed before producing any command output.
+func (s *Store) StatusHosts() ([]netip.Addr, error) {
+	hosts, err := s.Hosts()
+	if err != nil {
+		return nil, err
+	}
+	files, err := os.ReadDir(filepath.Join(s.Root(), statusDir))
+	if errors.Is(err, fs.ErrNotExist) {
+		return hosts, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if f.Type().IsRegular() {
+			name, ok := strings.CutSuffix(f.Name(), ".json")
+			a, err := netip.ParseAddr(name)
+			if ok && err == nil {
+				hosts = append(hosts, a)
+			}
+		}
+	}
+	slices.SortFunc(hosts, netip.Addr.Compare)
+	return slices.Compact(hosts), nil
 }
 
 // Prune removes staging and backup directories older than ten minutes,
@@ -203,6 +273,19 @@ func (s *Store) Prune(now time.Time) (int, error) {
 		info, err := e.Info()
 		if err != nil || now.Sub(info.ModTime()) < staleAge {
 			continue
+		}
+		// An interrupted swap can leave the previous capture as the only copy.
+		if host, ok := strings.CutSuffix(e.Name(), ".old"); ok {
+			current, err := os.Lstat(filepath.Join(s.Root(), host))
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			if err != nil {
+				return n, fmt.Errorf("snapshot: prune: %w", err)
+			}
+			if !current.IsDir() {
+				continue
+			}
 		}
 		if err := os.RemoveAll(filepath.Join(s.root.Root(), e.Name())); err != nil {
 			return n, fmt.Errorf("snapshot: prune: %w", err)
@@ -229,7 +312,7 @@ func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
 	if abs == s.Root() {
 		return r, nil
 	}
-	hs, err := hosts(abs)
+	hs, err := hosts(abs, false)
 	if err != nil {
 		return r, err
 	}
@@ -239,17 +322,13 @@ func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
 			return r, err
 		}
 		r.Devices++
-		old, ok, err := s.Load(ctx, h)
+		_, updated, err := s.merge(ctx, fresh, true)
 		if err != nil {
 			return r, err
 		}
-		if ok && !newer(old, fresh) {
-			continue
+		if updated {
+			r.Updated++
 		}
-		if _, err := s.Merge(ctx, fresh); err != nil {
-			return r, err
-		}
-		r.Updated++
 	}
 	return r, nil
 }
@@ -262,6 +341,62 @@ func newer(old, fresh capture.Capture) bool {
 		}
 	}
 	return false
+}
+
+// restoreMetadata repairs a legacy import only when both copies describe
+// the same observation. An actual zero-duration source cannot repair it.
+func restoreMetadata(old *capture.Capture, src capture.Capture) bool {
+	changed := false
+	for i := range old.Outputs {
+		o := &old.Outputs[i]
+		if o.Duration != 0 || o.RecordedAt.IsZero() {
+			continue
+		}
+		f, ok := src.Output(o.Command)
+		if !ok || f.Duration <= 0 || !f.RecordedAt.Equal(o.RecordedAt) || f.Failure != o.Failure || f.Raw != o.Raw {
+			continue
+		}
+		o.Duration = f.Duration
+		if f.RecordedPrompts != nil {
+			o.RecordedPrompts = f.RecordedPrompts
+		}
+		changed = true
+	}
+	return changed
+}
+
+// lockCapture protects a generation during reads and replacement. It is
+// separate from Lock, which callers may hold across several store operations.
+func (s *Store) lockCapture(ctx context.Context, host netip.Addr) (io.Closer, error) {
+	return s.root.Lock(ctx, "capture/"+host.Unmap().String(), lockWait)
+}
+
+// merge reports whether it wrote a capture. Import checks freshness under
+// the same lock as the write so concurrent imports count each update once.
+func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool) (capture.Capture, bool, error) {
+	lock, err := s.Lock(ctx, fresh.Host)
+	if err != nil {
+		return capture.Capture{}, false, err
+	}
+	defer lock.Close()
+	old, ok, err := s.Load(ctx, fresh.Host)
+	if err != nil {
+		return capture.Capture{}, false, err
+	}
+	if ok {
+		if onlyNewer && !newer(old, fresh) {
+			if !restoreMetadata(&old, fresh) {
+				return old, false, nil
+			}
+			fresh = old
+		} else {
+			fresh = old.Merge(fresh)
+		}
+	}
+	if err := s.Save(ctx, fresh); err != nil {
+		return capture.Capture{}, false, err
+	}
+	return fresh, true, nil
 }
 
 func (s *Store) dir(host netip.Addr) string {
@@ -282,13 +417,23 @@ func ReadDirSome(ctx context.Context, dir string, keep func(command string) bool
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %s is not a device directory", filepath.Base(dir))
 	}
-	sidecars, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	return readCapture(ctx, dir, host, keep)
+}
+
+func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(string) bool) (capture.Capture, error) {
+	if err := ctx.Err(); err != nil {
+		return capture.Capture{}, err
+	}
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
 	}
-	slices.Sort(sidecars)
 	c := capture.Capture{Host: host, Outputs: []capture.Output{}}
-	for _, path := range sidecars {
+	for _, entry := range entries {
+		if !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
 		if err := ctx.Err(); err != nil {
 			return capture.Capture{}, err
 		}
@@ -315,7 +460,7 @@ func readOutput(ctx context.Context, path string, keep func(string) bool) (captu
 	if err != nil {
 		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
 	}
-	if err := json.Unmarshal(raw, &meta); err != nil || meta.Command == "" || meta.Schema > Schema {
+	if err := json.Unmarshal(raw, &meta); err != nil || meta.Command == "" || meta.Schema < 0 || meta.Schema > Schema {
 		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
 	}
 	if keep != nil && !keep(meta.Command) {
@@ -324,16 +469,19 @@ func readOutput(ctx context.Context, path string, keep func(string) bool) (captu
 	outPath := strings.TrimSuffix(path, ".json") + ".output"
 	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
 	switch {
-	case errors.Is(err, fs.ErrNotExist) && meta.Bytes == 0:
+	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0:
 		body = nil
+		sha = string(evidence.DigestString(""))
 	case err != nil:
 		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(outPath), err)
-	case len(body) != meta.Bytes || meta.SHA256 != "" && sha != meta.SHA256:
+	}
+	if len(body) != meta.Bytes || (meta.Schema == Schema || meta.SHA256 != "") && sha != meta.SHA256 {
 		return capture.Output{}, meta, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(outPath))
 	}
 	o := capture.Output{
 		Command: meta.Command, Raw: string(body), Prompt: cleanPrompt(meta.PromptAfter),
-		RecordedAt: meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
+		RecordedPrompts: &capture.Prompts{Before: meta.PromptBefore, After: meta.PromptAfter},
+		RecordedAt:      meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
 	}
 	if !meta.Success {
 		o.Failure = legacyCode(meta.Error, len(body) > 0)
@@ -400,9 +548,13 @@ func writeOutput(ctx context.Context, dir string, n int, prompt string, o captur
 	if p == "" {
 		p = prompt
 	}
+	before, after := p, p
+	if o.RecordedPrompts != nil {
+		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
+	}
 	meta := Sidecar{
 		Schema: Schema, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
-		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: p, PromptAfter: p,
+		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
 	}
 	body, err := json.MarshalIndent(meta, "", "  ")
@@ -472,8 +624,13 @@ func leftover(name string) bool {
 		return false
 	}
 	i := strings.LastIndex(rest, ".")
-	if i <= 0 {
+	if i <= 0 || i == len(rest)-1 {
 		return false
+	}
+	for _, r := range rest[i+1:] {
+		if r < '0' || r > '9' {
+			return false
+		}
 	}
 	_, err := netip.ParseAddr(rest[:i])
 	return err == nil
