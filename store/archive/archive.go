@@ -68,8 +68,8 @@ func (a *Archive) Put(ctx context.Context, e config.Backup) (config.Archived, er
 	if n := len(idx.Versions); n > 0 {
 		p := idx.Versions[n-1]
 		prev = &p
-		if e.At.Before(p.At) {
-			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s is older than version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
+		if e.At.Before(p.At) || e.At.Before(idx.Checked) {
+			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
 		}
 		if p.Normalized == e.Normalized {
 			idx.Checked = e.At.UTC()

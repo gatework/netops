@@ -34,6 +34,14 @@ func TestArchive(t *testing.T) {
 	if checked, _ := a.Checked(ctx, "sw1"); !checked.Equal(day.Add(24 * time.Hour)) {
 		t.Errorf("checked %v", checked)
 	}
+	for _, text := range []string{"hostname sw1\n", "hostname stale\n"} {
+		if _, err := a.Put(ctx, backup(text, day.Add(12*time.Hour))); err == nil {
+			t.Fatalf("accepted stale observation %q", text)
+		}
+	}
+	if checked, err := a.Checked(ctx, "sw1"); err != nil || !checked.Equal(day.Add(24*time.Hour)) {
+		t.Fatalf("stale write changed observation time: %v %v", checked, err)
+	}
 	r3, _ := a.Put(ctx, backup("hostname sw1-new\n", day.Add(48*time.Hour)))
 	if !r3.Changed || r3.Previous.Seq != 1 || r3.Version.Seq != 2 {
 		t.Errorf("change %+v", r3)
