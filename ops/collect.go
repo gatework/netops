@@ -296,7 +296,10 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 // selectEvidence copies only explicitly reusable, unattempted commands.
 func selectEvidence(c capture.Capture, p Probes, d device.Device, dims, stale []evidence.Dimension) capture.Capture {
 	out := capture.Capture{Host: d.Mgmt, Prompt: c.Prompt}
-	exclude := Commands(p, d, stale)
+	var exclude []string
+	if len(stale) > 0 {
+		exclude = Commands(p, d, stale)
+	}
 	for _, cmd := range Commands(p, d, dims) {
 		if slices.Contains(exclude, cmd) {
 			continue
