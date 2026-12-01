@@ -73,6 +73,15 @@ var usage = template.Must(template.New("usage").Funcs(template.FuncMap{
 	"rpad":                    func(s string, width int) string { return fmt.Sprintf("%-*s", width, s) },
 }).Parse(usageTemplate))
 
+// ShowHelp displays the requested topic and reports an unrecognized command path.
+func ShowHelp(cmd *cobra.Command, args []string) error {
+	target, remaining, err := cmd.Root().Find(args)
+	if err != nil || len(remaining) > 0 {
+		return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
+	}
+	return target.Help()
+}
+
 func configureHelp(root *cobra.Command) {
 	root.SetUsageFunc(func(cmd *cobra.Command) error { return usage.Execute(cmd.OutOrStderr(), cmd) })
 	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
@@ -80,13 +89,7 @@ func configureHelp(root *cobra.Command) {
 		root.Flags().BoolP("version", "v", false, "显示版本")
 	}
 	skipSettings := func(*cobra.Command, []string) error { return nil }
-	root.SetHelpCommand(&cobra.Command{PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: func(cmd *cobra.Command, args []string) error {
-		target, remaining, err := root.Find(args)
-		if err != nil || len(remaining) > 0 {
-			return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
-		}
-		return target.Help()
-	}})
+	root.SetHelpCommand(&cobra.Command{PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: ShowHelp})
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.AddCommand(&cobra.Command{
 		PersistentPreRunE: skipSettings,
