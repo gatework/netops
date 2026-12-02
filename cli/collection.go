@@ -40,35 +40,9 @@ func Outcome(incomplete, thresholdHit bool) int {
 	}
 }
 
-// RetiredCommand explains a migration before settings, credentials or device I/O.
-func RetiredCommand(name, replacement string) *cobra.Command {
-	return &cobra.Command{Use: name, Hidden: true, DisableFlagParsing: true,
-		Args: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("%w: %s 已迁移，请使用 %s", ErrUsage, cmd.CommandPath(), replacement)
-		},
-		Run: func(*cobra.Command, []string) {},
-	}
-}
-
 func flagError(cmd *cobra.Command, err error) error {
 	if missing, ok := errors.AsType[*pflag.NotExistError](err); ok {
 		name := missing.GetSpecifiedName()
-		var replacement string
-		switch name {
-		case "online", "refresh", "live":
-			replacement = "collect"
-		case "cache", "cache-dir", "backup-dir", "directory":
-			replacement = "collection-dir"
-		case "host", "device", "controller":
-			replacement = "select"
-		case "workers":
-			replacement = "parallel"
-		case "excel":
-			replacement = "export"
-		}
-		if replacement != "" && cmd.Flag(replacement) != nil {
-			return fmt.Errorf("%w: --%s 已移除，请使用 --%s", ErrUsage, name, replacement)
-		}
 		return fmt.Errorf("%w: 未知参数 --%s，请查看 %s --help", ErrUsage, term.SingleLine(name), cmd.CommandPath())
 	}
 	return fmt.Errorf("%w: 参数值无效，请查看 %s --help", ErrUsage, cmd.CommandPath())
