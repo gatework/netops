@@ -1,11 +1,27 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/gatework/netops/evidence"
+
 	"github.com/gatework/netops/cache"
 )
+
+// ErrNoData marks a valid request for unavailable evidence.
+var ErrNoData = errors.New("证据不可用")
+
+// ValidateSnapshotID checks an explicit replay reference before loading any resources.
+func ValidateSnapshotID(id string) error {
+	if !evidence.Digest(id).Valid() {
+		return fmt.Errorf("%w: 快照 ID 需要 64 位小写十六进制摘要，请用 cache import 导入目录或用 snapshot list 查看 ID", ErrUsage)
+	}
+	return nil
+}
 
 // ReadOptions holds the operator's choice of network, targets and freshness.
 type ReadOptions struct {

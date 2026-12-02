@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 
 	"github.com/gatework/netops/bootstrap"
 	"github.com/gatework/netops/inventory"
@@ -40,12 +41,20 @@ func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		}
 		return nil
 	}}
-	show := &cobra.Command{Use: "show ID", Short: "核对快照的设备、证据摘要与完整性", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	show := &cobra.Command{Use: "show ID", Short: "核对快照的设备、证据摘要与完整性", Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+			return err
+		}
+		return cli.ValidateSnapshotID(args[0])
+	}, RunE: func(cmd *cobra.Command, args []string) error {
 		s, err := resolve(cmd)
 		if err != nil {
 			return err
 		}
 		set, err := snapshot.OpenSet(cmd.Context(), s.Profile.CacheDir, args[0])
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%w: 找不到快照 %s", cli.ErrNoData, args[0])
+		}
 		if err != nil {
 			return err
 		}
@@ -68,6 +77,9 @@ func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 
 // Pinned resolves a snapshot ID in its named environment before replay.
 func Pinned(ctx context.Context, env bootstrap.Env, selected, configured, id string) (*snapshot.Set, error) {
+	if err := cli.ValidateSnapshotID(id); err != nil {
+		return nil, err
+	}
 	profile, err := env.ReadEnvironment(ctx, selected, configured)
 	if err != nil {
 		return nil, err

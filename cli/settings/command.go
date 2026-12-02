@@ -7,6 +7,10 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/google/renameio/v2"
 	"github.com/spf13/cobra"
@@ -19,6 +23,33 @@ import (
 func Schema[T any](body []byte) error {
 	var config T
 	return bootstrap.DecodeYAML(body, &config)
+}
+
+// WithSnapshotIDs checks the named fields when an operator validates or installs
+// settings. An empty reference leaves the application's normal read policy active.
+func WithSnapshotIDs(schema func([]byte) error, fields ...string) func([]byte) error {
+	return func(body []byte) error {
+		if err := schema(body); err != nil {
+			return err
+		}
+		var values map[string]yaml.Node
+		if err := yaml.Unmarshal(body, &values); err != nil {
+			return fmt.Errorf("settings: %w", err)
+		}
+		for _, field := range fields {
+			node := values[field]
+			if node.Value != "" && cli.ValidateSnapshotID(node.Value) != nil {
+				return &snapshotFieldError{field: field}
+			}
+		}
+		return nil
+	}
+}
+
+type snapshotFieldError struct{ field string }
+
+func (e *snapshotFieldError) Error() string {
+	return fmt.Sprintf("设置字段 %s 需要固定快照 ID，请用 cache import 导入目录", e.field)
 }
 
 // Command constructs a command group for an application's typed YAML settings.
@@ -100,6 +131,15 @@ func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate
 	if doc.Path != "" {
 		if err := validate(doc.Body); err != nil {
 			// YAML type errors may quote the rejected scalar, including secrets.
+			if field, ok := errors.AsType[*snapshotFieldError](err); ok {
+				return bootstrap.SettingsFile{}, fmt.Errorf("%s: %w", doc.Path, field)
+			}
+			if problem, ok := errors.AsType[*yaml.TypeError](err); ok && len(problem.Errors) > 0 {
+				line, _, _ := strings.Cut(strings.TrimPrefix(problem.Errors[0], "line "), ":")
+				if n, parseErr := strconv.Atoi(line); parseErr == nil && n > 0 {
+					return bootstrap.SettingsFile{}, fmt.Errorf("设置文件第 %d 行的字段或类型无效：%s", n, doc.Path)
+				}
+			}
 			return bootstrap.SettingsFile{}, fmt.Errorf("设置文件格式或字段无效：%s", doc.Path)
 		}
 	}

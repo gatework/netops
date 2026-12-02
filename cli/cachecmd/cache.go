@@ -25,7 +25,7 @@ import (
 )
 
 // ErrPartial indicates a completed import with unavailable evidence or a cache update failure.
-var ErrPartial = errors.New("部分设备证据不可用或缓存更新失败")
+var ErrPartial = fmt.Errorf("%w: 部分设备证据不可用或缓存更新失败", cli.ErrNoData)
 
 // Scope identifies the environment and devices visible to a cache operation.
 type Scope struct {
@@ -53,7 +53,19 @@ func Open(ctx context.Context, profile bootstrap.Environment, selection device.S
 func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 	parent := &cobra.Command{Use: "cache", Short: "管理环境中的配置备份与运行回显"}
 	var preview bool
-	imp := &cobra.Command{Use: "import DIR", Short: "按设备清单导入配置备份或运行回显", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+	imp := &cobra.Command{Use: "import DIR", Short: "按设备清单导入配置备份或运行回显", Args: func(cmd *cobra.Command, args []string) error {
+		if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+			return err
+		}
+		info, err := os.Stat(args[0])
+		if err != nil {
+			return fmt.Errorf("无法打开导入目录 %q: %w", args[0], err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("导入来源需要一个目录: %q", args[0])
+		}
+		return nil
+	}, RunE: func(cmd *cobra.Command, args []string) error {
 		scope, err := resolve(cmd)
 		if err != nil {
 			return err

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/gatework/netops/bootstrap"
@@ -69,5 +70,20 @@ func TestMachineReadableValidationAndUnknownCommand(t *testing.T) {
 	cmd.SetArgs([]string{"typo"})
 	if err := cmd.ExecuteContext(t.Context()); err == nil {
 		t.Fatal("unknown settings command succeeded")
+	}
+}
+
+func TestSnapshotSettingRequiresImportedID(t *testing.T) {
+	type config struct {
+		Snapshot string `yaml:"snapshot"`
+	}
+	check := settings.WithSnapshotIDs(settings.Schema[config], "snapshot")
+	for _, body := range []string{"snapshot: ''", "snapshot: " + strings.Repeat("a", 64)} {
+		if err := check([]byte(body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := check([]byte("snapshot: /sensitive/local/path")); err == nil || strings.Contains(err.Error(), "sensitive") {
+		t.Fatalf("unsafe directory diagnostic: %v", err)
 	}
 }

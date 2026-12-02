@@ -54,6 +54,13 @@ def check(binary, home):
             raise ValueError(f"{name}: invalid settings result")
     run("settings", "show", "--format", "text", "--json", code=2)
     run("settings", "show", "--not-an-option", code=2)
+    run("snapshot", "show", "invalid-id", code=2)
+    run("cache", "import", str(Path(home) / "missing"), code=2)
+    profiles = Path(home) / ".gatework" / "environments"
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / "lab.yml").write_text("inventory: devices.yml\n", encoding="utf-8")
+    (profiles / "devices.yml").write_text("devices: []\n", encoding="utf-8")
+    run("snapshot", "show", "a" * 64, "--environment", "lab", code=1)
     return len(paths)
 
 
