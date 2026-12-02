@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import tempfile
 
-COMMAND = re.compile(r"^  ([a-z][a-z0-9-]*) {2,}\S")
+COMMAND = re.compile(r"^  ([a-z][a-z0-9-]*) +\S")
 COMMON = {"settings", "cache", "snapshot", "completion"}
 
 
@@ -70,6 +70,16 @@ def check(binary, home):
         expected.update(("change", c) for c in ("plan", "show", "apply", "verify"))
     if missing := expected - paths:
         raise ValueError(f"{name}: missing {sorted(missing)}")
+    # With the reader gone before exec, the first help write is guaranteed
+    # to fail. Each binary should exit through the ordinary output error path.
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as sink:
+        broken = subprocess.run([str(binary), "--help"], cwd=home, env=env,
+                                stdin=subprocess.DEVNULL, stdout=sink,
+                                stderr=subprocess.PIPE, timeout=10)
+    if broken.returncode != 1 or not broken.stderr:
+        raise ValueError(f"{name}: closed output pipe returned {broken.returncode}")
     for flags in (("--format", "json"), ("--json",)):
         data = json.loads(run("settings", "show", *flags))
         if data.get("schema") != f"{name}.settings.show.v1" or not data.get("generated") or "result" not in data:
