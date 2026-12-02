@@ -87,3 +87,52 @@ func TestSnapshotSettingRequiresImportedID(t *testing.T) {
 		t.Fatalf("unsafe directory diagnostic: %v", err)
 	}
 }
+
+func TestShowReportsRootsWithoutCreatingStateOrPrintingSecrets(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	conf, data := filepath.Join(root, "config"), filepath.Join(root, "data")
+	env := bootstrap.Env{Home: filepath.Join(root, "home"), App: "tool", Environ: map[string]string{
+		"GATEWORK_CONFIG_HOME": conf, "GATEWORK_DATA_HOME": data, "NC_DEVICE_PASSWORD": "private-process-value",
+	}}
+	show := func(args ...string) string {
+		t.Helper()
+		cmd := settings.Command(env, settings.Schema[struct{ Password string }])
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(args)
+		if err := cmd.ExecuteContext(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "private-") {
+			t.Fatal("show exposed a credential")
+		}
+		return out.String()
+	}
+	var doc struct{ Result map[string]string }
+	if err := json.Unmarshal([]byte(show("show", "--json")), &doc); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]string{"config_dir": conf, "data_root": data,
+		"config_dir_source": "GATEWORK_CONFIG_HOME", "data_root_source": "GATEWORK_DATA_HOME", "source": "defaults"} {
+		if got := doc.Result[key]; got != want {
+			t.Fatalf("%s = %q, want %q", key, got, want)
+		}
+	}
+	show("--help")
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("viewing defaults created state: %v, %v", entries, err)
+	}
+	if err := os.Mkdir(conf, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(env.ConfigPath(), []byte("password: private-file-value\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := show("show"); !strings.Contains(got, conf) || !strings.Contains(got, data) {
+		t.Fatalf("text omitted roots: %s", got)
+	}
+	if _, err := os.Stat(data); !os.IsNotExist(err) {
+		t.Fatalf("show created data root: %v", err)
+	}
+}

@@ -1,5 +1,10 @@
 // Package snapshot stores raw captures, one directory per device.
 //
+// An environment keeps live observations in its cache directory. Published
+// sets are its sibling snapshots/<manifest digest>. OpenSet reads only the
+// manifest. Set.ReadConfig and Set.ReadCommands verify the selected evidence
+// against that manifest, and Set.VerifyMember checks a whole device.
+//
 // Layout (schema 1, read-compatible with the net-connector batch layout and
 // the earlier wireless and fabric caches):
 //

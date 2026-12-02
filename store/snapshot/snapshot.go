@@ -563,6 +563,11 @@ func readOutput(ctx context.Context, path string, keep func(string) bool, legacy
 	if keep != nil && !keep(meta.Command) {
 		return capture.Output{}, meta, errSkipped
 	}
+	return readOutputBody(ctx, path, fields, legacy)
+}
+
+func readOutputBody(ctx context.Context, path string, fields sidecarFields, legacy bool) (capture.Output, Sidecar, error) {
+	meta := fields.Sidecar
 	optional := legacy && meta.Schema == 0
 	outPath := strings.TrimSuffix(path, ".json") + ".output"
 	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
@@ -580,15 +585,21 @@ func readOutput(ctx context.Context, path string, keep func(string) bool, legacy
 	if optional && fields.DeclaredSuccess == nil && meta.Error == "" && err == nil {
 		meta.Success = true
 	}
+	o := meta.output(len(body))
+	o.Raw = string(body)
+	return o, meta, nil
+}
+
+func (meta Sidecar) output(size int) capture.Output {
 	o := capture.Output{
-		Command: meta.Command, Raw: string(body), Prompt: cleanPrompt(meta.PromptAfter),
+		Command: meta.Command, Prompt: cleanPrompt(meta.PromptAfter),
 		RecordedPrompts: &capture.Prompts{Before: meta.PromptBefore, After: meta.PromptAfter},
 		RecordedAt:      meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
 	}
 	if !meta.Success {
-		o.Failure = legacyCode(meta.Error, len(body) > 0)
+		o.Failure = legacyCode(meta.Error, size > 0)
 	}
-	return o, meta, nil
+	return o
 }
 
 // legacyCode maps a stored error to a failure code; earlier layouts used

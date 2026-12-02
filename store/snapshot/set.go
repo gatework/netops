@@ -49,6 +49,17 @@ type Set struct {
 	Manifest Manifest
 	ID       string
 	root     string
+	byHost   map[netip.Addr]Member
+}
+
+// setsDir keeps immutable imports beside a named environment's live cache.
+// A standalone store with an explicitly supplied root owns its snapshots.
+func setsDir(cacheDir string) string {
+	root := filepath.Clean(cacheDir)
+	if filepath.Base(root) == "cache" {
+		root = filepath.Dir(root)
+	}
+	return filepath.Join(root, "snapshots")
 }
 
 // RuntimeDir returns the canonical command capture directory.
@@ -62,7 +73,7 @@ func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
 	if cacheDir == "" || !evidence.Digest(id).Valid() {
 		return nil, fmt.Errorf("snapshot: invalid snapshot ID %q", id)
 	}
-	root := filepath.Join(cacheDir, "snapshots", id)
+	root := filepath.Join(setsDir(cacheDir), id)
 	st, err := store.OpenExisting(root)
 	if err != nil {
 		return nil, err
@@ -78,7 +89,26 @@ func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
 	if err = json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != 1 {
 		return nil, ErrCorrupt
 	}
+	if err := s.indexMembers(); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+func (s *Set) indexMembers() error {
+	if s.Manifest.Kind != "runtime" && s.Manifest.Kind != "configuration" {
+		return ErrCorrupt
+	}
+	s.byHost = make(map[netip.Addr]Member, len(s.Manifest.Members))
+	for _, m := range s.Manifest.Members {
+		host := m.Device.Mgmt.Unmap()
+		if _, exists := s.byHost[host]; exists || m.Device.Validate() != nil {
+			return ErrCorrupt
+		}
+		m.Device = m.Device.Clone()
+		s.byHost[host] = m
+	}
+	return nil
 }
 
 // SetIDs lists published sets in deterministic order.
@@ -86,7 +116,7 @@ func SetIDs(cacheDir string) ([]string, error) {
 	if cacheDir == "" {
 		return nil, errors.New("snapshot: missing environment cache directory")
 	}
-	entries, err := os.ReadDir(filepath.Join(cacheDir, "snapshots"))
+	entries, err := os.ReadDir(setsDir(cacheDir))
 	if errors.Is(err, fs.ErrNotExist) {
 		return []string{}, nil
 	}
@@ -196,6 +226,10 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 		m.Status, m.Reason = "invalid", "invalid_capture"
 		return m, false, nil, ctx.Err()
 	}
+	if c.DeviceKey != "" && c.DeviceKey != store.DeviceKey(d, d.Labels["view"]) {
+		m.Status, m.Reason = "identity_conflict", "identity_conflict"
+		return m, false, nil, nil
+	}
 	m.Digest, m.ObservedAt = captureDigest(c), c.RecordedAt()
 	if len(c.Failures()) != 0 {
 		m.Status = "partial"
@@ -222,14 +256,23 @@ func (m Member) VerifyCapture(c capture.Capture) error {
 }
 
 func captureDigest(c capture.Capture) evidence.Digest {
-	h := evidence.NewHasher("netops/runtime-set/v1").String("host", c.Host.String()).String("prompt", c.Prompt)
+	h := captureHash(c.Host, c.Prompt)
 	for _, o := range c.Outputs {
-		h.String("command", o.Command).String("body", string(o.Digest())).String("failure", string(o.Failure)).String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds())
-		if o.RecordedPrompts != nil {
-			h.String("before", o.RecordedPrompts.Before).String("after", o.RecordedPrompts.After)
-		}
+		hashCommand(h, o, o.Digest())
 	}
 	return h.Sum()
+}
+
+func captureHash(host netip.Addr, prompt string) *evidence.Hasher {
+	return evidence.NewHasher("netops/runtime-set/v1").String("host", host.String()).String("prompt", prompt)
+}
+
+func hashCommand(h *evidence.Hasher, o capture.Output, digest evidence.Digest) {
+	h.String("command", o.Command).String("body", string(digest)).String("failure", string(o.Failure)).
+		String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds())
+	if o.RecordedPrompts != nil {
+		h.String("before", o.RecordedPrompts.Before).String("after", o.RecordedPrompts.After)
+	}
 }
 func (i *importer) add(m Member) {
 	i.set.Manifest.Members = append(i.set.Manifest.Members, m)
@@ -341,7 +384,7 @@ func ImportSet(ctx context.Context, cacheDir, environment string, inventory *dev
 	if err != nil {
 		return i.result, nil, err
 	}
-	root := filepath.Join(cacheDir, "snapshots")
+	root := setsDir(cacheDir)
 	if !preview {
 		parent, err := store.Open(root)
 		if err != nil {
@@ -375,27 +418,47 @@ func ImportSet(ctx context.Context, cacheDir, environment string, inventory *dev
 		return i.result, nil, err
 	}
 	i.set.Manifest.Skipped = i.result.Skipped
+	if err := i.set.indexMembers(); err != nil {
+		return i.result, nil, err
+	}
 	body, err := json.Marshal(i.set.Manifest)
 	if err != nil {
 		return i.result, nil, err
 	}
 	i.set.ID = string(evidence.DigestOf(body))
 	if !preview {
-		if _, err = i.staging.Write(ctx, "manifest.json", body); err != nil {
+		if err := i.publish(ctx, root, body); err != nil {
 			return i.result, nil, err
 		}
-		dest := filepath.Join(root, i.set.ID)
-		if err = os.Rename(i.set.root, dest); err != nil {
-			if _, openErr := OpenSet(ctx, cacheDir, i.set.ID); openErr != nil {
-				return i.result, nil, errors.Join(err, openErr)
-			}
-		}
-		if err = disk.SyncDir(root); err != nil {
-			return i.result, nil, err
-		}
-		i.set.root = dest
 	}
 	return i.result, &i.set, errors.Join(i.failures...)
+}
+
+func (i *importer) publish(ctx context.Context, dir string, manifest []byte) error {
+	if _, err := i.staging.Write(ctx, "manifest.json", manifest); err != nil {
+		return err
+	}
+	dest := filepath.Join(dir, i.set.ID)
+	if err := os.Rename(i.set.root, dest); err != nil {
+		// A concurrent or earlier import may already own this immutable ID.
+		// Confirm its bodies still match before reporting a successful repeat.
+		old, openErr := OpenSet(ctx, i.cacheDir, i.set.ID)
+		if openErr != nil {
+			return errors.Join(err, openErr)
+		}
+		for _, m := range old.Manifest.Members {
+			if m.Status == "available" || m.Status == "partial" {
+				if err := old.VerifyMember(ctx, m.Device.Mgmt); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	if err := disk.SyncDir(dir); err != nil {
+		return err
+	}
+	i.set.root = dest
+	return nil
 }
 
 // OpenBoundSet refuses replay after the inventory reassigns a management

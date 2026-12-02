@@ -61,18 +61,55 @@ func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		if set.Manifest.Environment != s.Profile.Name {
 			return errors.New("快照环境不匹配")
 		}
-		if jsonOutput(cmd) {
-			return cli.WriteCommandResult(cmd, set.Manifest, nil)
-		}
-		t := term.NewTable("设备", "地址", "状态", "摘要")
-		for _, m := range set.Manifest.Members {
-			t.Add(m.Device.ID, m.Device.Mgmt.String(), m.Status, string(m.Digest))
-		}
-		_, err = t.Render(cmd.OutOrStdout(), 0)
-		return err
+		return showSet(cmd.Context(), cmd, set)
 	}}
 	parent.AddCommand(list, show)
 	return parent
+}
+
+type checkedMember struct {
+	snapshot.Member
+	Integrity string `json:"integrity"`
+}
+
+func showSet(ctx context.Context, cmd *cobra.Command, set *snapshot.Set) error {
+	doc := struct {
+		snapshot.Manifest
+		Members []checkedMember `json:"members"`
+	}{set.Manifest, make([]checkedMember, 0, len(set.Manifest.Members))}
+	var incomplete error
+	table := term.NewTable("设备", "地址", "导入状态", "正文校验", "摘要")
+	for _, m := range set.Manifest.Members {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		integrity := "unavailable"
+		if m.Status == "available" || m.Status == "partial" {
+			err := set.VerifyMember(ctx, m.Device.Mgmt)
+			switch {
+			case err == nil:
+				integrity = "verified"
+			case ctx.Err() != nil:
+				return ctx.Err()
+			case errors.Is(err, fs.ErrNotExist):
+				integrity = "missing"
+			case errors.Is(err, snapshot.ErrCorrupt):
+				integrity = "corrupt"
+			default:
+				integrity = "unreadable"
+			}
+			if err != nil {
+				incomplete = cli.ErrNoData
+			}
+		}
+		doc.Members = append(doc.Members, checkedMember{m, integrity})
+		table.Add(m.Device.ID, m.Device.Mgmt.String(), m.Status, integrity, string(m.Digest))
+	}
+	if jsonOutput(cmd) {
+		return errors.Join(incomplete, cli.WriteCommandResult(cmd, doc, nil))
+	}
+	_, err := table.Render(cmd.OutOrStdout(), 0)
+	return errors.Join(incomplete, err)
 }
 
 // Pinned resolves a snapshot ID in its named environment before replay.

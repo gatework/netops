@@ -2,6 +2,7 @@ package bootstrap
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -56,8 +57,7 @@ func ReadFile(ctx context.Context, path string, missingOK bool) (body []byte, fo
 // every gatework tool's configuration file <app>.yml.
 const ConfigHome = ".gatework"
 
-// DataHome is the directory, relative to the home directory, that holds
-// every gatework tool's data directory <app>.
+// DataHome is the default shared data root, relative to the home directory.
 const DataHome = ".local/share/gatework"
 
 // ErrConfig reports an invalid configuration or environment file.
@@ -100,31 +100,45 @@ func (e Env) Discover() string {
 	return ""
 }
 
-// ConfigPath returns the default configuration file ~/.gatework/<app>.yml,
-// whether or not it exists, or "" without a home directory.
+// ConfigDir returns GATEWORK_CONFIG_HOME or ~/.gatework without creating it.
+func (e Env) ConfigDir() string { return e.root("GATEWORK_CONFIG_HOME", ConfigHome) }
+
+// DataRoot returns GATEWORK_DATA_HOME or ~/.local/share/gatework without creating it.
+func (e Env) DataRoot() string { return e.root("GATEWORK_DATA_HOME", DataHome) }
+
+// ConfigPath returns the default tool settings file, whether or not it exists.
 func (e Env) ConfigPath() string {
-	if e.Home == "" {
-		return ""
+	if dir := e.ConfigDir(); dir != "" && environmentName.MatchString(e.App) {
+		return filepath.Join(dir, e.App+".yml")
 	}
-	return filepath.Join(e.Home, ConfigHome, e.App+".yml")
+	return ""
 }
 
-// DataDir returns the tool's data directory ~/.local/share/gatework/<app>,
-// or "" without a home directory. Tools put caches, snapshots and journals
-// in subdirectories of it. The location deliberately ignores
-// $XDG_DATA_HOME so that every gatework tool, including libraries that
-// only see the home directory, agrees on it.
-func (e Env) DataDir() string {
-	if e.Home == "" {
-		return ""
+// EnvironmentDir returns the shared data directory for the named environment.
+// An empty name uses GATEWORK_ENVIRONMENT, then default. Invalid names yield "".
+func (e Env) EnvironmentDir(name string) string {
+	name = cmp.Or(name, e.Environ["GATEWORK_ENVIRONMENT"], "default")
+	if root := e.DataRoot(); root != "" && environmentName.MatchString(name) {
+		return filepath.Join(root, "environments", name)
 	}
-	return filepath.Join(e.Home, filepath.FromSlash(DataHome), e.App)
+	return ""
 }
+
+// ToolDir returns this tool's private directory in the given environment.
+func (e Env) ToolDir(environment string) string {
+	if dir := e.EnvironmentDir(environment); dir != "" && environmentName.MatchString(e.App) {
+		return filepath.Join(dir, "tools", e.App)
+	}
+	return ""
+}
+
+// DataDir returns the tool directory in the process's default environment.
+func (e Env) DataDir() string { return e.ToolDir("") }
 
 // CollectionDir returns DataDir unless GATEWORK_COLLECTIONS_DIR specifies
 // a different parent for every tool's collections.
 func (e Env) CollectionDir() string {
-	if e.App == "" {
+	if !environmentName.MatchString(e.App) {
 		return ""
 	}
 	if root := e.Environ["GATEWORK_COLLECTIONS_DIR"]; root != "" {
@@ -137,18 +151,39 @@ func (e Env) CollectionDir() string {
 // change by one tool excludes changes by the others.
 const LeaseArea = "leases"
 
-// SharedDir returns ~/.local/share/gatework/<name>, a data area shared by
-// every gatework tool rather than owned by one, or "" without a home
-// directory. $GATEWORK_<NAME>_DIR overrides it, for hosts where tools run
-// as different users and share a group directory.
+// SharedDir returns a shared area under DataRoot. Cache and snapshots belong
+// to the selected environment. GATEWORK_LEASES_DIR can override the common leases.
 func (e Env) SharedDir(name string) string {
+	if !environmentName.MatchString(name) {
+		return ""
+	}
+	if name == "cache" || name == "snapshots" {
+		if dir := e.EnvironmentDir(""); dir != "" {
+			return filepath.Join(dir, name)
+		}
+		return ""
+	}
 	if p := e.Environ["GATEWORK_"+strings.ToUpper(name)+"_DIR"]; p != "" {
+		return ResolvePath(p, ".", e.Home)
+	}
+	root := e.DataRoot()
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, name)
+}
+
+func (e Env) root(key, fallback string) string {
+	if p := e.Environ[key]; p != "" {
+		if e.Home == "" && (p == "~" || strings.HasPrefix(p, "~/")) {
+			return ""
+		}
 		return ResolvePath(p, ".", e.Home)
 	}
 	if e.Home == "" {
 		return ""
 	}
-	return filepath.Join(e.Home, filepath.FromSlash(DataHome), name)
+	return filepath.Join(e.Home, filepath.FromSlash(fallback))
 }
 
 // ResolvePath expands "~" and "~/..." with home and makes a relative path

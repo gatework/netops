@@ -3,9 +3,10 @@
 // a file-descriptor budget for parallel sessions.
 //
 // Every gatework tool shares one layout. Configuration is discovered as
-// $<APP>_CONFIG, then ./<app>.yml, then ~/.gatework/<app>.yml. Data the tool
-// keeps between runs (caches, snapshots, journals, recordings) lives under
-// ~/.local/share/gatework/<app> (independent of $XDG_DATA_HOME).
+// $<APP>_CONFIG, then ./<app>.yml, then <ConfigDir>/<app>.yml. ConfigDir
+// defaults to ~/.gatework and DataRoot to ~/.local/share/gatework. Override
+// them with GATEWORK_CONFIG_HOME and GATEWORK_DATA_HOME. Under DataRoot,
+// environments/<name> holds cache, immutable snapshots and tools/<app>.
 // YAML is decoded strictly, so a misspelled key is an error. Credentials
 // come from the process environment overlaid on a .env file next to the
 // configuration, which must be private (mode 0600); with the default

@@ -43,13 +43,14 @@ func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (
 	if !environmentName.MatchString(name) {
 		return nil, fmt.Errorf("%w: invalid environment name %q", ErrConfig, name)
 	}
-	if e.Home == "" {
+	configDir := e.ConfigDir()
+	if configDir == "" {
 		if selected == "" {
 			return nil, nil //nolint:nilnil // An absent optional default leaves the tool in standalone mode.
 		}
-		return nil, fmt.Errorf("%w: environment requires a home directory", ErrConfig)
+		return nil, fmt.Errorf("%w: environment requires a configuration directory", ErrConfig)
 	}
-	dir := filepath.Join(e.Home, ConfigHome, "environments")
+	dir := filepath.Join(configDir, "environments")
 	path := filepath.Join(dir, name+".yml")
 	body, found, err := ReadFile(ctx, path, selected == "")
 	if err != nil {
@@ -58,7 +59,11 @@ func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (
 	if !found {
 		return nil, nil //nolint:nilnil // An absent optional default leaves the tool in standalone mode.
 	}
-	profile := Environment{Name: name, CacheDir: filepath.Join(e.SharedDir("cache"), name), ConfigTTL: 24 * time.Hour}
+	dataDir := e.EnvironmentDir(name)
+	if dataDir == "" {
+		return nil, fmt.Errorf("%w: environment requires a data directory", ErrConfig)
+	}
+	profile := Environment{Name: name, CacheDir: filepath.Join(dataDir, "cache"), ConfigTTL: 24 * time.Hour}
 	if err := DecodeYAML(body, &profile); err != nil {
 		return nil, fmt.Errorf("%w: %s: %w", ErrConfig, path, err)
 	}

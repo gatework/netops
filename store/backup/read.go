@@ -10,9 +10,25 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
 )
 
 const manifestLimit = 64 << 20
+
+// ReadTarget reads the canonical file written by Save for one device and
+// verifies the bytes against an independently recorded configuration digest.
+func ReadTarget(ctx context.Context, dir string, d device.Device, digest evidence.Digest) (string, error) {
+	body, _, err := read(ctx, dir, Target(d).File, configLimit)
+	if err != nil {
+		return "", err
+	}
+	if evidence.DigestOf(body) != digest {
+		return "", ErrIntegrity
+	}
+	return string(body), nil
+}
 
 // read opens a regular file within root. Checking the opened inode against the
 // directory entry also rejects replacements during open.

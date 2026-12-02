@@ -83,14 +83,7 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 		}
 		switch cmd {
 		case show:
-			source := doc.Source
-			if source == "" {
-				source = "defaults"
-			}
-			if jsonOutput {
-				return write(map[string]string{"path": doc.Path, "source": source})
-			}
-			_, err = fmt.Fprintln(out, source, doc.Path)
+			return showSettings(cmd, env, doc, jsonOutput)
 		case check:
 			if jsonOutput {
 				return write(map[string]any{"valid": true, "path": doc.Path})
@@ -120,6 +113,30 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 	group.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
 	group.AddCommand(show, check, imp)
 	return group
+}
+
+func showSettings(cmd *cobra.Command, env bootstrap.Env, doc bootstrap.SettingsFile, jsonOutput bool) error {
+	source := doc.Source
+	if source == "" {
+		source = "defaults"
+	}
+	configSource, dataSource := "default", "default"
+	if env.Environ["GATEWORK_CONFIG_HOME"] != "" {
+		configSource = "GATEWORK_CONFIG_HOME"
+	}
+	if env.Environ["GATEWORK_DATA_HOME"] != "" {
+		dataSource = "GATEWORK_DATA_HOME"
+	}
+	if jsonOutput {
+		return cli.WriteCommandResult(cmd, map[string]string{
+			"path": doc.Path, "source": source,
+			"config_dir": env.ConfigDir(), "config_dir_source": configSource,
+			"data_root": env.DataRoot(), "data_root_source": dataSource,
+		}, nil)
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n配置目录 %s (%s)\n数据根目录 %s (%s)\n",
+		source, doc.Path, env.ConfigDir(), configSource, env.DataRoot(), dataSource)
+	return err
 }
 
 func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) (bootstrap.SettingsFile, error) {
