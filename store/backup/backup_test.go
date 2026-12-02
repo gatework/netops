@@ -86,6 +86,51 @@ func TestReuseBindsTheObservationToItsDevice(t *testing.T) {
 	}
 }
 
+func TestCompanionInventoryCannotReassignVerifiedConfig(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := device.Device{ID: "original", Name: "lab", Mgmt: netip.MustParseAddr("192.0.2.7"), Platform: "h3c", Site: "core", Labels: map[string]string{"view": "one"}}
+	if err := backup.Begin(ctx, st, []device.Device{target}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := backup.Save(ctx, st, target, []byte("cfg"), time.Now(), cache.SourceCollected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = backup.Finish(ctx, st, []backup.FileReceipt{receipt}); err != nil {
+		t.Fatal(err)
+	}
+	original := openBackup(t, st.Root())
+	for _, field := range []string{"same", "id", "site", "view"} {
+		other := target.Clone()
+		switch field {
+		case "id":
+			other.ID = "other"
+		case "site":
+			other.Site = "edge"
+		case "view":
+			other.Labels["view"] = "two"
+		}
+		inv, _ := device.New([]device.Device{other})
+		d, err := original.WithInventory(inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, err := d.VerifiedObservations(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, found, err := d.Read(ctx, target.Mgmt, 100)
+		valid := field == "same"
+		if err != nil || found != valid || (o.Counts.Available == 1) != valid || (o.Counts.Conflicts == 1) == valid || d.Records()[0].Device().ID != target.ID {
+			t.Fatalf("%s: %+v, found=%v err=%v", field, o, found, err)
+		}
+	}
+}
+
 func writeJSON(t *testing.T, root, name string, value any) {
 	t.Helper()
 	b, err := json.Marshal(value)

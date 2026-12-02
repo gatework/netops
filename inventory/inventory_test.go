@@ -46,6 +46,14 @@ func TestLoad(t *testing.T) {
 	}
 }
 
+func TestDecodeFileRequiresOneDocument(t *testing.T) {
+	for _, suffix := range []string{"---\ndevices: []\n", "---\n", "---\n[invalid"} {
+		if _, err := inventory.DecodeFile([]byte(file + suffix)); !errors.Is(err, inventory.ErrInvalid) {
+			t.Errorf("accepted trailing document %q: %v", suffix, err)
+		}
+	}
+}
+
 func TestNetdiscoConfig_Validate(t *testing.T) {
 	t.Parallel()
 	for name, c := range map[string]inventory.NetdiscoConfig{

@@ -129,7 +129,7 @@ func (rs receipts) match(e Entry) Record {
 		r.Status, r.Reason = StatusMissing, "receipt_missing"
 	case (e.Name != "" && e.Name != row.Name) || (e.Vendor != "" && e.Vendor != row.Vendor):
 		r.Status, r.Reason = StatusConflict, "receipt_identity"
-	case e.identity != nil && row.Identity != nil && !e.matchesTarget(*row.Identity):
+	case e.identity != nil && row.Identity != nil && !e.matchesCompanion(row.Identity.Normalize()):
 		r.Status, r.Reason = StatusConflict, "receipt_identity"
 	default:
 		r.identityVerified = e.identity != nil && e.identity.ID != "" && row.Identity != nil && row.Identity.ID != ""

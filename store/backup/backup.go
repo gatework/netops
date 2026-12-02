@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -185,16 +186,33 @@ func Open(ctx context.Context, dir string) (*Directory, error) {
 		default:
 			r = rs.record(root, e)
 		}
-		if r.Status == StatusAvailable {
-			d.byHost[r.Host] = len(d.records)
-		}
-		d.records = append(d.records, r)
-		d.counts.Add(r.Status)
+		d.addRecord(r)
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	return d, nil
+}
+
+// WithInventory reconciles a batch's companion inventory with its archived targets.
+// Conflicting rows keep their recorded identity and cannot be read. An older
+// manifest without embedded identity may be enriched by a matching companion row.
+func (d *Directory) WithInventory(inv *device.Inventory) (*Directory, error) {
+	if inv.Len() != len(d.records) {
+		return nil, fmt.Errorf("%w: inconsistent batch inventory size", fs.ErrInvalid)
+	}
+	out := &Directory{root: d.root, byHost: make(map[netip.Addr]int), records: make([]Record, 0, len(d.records))}
+	for _, r := range d.records {
+		member, ok := inv.ByAddr(r.Host)
+		switch {
+		case !ok || !r.matchesCompanion(member):
+			r.Status, r.Reason = StatusConflict, "inventory_identity"
+		case r.identity == nil:
+			r.identity = &member
+		}
+		out.addRecord(r)
+	}
+	return out, nil
 }
 
 // Read returns text and modification time from the same regular file. A
@@ -348,4 +366,22 @@ func (e Entry) Matches(d device.Device) bool {
 		return e.identity.Normalize().ID == d.Normalize().ID && e.identity.Platform == d.Platform && e.identity.Labels["view"] == d.Labels["view"]
 	}
 	return d.Labels["view"] == "" && (e.Name == "" || strings.EqualFold(e.Name, d.Name) || strings.EqualFold(e.Name, d.ID)) && (e.Vendor == "" || strings.EqualFold(e.Vendor, d.Vendor) || strings.EqualFold(e.Vendor, d.Platform))
+}
+
+func (d *Directory) addRecord(r Record) {
+	if r.Status == StatusAvailable {
+		d.byHost[r.Host] = len(d.records)
+	}
+	d.records = append(d.records, r)
+	d.counts.Add(r.Status)
+}
+
+func (e Entry) matchesCompanion(member device.Device) bool {
+	if e.identity == nil {
+		return (e.Name == "" || e.Name == member.Name) && (e.Vendor == "" || strings.EqualFold(e.Vendor, cmp.Or(member.Vendor, member.Platform)))
+	}
+	archived := e.Device().Normalize()
+	return archived.ID == member.ID && archived.Name == member.Name && archived.Platform == member.Platform &&
+		archived.Vendor == member.Vendor && archived.Model == member.Model && archived.Version == member.Version &&
+		archived.Site == member.Site && archived.Role == member.Role && maps.Equal(archived.Labels, member.Labels)
 }

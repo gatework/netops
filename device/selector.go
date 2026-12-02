@@ -20,6 +20,7 @@ import (
 // commas or whitespace. Each repeated flag supplies an alternative clause.
 type Selector struct {
 	include, exclude []clause
+	platformKey      func(string) string
 }
 
 type clause []term
@@ -120,19 +121,26 @@ func looksLikeAddress(s string) bool {
 // Empty reports whether the selector has no constraints.
 func (s Selector) Empty() bool { return len(s.include) == 0 && len(s.exclude) == 0 }
 
+// WithPlatformKey uses an application-provided platform equivalence for
+// platform terms, leaving recorded identities and all other fields intact.
+func (s Selector) WithPlatformKey(key func(string) string) Selector {
+	s.platformKey = key
+	return s
+}
+
 // Match reports whether the device is in the selected set.
 func (s Selector) Match(d Device) bool { return s.MatchNames(d) }
 
 // MatchNames also checks names recorded for the same device, such as a stored
 // prompt hostname. A match on any excluded name vetoes the whole device.
 func (s Selector) MatchNames(d Device, aliases ...string) bool {
-	match := func(c clause) bool { return c.match(d, aliases, false) }
+	match := func(c clause) bool { return c.match(d, aliases, false, s.platformKey) }
 	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
 }
 
 // Excludes reports an explicitly matched exclusion, using the known identity and aliases.
 func (s Selector) Excludes(d Device, aliases ...string) bool {
-	return slices.ContainsFunc(s.exclude, func(c clause) bool { return c.match(d, aliases, false) })
+	return slices.ContainsFunc(s.exclude, func(c clause) bool { return c.match(d, aliases, false, s.platformKey) })
 }
 
 // MayMatchAddress rules out device directories using just their management address.
@@ -144,7 +152,7 @@ func (s Selector) MayMatchAddress(addr netip.Addr) bool {
 // and further hostname aliases can still satisfy an inclusion. Only an exclusion
 // positively established from this identity can discard it.
 func (s Selector) MayMatchKnown(d Device, aliases ...string) bool {
-	match := func(c clause) bool { return c.match(d, aliases, true) }
+	match := func(c clause) bool { return c.match(d, aliases, true, s.platformKey) }
 	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
 }
 
@@ -176,14 +184,14 @@ func listClauses(clauses []clause) string {
 	return strings.Join(parts, " | ")
 }
 
-func (c clause) match(d Device, aliases []string, partial bool) bool {
+func (c clause) match(d Device, aliases []string, partial bool, platformKey func(string) string) bool {
 	groups := map[string]bool{}
 	for _, t := range c {
 		key := t.key
 		if key == "hostname" {
 			key = "name"
 		}
-		groups[key] = groups[key] || t.match(d, aliases, partial)
+		groups[key] = groups[key] || t.match(d, aliases, partial, platformKey)
 	}
 	for _, matched := range groups {
 		if !matched {
@@ -217,7 +225,7 @@ func (t term) matchesText(value string) bool {
 	return value == pattern
 }
 
-func (t term) match(d Device, aliases []string, partial bool) bool {
+func (t term) match(d Device, aliases []string, partial bool, platformKey func(string) string) bool {
 	var value string
 	switch t.key {
 	case "ip":
@@ -244,6 +252,9 @@ func (t term) match(d Device, aliases []string, partial bool) bool {
 	}
 	if t.key == "vendor" || t.key == "model" {
 		return t.matchesText(value)
+	}
+	if t.key == "platform" && platformKey != nil {
+		return platformKey(value) == platformKey(t.value)
 	}
 	return value == t.value
 }
