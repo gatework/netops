@@ -60,7 +60,7 @@
 | 快照和台账 | `--snapshot DIR`、`snapshot import`、`ledger import`、`ledger rebuild` | 指定快照只读。显式导入管理的数据，重放原始证据生成台账 |
 | 报表和变更 | `report`、`--export FILE`、`<操作> plan/apply` | 导出报表并保留终端摘要。先预览指定业务变更，再确认执行 |
 
-命令仅暴露本工具已有的业务能力。Baseline 的快照来源为配置备份，使用 `--source DIR`。每个工具在 `~/.local/share/gatework/<工具>/latest` 提供最新可用数据。历史备份按原格式读取。自动化读取 JSON 的 `schema`、`generated`、`result` 及相应证据回执。完整查询返回 0，运行失败或证据不完整返回 1，用法或配置错误返回 2，显式 `--fail-on` 命中返回 3，中断返回 130。同一次执行同时出现证据缺失和阈值命中时返回 1。
+设备清单确定目标范围，活动缓存提供可刷新的观测，固定快照按 ID 重放已归档证据。台账批次、执行尝试和审阅过的计划分别由业务工具管理。目录、参数、退出码及结果格式见 [CLI 契约](docs/cli-contract.md)。
 
 ### CLI 输出与输入回显
 

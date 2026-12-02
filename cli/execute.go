@@ -1,0 +1,59 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/term"
+)
+
+// Execute runs a configured command tree once. Help is subject to the same
+// path and writer checks as normal output, including when Cobra handles -h.
+func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
+	out := CheckedWriter(root.OutOrStdout())
+	root.SetOut(out)
+	var helpErr error
+	root.SetHelpFunc(func(cmd *cobra.Command, _ []string) {
+		// Cobra short-circuits on --help before validating positional
+		// arguments. A group with no positional operand needs a real child.
+		if cmd.HasSubCommands() && cmd.Use == cmd.Name() && cmd.Flags().NArg() > 0 {
+			helpErr = fmt.Errorf("%w: 未知帮助主题 %s %s", ErrUsage, cmd.CommandPath(), term.SingleLine(cmd.Flags().Arg(0)))
+			return
+		}
+		description := strings.TrimSpace(cmd.Long)
+		if description == "" {
+			description = cmd.Short
+		}
+		if description != "" {
+			if _, err := fmt.Fprintln(out, description+"\n"); err != nil {
+				helpErr = err
+				return
+			}
+		}
+		helpErr = usage.Execute(out, cmd)
+	})
+	cmd, err := root.ExecuteContextC(ctx)
+	if writeErr := out.Err(); writeErr != nil {
+		return cmd, fmt.Errorf("写入标准输出失败: %w", writeErr)
+	}
+	return cmd, errors.Join(err, helpErr)
+}
+
+// ExitCode maps common errors after domain-specific results have been handled.
+func ExitCode(err error) int {
+	switch {
+	case err == nil:
+		return term.ExitOK
+	case errors.Is(err, context.Canceled):
+		return term.ExitInterrupted
+	case errors.Is(err, ErrUsage), errors.Is(err, bootstrap.ErrConfig):
+		return term.ExitUsage
+	default:
+		return term.ExitError
+	}
+}

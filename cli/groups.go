@@ -1,48 +1,44 @@
 package cli
 
 import (
-	"slices"
+	"fmt"
 
 	"github.com/spf13/cobra"
 )
 
-// Groups assigns domain commands to task-oriented sections of the root help.
-// Other domain commands are queries. Infrastructure commands have fixed sections.
-type Groups struct {
-	Inspect []string
-	Change  []string
-	Data    []string
+// Section describes one task in the operator's vocabulary. Commands are the
+// names registered directly below the root, in any order.
+type Section struct {
+	ID       string
+	Title    string
+	Commands []string
 }
 
-// Apply groups the registered commands before Configure adds help and completion.
-func (g Groups) Apply(root *cobra.Command) {
-	groups := []cobra.Group{
-		{ID: "query", Title: "查询与定位："},
-		{ID: "inspect", Title: "检查与分析："},
-		{ID: "data", Title: "采集与数据："},
-		{ID: "change", Title: "变更管理："},
-		{ID: "tools", Title: "设置与工具："},
-	}
-	used := map[string]bool{"tools": true}
+// ApplySections binds the command tree to its help sections in display order.
+// An invalid declaration is a programming error, like an invalid Cobra GroupID.
+func ApplySections(root *cobra.Command, sections ...Section) {
+	commands := make(map[string]*cobra.Command)
 	for _, cmd := range root.Commands() {
-		name := cmd.Name()
-		switch {
-		case name == "settings":
-			cmd.GroupID = "tools"
-		case name == "change" || slices.Contains(g.Change, name):
-			cmd.GroupID = "change"
-		case slices.Contains([]string{"cache", "snapshot", "collect", "inventory", "collection", "ledger", "watch"}, name) || slices.Contains(g.Data, name):
-			cmd.GroupID = "data"
-		case slices.Contains(g.Inspect, name):
-			cmd.GroupID = "inspect"
-		default:
-			cmd.GroupID = "query"
-		}
-		used[cmd.GroupID] = true
-	}
-	for _, group := range groups {
-		if used[group.ID] {
-			root.AddGroup(&group)
+		if !cmd.Hidden {
+			commands[cmd.Name()] = cmd
 		}
 	}
+	for _, section := range sections {
+		if section.ID == "" || section.ID == "other" || root.ContainsGroup(section.ID) || section.Title == "" || len(section.Commands) == 0 {
+			panic(fmt.Sprintf("cli: invalid help section %q in %s", section.ID, root.Name()))
+		}
+		root.AddGroup(&cobra.Group{ID: section.ID, Title: section.Title})
+		for _, name := range section.Commands {
+			cmd := commands[name]
+			if cmd == nil {
+				panic(fmt.Sprintf("cli: unknown or duplicate command %s %s in section %s", root.Name(), name, section.ID))
+			}
+			cmd.GroupID = section.ID
+			delete(commands, name)
+		}
+	}
+	for name := range commands {
+		panic(fmt.Sprintf("cli: missing section for %s %s", root.Name(), name))
+	}
+	root.AddGroup(&cobra.Group{ID: "other", Title: "其他命令："})
 }

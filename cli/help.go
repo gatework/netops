@@ -10,9 +10,10 @@ import (
 	"github.com/spf13/cobra"
 )
 
-const usageTemplate = `用法：{{if .Runnable}}
+const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name)}}
+  {{.CommandPath}} [命令]{{else}}{{if .Runnable}}
   {{useLine .UseLine}}{{end}}{{if .HasAvailableSubCommands}}
-  {{.CommandPath}} <子命令>{{end}}{{if gt (len .Aliases) 0}}
+  {{.CommandPath}} <子命令>{{end}}{{end}}{{if gt (len .Aliases) 0}}
 
 别名：
   {{.NameAndAliases}}{{end}}{{if .HasExample}}
@@ -20,16 +21,16 @@ const usageTemplate = `用法：{{if .Runnable}}
 示例：
 {{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
 
-子命令：{{range $cmds}}{{if .IsAvailableCommand}}
+子命令：{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
   {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
 
-{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) .IsAvailableCommand)}}
+{{.Title}}{{range $cmds}}{{if (and (eq .GroupID $group.ID) (or .IsAvailableCommand (eq .Name "help")))}}
   {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{if not .AllChildCommandsHaveGroup}}
 
 其他：{{range $cmds}}{{if (and (eq .GroupID "") .IsAvailableCommand)}}
   {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
 
-参数：
+操作选项：
 {{cleanFlags .LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
 
 全局参数：
@@ -90,8 +91,8 @@ func configureHelp(root *cobra.Command) {
 	}
 	skipSettings := func(*cobra.Command, []string) error { return nil }
 	toolsGroup := ""
-	if root.ContainsGroup("tools") {
-		toolsGroup = "tools"
+	if root.ContainsGroup("other") {
+		toolsGroup = "other"
 	}
 	root.SetHelpCommand(&cobra.Command{GroupID: toolsGroup, PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: ShowHelp})
 	root.CompletionOptions.DisableDefaultCmd = true

@@ -1,0 +1,55 @@
+package cli_test
+
+import (
+	"bytes"
+	"errors"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/cli"
+)
+
+func TestDomainHelp(t *testing.T) {
+	for _, test := range []struct {
+		args           []string
+		wantUsageError bool
+	}{
+		{args: []string{}},
+		{args: []string{"--help"}},
+		{args: []string{"help", "inspect"}},
+		{args: []string{"removed", "--help"}, wantUsageError: true},
+		{args: []string{"inspect", "removed", "--help"}, wantUsageError: true},
+	} {
+		t.Run(strings.Join(test.args, " "), func(t *testing.T) {
+			root := &cobra.Command{Use: "radio", Short: "定位无线终端", SilenceUsage: true, SilenceErrors: true}
+			inspect := &cobra.Command{Use: "inspect", Short: "检查终端"}
+			inspect.AddCommand(&cobra.Command{Use: "client", Short: "查询终端", Run: func(*cobra.Command, []string) {}})
+			root.AddCommand(inspect)
+			cli.ApplySections(root, cli.Section{ID: "location", Title: "定位", Commands: []string{"inspect"}})
+			cli.Configure(root)
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&out)
+			root.SetArgs(test.args)
+			_, err := cli.Execute(t.Context(), root)
+			if test.wantUsageError {
+				if !errors.Is(err, cli.ErrUsage) || out.Len() != 0 {
+					t.Fatalf("got %q, %v", &out, err)
+				}
+				return
+			}
+			if err != nil || !strings.Contains(out.String(), "用法：") {
+				t.Fatalf("got %q, %v", &out, err)
+			}
+			if len(test.args) <= 1 {
+				for _, text := range []string{"定位\n", "其他命令：", "  help ", "  completion ", "操作选项："} {
+					if !strings.Contains(out.String(), text) {
+						t.Errorf("missing %q in %s", text, &out)
+					}
+				}
+			}
+		})
+	}
+}

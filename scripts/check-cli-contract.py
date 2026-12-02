@@ -5,10 +5,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import tempfile
 
-SECTIONS = ("查询与定位：", "检查与分析：", "采集与数据：", "变更管理：", "设置与工具：")
 COMMAND = re.compile(r"^  ([a-z][a-z0-9-]*) {2,}\S")
 COMMON = {"settings", "cache", "snapshot", "completion"}
 
@@ -27,19 +27,41 @@ def check(binary, home):
     name = run("--version").split()[0]
     if name != binary.name or run() != help_text:
         raise ValueError(f"{binary}: inconsistent version or default help")
-    active = [line for line in help_text.splitlines() if line in SECTIONS]
-    if active != [s for s in SECTIONS if s in active] or "设置与工具：" not in active:
-        raise ValueError(f"{name}: help sections missing or out of order")
+    def sections(content):
+        heading = ""
+        children = {}
+        examples = []
+        for line in content.splitlines():
+            if line and not line[0].isspace():
+                heading = line
+                continue
+            if heading == "示例：" and line.lstrip().startswith(name + " "):
+                examples.append(shlex.split(line.strip()))
+            elif heading not in ("用法：", "示例：", "操作选项：", "全局参数："):
+                if item := COMMAND.match(line):
+                    child = item[1]
+                    if child in children:
+                        raise ValueError(f"{name}: {child} listed twice")
+                    children[child] = heading
+        return children, examples
+
+    children, examples = sections(help_text)
+    if len(examples) < 2 or children.get("help") != "其他命令：" or children.get("completion") != "其他命令：":
+        raise ValueError(f"{name}: missing root examples or help/completion section")
 
     paths = set()
     def walk(path, content):
         paths.add(path)
-        for line in content.splitlines():
-            item = COMMAND.match(line)
-            if item and item[1] != name:
-                child = (*path, item[1])
-                if child not in paths:
-                    walk(child, run(*child, "--help"))
+        children, examples = sections(content)
+        for child in children:
+            route = (*path, child)
+            if route in paths:
+                raise ValueError(f"{name}: repeated command {route}")
+            walk(route, run(*route, "--help"))
+        for example in examples:
+            # Resolve examples without opening files, contacting devices or writing.
+            if "--" not in example and not any(token in example for token in ("|", ">", "&&", ";")):
+                run(*example[1:], "--help")
 
     walk((), help_text)
     expected = {(c,) for c in COMMON} | {("cache","import"), ("cache","status"), ("snapshot","list"),
@@ -54,6 +76,8 @@ def check(binary, home):
             raise ValueError(f"{name}: invalid settings result")
     run("settings", "show", "--format", "text", "--json", code=2)
     run("settings", "show", "--not-an-option", code=2)
+    run("cache", "unknown-subcommand", "--help", code=2)
+    run("help", "unknown-subcommand", code=2)
     run("snapshot", "show", "invalid-id", code=2)
     run("cache", "import", str(Path(home) / "missing"), code=2)
     profiles = Path(home) / ".gatework" / "environments"

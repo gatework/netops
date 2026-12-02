@@ -82,6 +82,6 @@ devices:
   - {id: ac1, mgmt: 192.0.2.12, platform: h3c_wireless, site: lab}
 ```
 
-支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。配置归档和运行时缓存默认写入 `~/.local/share/gatework/cache/lab/`；可用 `GATEWORK_CACHE_DIR` 设置各环境的共同父目录。
+支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
 
 例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。`wireless cache import DIR --environment lab --offline --dry-run` 可以在写入前查看旧快照的导入范围。
