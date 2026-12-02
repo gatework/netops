@@ -24,6 +24,9 @@ import (
 	"github.com/gatework/netops/term"
 )
 
+// ErrPartial indicates a completed import with unavailable evidence or a cache update failure.
+var ErrPartial = errors.New("部分设备证据不可用或缓存更新失败")
+
 // Scope identifies the environment and devices visible to a cache operation.
 type Scope struct {
 	Profile bootstrap.Environment
@@ -71,17 +74,22 @@ func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 
 // Import merges runtime evidence and reports the result using the command's output settings.
 func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
-	result, kind, importErr := s.importEvidence(cmd.Context(), src, preview)
-	if kind == "" {
+	result, set, importErr := snapshot.ImportSet(cmd.Context(), s.Profile.CacheDir, s.Profile.Name, s.Members, src, preview)
+	if set == nil {
 		return importErr
+	}
+	if importErr != nil {
+		importErr = fmt.Errorf("%w: %w", ErrPartial, importErr)
 	}
 	doc := struct {
 		snapshot.ImportResult
 
-		Environment string `json:"environment"`
-		Kind        string `json:"kind"`
-		DryRun      bool   `json:"dry_run"`
-	}{ImportResult: result, Environment: s.Profile.Name, DryRun: preview, Kind: kind}
+		Environment string            `json:"environment"`
+		Kind        string            `json:"kind"`
+		Snapshot    string            `json:"snapshot"`
+		Members     []snapshot.Member `json:"members"`
+		DryRun      bool              `json:"dry_run"`
+	}{ImportResult: result, Environment: s.Profile.Name, DryRun: preview, Kind: set.Manifest.Kind, Snapshot: set.ID, Members: set.Manifest.Members}
 	if jsonOutput(cmd) {
 		return errors.Join(importErr, cli.WriteCommandResult(cmd, doc, nil))
 	}
@@ -89,7 +97,7 @@ func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
 	if preview {
 		action = "预计更新"
 	}
-	return errors.Join(importErr, term.Printf(cmd.OutOrStdout(), "环境 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", s.Profile.Name, result.Devices, action, result.Updated, len(result.Skipped)))
+	return errors.Join(importErr, term.Printf(cmd.OutOrStdout(), "环境 %s，快照 %s，读取 %d 台，%s %d 台，跳过 %d 台\n", s.Profile.Name, set.ID, result.Devices, action, result.Updated, len(result.Skipped)))
 }
 
 func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }

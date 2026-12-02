@@ -40,40 +40,9 @@ func Outcome(incomplete, thresholdHit bool) int {
 	}
 }
 
-// RetiredCommand explains a migration before settings, credentials or device I/O.
-func RetiredCommand(name, replacement string) *cobra.Command {
-	return &cobra.Command{Use: name, Hidden: true, DisableFlagParsing: true,
-		Args: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("%w: %s 已迁移，请使用 %s", ErrUsage, cmd.CommandPath(), replacement)
-		},
-		Run: func(*cobra.Command, []string) {},
-	}
-}
-
 func flagError(cmd *cobra.Command, err error) error {
 	if missing, ok := errors.AsType[*pflag.NotExistError](err); ok {
-		name := missing.GetSpecifiedName()
-		var hint string
-		switch name {
-		case "online", "refresh", "live":
-			hint = "请使用 --collect"
-		case "offline":
-			hint = "直接运行查询即可读取已有证据"
-		case "cache", "cache-dir", "backup-dir", "directory":
-			hint = "请使用 --collection-dir"
-			if name == "backup-dir" && cmd.Name() == "import" && cmd.HasParent() && cmd.Parent().Name() == "snapshot" {
-				hint = "请使用 " + cmd.CommandPath() + " DIR"
-			}
-		case "host", "device", "controller":
-			hint = "请使用 --select"
-		case "workers":
-			hint = "请使用 --parallel"
-		case "excel":
-			hint = "请使用 --export"
-		default:
-			return fmt.Errorf("%w: 未知参数 --%s，请查看 %s --help", ErrUsage, term.SingleLine(name), cmd.CommandPath())
-		}
-		return fmt.Errorf("%w: --%s 已移除，%s", ErrUsage, name, hint)
+		return fmt.Errorf("%w: 未知参数 --%s，请查看 %s --help", ErrUsage, term.SingleLine(missing.GetSpecifiedName()), cmd.CommandPath())
 	}
 	return fmt.Errorf("%w: 参数值无效，请查看 %s --help", ErrUsage, cmd.CommandPath())
 }

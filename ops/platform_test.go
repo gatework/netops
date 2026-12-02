@@ -51,14 +51,14 @@ func TestDeploy_authorizeLeaseNotify(t *testing.T) {
 	}
 	j := &journals{}
 	base := ops.DeployRequest[fake.Config]{
-		Plans: ps, Dialer: dialer, Read: fake.Read, Journal: j.For,
+		Mode: apply.ModeExecute, Plans: ps, Dialer: dialer, Read: fake.Read, Journal: j.For,
 		Strategy: rollout.Strategy{WaveSize: 2}, Now: func() time.Time { return t0 },
 	}
 
 	denied := base
 	denied.Authorize = func(d device.Device) error { return pol.Authorize("alice", authz.PermDeploy, d) }
 	rep, err := ops.Deploy(t.Context(), denied)
-	if !errors.Is(err, ops.ErrUnauthorized) || len(rep.Denied) != 1 || dialer.Opens() != 0 {
+	if !errors.Is(err, ops.ErrUnauthorized) || rep.Succeeded() || len(rep.Denied) != 1 || dialer.Opens() != 0 {
 		t.Fatalf("authorization: %v %v opens=%d", err, rep.Denied, dialer.Opens())
 	}
 

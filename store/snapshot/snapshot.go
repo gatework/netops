@@ -369,70 +369,16 @@ type ImportResult struct {
 	Skipped []netip.Addr `json:"skipped,omitempty"`
 }
 
-// Import merges every capture found under src (read-only) into the store
-// when it holds a newer output for at least one command.
-func (s *Store) Import(ctx context.Context, src string) (ImportResult, error) {
-	return importFlat(ctx, s.Root(), src, false)
-}
-
-// PreviewImport reports the changes an import would make without opening a writer.
-func PreviewImport(ctx context.Context, dst, src string) (ImportResult, error) {
-	return importFlat(ctx, dst, src, true)
-}
-
-func importFlat(ctx context.Context, dst, src string, preview bool) (ImportResult, error) {
-	from, err := filepath.Abs(src)
-	if err != nil {
-		return ImportResult{}, err
-	}
-	to, err := filepath.Abs(dst)
-	if err != nil || from == to {
-		return ImportResult{}, err
-	}
-	return importSnapshots(ctx, src, preview, func(netip.Addr) (string, bool, error) { return to, true, nil })
-}
-
-func importSnapshots(ctx context.Context, src string, preview bool, destination func(netip.Addr) (string, bool, error)) (ImportResult, error) {
-	var r ImportResult
-	hs, err := hosts(src, false)
-	if err != nil {
-		return r, err
-	}
-	for _, h := range hs {
-		if err := ctx.Err(); err != nil {
-			return r, err
-		}
-		dst, ok, err := destination(h)
-		if err != nil {
-			return r, err
-		}
-		if !ok {
-			r.Skipped = append(r.Skipped, h)
-			continue
-		}
-		fresh, err := ReadDir(ctx, filepath.Join(src, h.String()))
-		if err != nil {
-			return r, err
-		}
-		r.Devices++
-		updated, err := importCapture(ctx, dst, fresh, preview)
-		if err != nil {
-			return r, err
-		}
-		if updated {
-			r.Updated++
-		}
-	}
-	return r, nil
-}
-
 func importCapture(ctx context.Context, dst string, fresh capture.Capture, preview bool) (bool, error) {
 	if preview {
 		old, found, err := loadStored(ctx, filepath.Join(dst, fresh.Host.String()), fresh.Host, nil)
 		if err != nil {
 			return false, err
 		}
-		return !found || newer(old, fresh) || restoreMetadata(&old, fresh), nil
+		if !found {
+			return true, nil
+		}
+		return importUpdate(old, fresh)
 	}
 	st, err := Open(dst)
 	if err != nil {
@@ -442,36 +388,19 @@ func importCapture(ctx context.Context, dst string, fresh capture.Capture, previ
 	return updated, err
 }
 
-func newer(old, fresh capture.Capture) bool {
-	for _, o := range fresh.Outputs {
-		prev, ok := old.Answer(o.Command)
-		if o.OK() && (!ok || o.RecordedAt.After(prev.RecordedAt)) {
-			return true
-		}
-	}
-	return false
-}
-
-// restoreMetadata repairs a legacy import only when both copies describe
-// the same observation. An actual zero-duration source cannot repair it.
-func restoreMetadata(old *capture.Capture, src capture.Capture) bool {
+// importUpdate requires an unambiguous observation before changing the live cache.
+func importUpdate(old, fresh capture.Capture) (bool, error) {
 	changed := false
-	for i := range old.Outputs {
-		o := &old.Outputs[i]
-		if o.Duration != 0 || o.RecordedAt.IsZero() {
-			continue
+	for _, o := range fresh.Outputs {
+		prev, ok := old.Output(o.Command)
+		if ok && prev.OK() && o.OK() && o.RecordedAt.Equal(prev.RecordedAt) && o.Raw != prev.Raw {
+			return false, fmt.Errorf("%w: conflicting observations of %q at %s", ErrCorrupt, o.Command, o.RecordedAt)
 		}
-		f, ok := src.Output(o.Command)
-		if !ok || f.Duration <= 0 || !f.RecordedAt.Equal(o.RecordedAt) || f.Failure != o.Failure || f.Raw != o.Raw {
-			continue
+		if !ok || o.OK() && !prev.OK() || o.OK() == prev.OK() && o.RecordedAt.After(prev.RecordedAt) {
+			changed = true
 		}
-		o.Duration = f.Duration
-		if f.RecordedPrompts != nil {
-			o.RecordedPrompts = f.RecordedPrompts
-		}
-		changed = true
 	}
-	return changed
+	return changed, nil
 }
 
 // lockCapture protects a generation during reads and replacement. It is
@@ -493,14 +422,13 @@ func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool
 		return capture.Capture{}, false, err
 	}
 	if ok {
-		if onlyNewer && !newer(old, fresh) {
-			if !restoreMetadata(&old, fresh) {
-				return old, false, nil
+		if onlyNewer {
+			changed, err := importUpdate(old, fresh)
+			if err != nil || !changed {
+				return old, false, err
 			}
-			fresh = old
-		} else {
-			fresh = old.Merge(fresh)
 		}
+		fresh = old.Merge(fresh)
 	}
 	if err := s.Save(ctx, fresh); err != nil {
 		return capture.Capture{}, false, err

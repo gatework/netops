@@ -28,14 +28,15 @@ type Selection struct {
 // FileReceipt is the final outcome of an attempt to acquire one configuration.
 type FileReceipt struct {
 	Selection
-	Status   string          `json:"status"`
-	Format   string          `json:"format,omitempty"`
-	Path     string          `json:"path,omitempty"`
-	Bytes    int             `json:"bytes"`
-	Digest   evidence.Digest `json:"sha256,omitempty"`
-	Finished time.Time       `json:"finished_at,omitzero"`
-	Source   cache.Source    `json:"source,omitempty"`
-	Code     string          `json:"error_code,omitempty"`
+	Status    string          `json:"status"`
+	TimeBasis string          `json:"time_basis,omitempty"`
+	Format    string          `json:"format,omitempty"`
+	Path      string          `json:"path,omitempty"`
+	Bytes     int             `json:"bytes"`
+	Digest    evidence.Digest `json:"sha256,omitempty"`
+	Finished  time.Time       `json:"finished_at,omitzero"`
+	Source    cache.Source    `json:"source,omitempty"`
+	Code      string          `json:"error_code,omitempty"`
 }
 
 // Target assigns a bounded hostname-IP.txt basename; the address distinguishes duplicate names.

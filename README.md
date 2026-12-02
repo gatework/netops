@@ -4,6 +4,8 @@
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。
 
+开发网络运维命令行工具时，请遵循[运维 CLI 契约](docs/cli-contract.md)。
+
 ## 包
 
 | 能力 | 包 | 说明 |
@@ -41,7 +43,7 @@ plan, err := change.NewPlan(meta, dev, running, myChange, fingerprint)
 rep, err := ops.Deploy(ctx, ops.DeployRequest[Model]{
 	Plans: []*change.Plan[Model]{plan}, Dialer: dialer.Port(), Read: readModel,
 	Journal: func(p *change.Plan[Model]) apply.Journal { return j.Execution(p.Meta().ID, p.Target().ID) },
-	Strategy: rollout.Strategy{Canary: 1}, Save: true,
+	Strategy: rollout.Strategy{Canary: 1}, Mode: apply.ModeExecute, Save: true,
 })
 ```
 

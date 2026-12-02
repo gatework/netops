@@ -26,7 +26,7 @@ const (
 type receipt struct {
 	Source             cache.Source
 	Format             string
-	timeBasis          string
+	TimeBasis          string `json:"time_basis"`
 	Host, Name, Vendor string
 	Status, Path       string
 	Bytes              *int64
@@ -132,7 +132,7 @@ func (rs receipts) match(e Entry) Record {
 		switch row.Status {
 		case "backed_up":
 			r.CapturedAt, _ = time.Parse(time.RFC3339Nano, row.FinishedAt)
-			r.TimeBasis = row.timeBasis
+			r.TimeBasis = row.TimeBasis
 			if r.TimeBasis == "" {
 				r.TimeBasis = timeObservation
 			}
@@ -142,6 +142,9 @@ func (rs receipts) match(e Entry) Record {
 				return r
 			}
 			r.Status, r.Bytes, r.Digest = StatusAvailable, *row.Bytes, row.Digest
+		case "missing", "invalid", "conflict":
+			r.Status = Status(row.Status)
+			r.Reason = collectorReason(row.ErrorCode)
 		case "failed", "saved_with_error":
 			r.Status, r.Reason = StatusMissing, collectorReason(row.ErrorCode)
 		case "filtered", "unsupported_vendor", "sample_limit", "invalid_address", "remote_filename_collision", "skipped":
@@ -172,7 +175,7 @@ func collectorReason(code string) string {
 	// Only known collector codes can cross the reporting boundary. A new
 	// code or a diagnostic supplied in this field is reduced to a class.
 	switch code {
-	case "login_timeout", "authentication_failed", "authentication_error", "command_timeout", "write_timeout",
+	case "file_missing", "file_unreadable", "integrity_mismatch", "identity_conflict", "duplicate_host", "duplicate_file", "invalid_host", "invalid_file", "file_not_text", "invalid_filename", "receipt_missing", "invalid_summary", "invalid_receipt", "duplicate_receipt", "receipt_identity", "collection_skipped", "login_timeout", "authentication_failed", "authentication_error", "command_timeout", "write_timeout",
 		"connection_error", "connection_closed", "transport_error", "host_key_untrusted",
 		"session_busy", "output_limit_exceeded", "unsupported_operation":
 		return code

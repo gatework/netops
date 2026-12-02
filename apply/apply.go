@@ -181,9 +181,6 @@ type run[C any] struct {
 }
 
 func newRun[C any](req Request[C]) (*run[C], error) {
-	if req.Mode == "" {
-		req.Mode = ModeExecute
-	}
 	if req.Mode != ModeExecute && req.Mode != ModeDryRun {
 		return nil, fmt.Errorf("%w: mode %q", ErrProtocol, req.Mode)
 	}
@@ -348,4 +345,25 @@ func Settle(rec Record, closeErr error) (Record, bool) {
 		rec.Failure = failure.Primary(closeErr)
 	}
 	return rec, true
+}
+
+// Finalize persists the terminal state after the session has closed, including
+// any close diagnostic. Unconfirmed distinguishes a lost receipt from a
+// device-side failure. The journal write survives caller cancellation.
+func Finalize(ctx context.Context, journal Journal, rec Record, closeErr error) (Record, error) {
+	if rec.Status == "" || journal == nil {
+		return rec, ErrProtocol
+	}
+	rec, changed := Settle(rec, closeErr)
+	if !changed && !rec.Unconfirmed {
+		return rec, nil
+	}
+	pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DefaultPersistTimeout)
+	defer cancel()
+	rec.Unconfirmed = false
+	if err := journal.Write(pctx, rec.clone()); err != nil {
+		rec.Unconfirmed = true
+		return rec, errors.Join(closeErr, failure.Wrap(failure.CodeStorage, "journal", err))
+	}
+	return rec, closeErr
 }

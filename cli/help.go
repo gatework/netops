@@ -77,10 +77,14 @@ func configureHelp(root *cobra.Command) {
 	root.SetUsageFunc(func(cmd *cobra.Command) error { return usage.Execute(cmd.OutOrStderr(), cmd) })
 	root.SetVersionTemplate("{{.Name}} {{.Version}}\n")
 	if root.Flags().Lookup("version") == nil {
-		root.Flags().BoolP("version", "v", false, "显示版本")
+		root.Flags().Bool("version", false, "显示版本")
 	}
 	skipSettings := func(*cobra.Command, []string) error { return nil }
-	root.SetHelpCommand(&cobra.Command{PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: func(cmd *cobra.Command, args []string) error {
+	toolsGroup := ""
+	if root.ContainsGroup("tools") {
+		toolsGroup = "tools"
+	}
+	root.SetHelpCommand(&cobra.Command{GroupID: toolsGroup, PersistentPreRunE: skipSettings, Use: "help [子命令]", Short: "查看命令帮助", RunE: func(cmd *cobra.Command, args []string) error {
 		target, remaining, err := root.Find(args)
 		if err != nil || len(remaining) > 0 {
 			return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
@@ -90,6 +94,7 @@ func configureHelp(root *cobra.Command) {
 	root.CompletionOptions.DisableDefaultCmd = true
 	root.AddCommand(&cobra.Command{
 		PersistentPreRunE: skipSettings,
+		GroupID:           toolsGroup,
 		Use:               "completion [bash|zsh|fish|powershell]",
 		Short:             "生成 shell 自动补全脚本",
 		Args:              cobra.ExactArgs(1),

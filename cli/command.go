@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 // ErrUsage identifies an invalid command or incompatible output options.
@@ -25,8 +26,8 @@ func Configure(root *cobra.Command) *Invocation {
 }
 
 func configureCommand(cmd *cobra.Command, run *Invocation) {
-	selectionFlags(cmd.PersistentFlags())
-	selectionFlags(cmd.Flags())
+	describeFlags(cmd.PersistentFlags())
+	describeFlags(cmd.Flags())
 	cmd.InitDefaultHelpFlag()
 	if flag := cmd.Flags().Lookup("help"); flag != nil {
 		flag.Usage = "查看帮助"
@@ -90,4 +91,28 @@ func validateFlags(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: 不支持的输出格式 %q", ErrUsage, format)
 	}
 	return nil
+}
+
+// describeFlags gives shared flags the same meaning and spelling in every help page.
+func describeFlags(f *pflag.FlagSet) {
+	selectionFlags(f)
+	for name, usage := range commonFlagUsage {
+		if flag := f.Lookup(name); flag != nil {
+			flag.Usage = usage
+		}
+	}
+}
+
+var commonFlagUsage = map[string]string{
+	"select":      "纳入设备，可重复（名称、IP、网段、IP 范围、hostname=、vendor=、model=、site=、role=、label:键=值）",
+	"exclude":     "排除设备，与 --select 同语法，匹配任一条件即跳过",
+	"settings":    "读取指定的工具设置 YAML 文件",
+	"no-settings": "跳过自动发现的工具设置和凭据文件",
+	"environment": "选择设备清单和缓存所属的环境",
+	"env-file":    "从指定文件读取设备凭据",
+	"snapshot":    "读取已导入的固定快照 ID",
+	"live":        "联机读取本次查询所需的设备数据",
+	"offline":     "仅从本地读取，缺少数据时报告缺项",
+	"json":        "以 JSON 输出，等同于 --format json",
+	"parallel":    "最多同时处理的设备数",
 }

@@ -1,6 +1,7 @@
 package ops_test
 
 import (
+	"cmp"
 	"context"
 	"net/netip"
 	"slices"
@@ -367,7 +368,7 @@ func TestDeploy(t *testing.T) {
 					Healthy:    map[evidence.Dimension][]string{"bgp": {"established"}},
 				},
 				Governance: tc.gov, Strategy: rollout.Strategy{Canary: 1, WaveSize: 2},
-				Mode: tc.mode, Checkpoint: tc.checkpoint, Rollback: true, Save: true,
+				Mode: cmp.Or(tc.mode, apply.ModeExecute), Checkpoint: tc.checkpoint, Rollback: true, Save: true,
 				Now: func() time.Time { return t0 },
 			})
 			if rep.Succeeded() != tc.succeeded || rep.Stopped != tc.stopped {

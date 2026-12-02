@@ -82,7 +82,7 @@ func (a operatorArtifact) bind(e Entry, r receipt, generated time.Time) (Entry, 
 	}
 	at := a.ObservedAt
 	if at.IsZero() {
-		r.timeBasis = timeBatch
+		r.TimeBasis = timeBatch
 		at = generated
 	}
 	r.Format = a.Kind

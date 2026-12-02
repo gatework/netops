@@ -330,7 +330,7 @@ func (d *Directory) readRecord(ctx context.Context, r Record, limit int64) ([]by
 	if err := ctx.Err(); err != nil {
 		return nil, time.Time{}, err
 	}
-	if r.TimeBasis != timeFile && !r.CapturedAt.IsZero() {
+	if r.Digest != "" && !r.CapturedAt.IsZero() {
 		at = r.CapturedAt
 	}
 	return body, at, nil

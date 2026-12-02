@@ -9,9 +9,9 @@ import (
 
 // ReadOptions holds the operator's choice of network, targets and freshness.
 type ReadOptions struct {
-	Environment   string
-	Select        []string
-	Live, Offline bool
+	Environment     string
+	Select, Exclude []string
+	Live, Offline   bool
 }
 
 // Bind registers read options on commands which can consume device evidence.
@@ -38,6 +38,7 @@ func (o *ReadOptions) Mode() cache.Mode {
 func (o *ReadOptions) bind(cmd *cobra.Command, f *pflag.FlagSet) {
 	f.StringVar(&o.Environment, "environment", "", "设备清单与缓存所属环境")
 	f.StringArrayVar(&o.Select, "select", nil, "设备选择器，可重复")
+	f.StringArrayVar(&o.Exclude, "exclude", nil, "排除设备，与 --select 同语法")
 	f.BoolVar(&o.Live, "live", false, "仅使用本次联机读取的证据")
 	f.BoolVar(&o.Offline, "offline", false, "只读取本地证据")
 	cmd.MarkFlagsMutuallyExclusive("live", "offline")

@@ -1,6 +1,7 @@
 package apply_test
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -114,7 +115,7 @@ func TestRun(t *testing.T) {
 			j := &journal{failAt: tc.failJrnl}
 			s := &session{cfg: tc.cfg, failRead: tc.failRead, failCmd: tc.failCmd}
 			rec, err := apply.Run(t.Context(), apply.Request[fake.Config]{
-				Plan: newPlan(t, base, "ntp 1"), Session: s, Journal: j, Mode: tc.mode,
+				Plan: newPlan(t, base, "ntp 1"), Session: s, Journal: j, Mode: cmp.Or(tc.mode, apply.ModeExecute),
 				Now: func() time.Time { return created },
 			})
 			if rec.Status != tc.status || rec.Failure != tc.code || len(s.writes) != tc.writes {
@@ -135,7 +136,7 @@ func TestRun_journalsIntentBeforeWriting(t *testing.T) {
 	t.Parallel()
 	j := &journal{}
 	_, err := apply.Run(t.Context(), apply.Request[fake.Config]{
-		Plan: newPlan(t, fake.Config{}, "ntp 1"), Session: &session{}, Journal: j,
+		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "ntp 1"), Session: &session{}, Journal: j,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -154,7 +155,7 @@ func TestRun_redactsCommands(t *testing.T) {
 	t.Parallel()
 	j := &journal{}
 	_, _ = apply.Run(t.Context(), apply.Request[fake.Config]{
-		Plan: newPlan(t, fake.Config{}, "snmp community s3cr3t-value"), Session: &session{}, Journal: j,
+		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "snmp community s3cr3t-value"), Session: &session{}, Journal: j,
 		Redact: secret.NewRedactor(0, secret.New("s3cr3t-value")),
 	})
 	for _, r := range j.records {
@@ -177,7 +178,22 @@ func ExampleRun() {
 	p, _ := change.NewPlan(change.Meta{ID: "p1", Created: created},
 		device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, fake.Config{},
 		change.Change[fake.Config](fake.AddLine{Line: "ntp server 192.0.2.1"}), fake.Fingerprint)
-	rec, err := apply.Run(context.Background(), apply.Request[fake.Config]{Plan: p, Session: &session{}, Journal: &journal{}})
+	rec, err := apply.Run(context.Background(), apply.Request[fake.Config]{Mode: apply.ModeExecute, Plan: p, Session: &session{}, Journal: &journal{}})
 	fmt.Println(rec.Status, rec.Acked, err)
 	// Output: verified 1 <nil>
+}
+
+func TestExplicitModeAndCloseReceipt(t *testing.T) {
+	j := &journal{}
+	s := &session{}
+	p := newPlan(t, fake.Config{}, "ntp 1")
+	_, err := apply.Run(t.Context(), apply.Request[fake.Config]{Plan: p, Session: s, Journal: j})
+	if !errors.Is(err, apply.ErrProtocol) || len(s.writes) != 0 || len(j.records) != 0 {
+		t.Fatal("missing mode admitted")
+	}
+	j.failAt = 1
+	r, err := apply.Finalize(t.Context(), j, apply.Record{Status: apply.StatusVerified, Acked: 1}, context.Canceled)
+	if !errors.Is(err, context.Canceled) || r.Status != apply.StatusUncertain || !r.Unconfirmed {
+		t.Fatalf("close and journal failure: %+v, %v", r, err)
+	}
 }

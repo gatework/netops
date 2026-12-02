@@ -22,6 +22,7 @@ const (
 	ExitError       = 1   // failure, or a partial result
 	ExitUsage       = 2   // invalid arguments or configuration
 	ExitFindings    = 3   // the command ran and found problems at or above the threshold
+	ExitUndecided   = 4   // the outcome requires operator judgement
 	ExitInterrupted = 130 // the operator interrupted
 )
 

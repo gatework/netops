@@ -91,6 +91,9 @@ func (p *Plan[M]) Change() Change[M] { return p.change }
 // Baseline returns the fingerprint of the model the plan was made against.
 func (p *Plan[M]) Baseline() evidence.Digest { return p.baseline }
 
+// AtBaseline reports whether the observed model matches the reviewed baseline.
+func (p *Plan[M]) AtBaseline(model M) bool { return p.fp(model) == p.baseline }
+
 // Script returns a copy of the commands and rollback.
 func (p *Plan[M]) Script() Script { return p.script.clone() }
 

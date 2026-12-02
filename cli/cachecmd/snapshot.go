@@ -1,0 +1,83 @@
+package cachecmd
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/inventory"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/cli"
+	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/term"
+)
+
+// Factory constructs evidence commands using the application's environment resolver.
+type Factory func(func(*cobra.Command) (Scope, error)) *cobra.Command
+
+// Snapshots exposes immutable evidence sets recorded by cache import.
+func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
+	parent := &cobra.Command{Use: "snapshot", Short: "查看固定证据集"}
+	list := &cobra.Command{Use: "list", Short: "列出环境中的快照 ID", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		s, err := resolve(cmd)
+		if err != nil {
+			return err
+		}
+		ids, err := snapshot.SetIDs(s.Profile.CacheDir)
+		if err != nil {
+			return err
+		}
+		if jsonOutput(cmd) {
+			return cli.WriteCommandResult(cmd, ids, nil)
+		}
+		for _, id := range ids {
+			if _, err = fmt.Fprintln(cmd.OutOrStdout(), id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}}
+	show := &cobra.Command{Use: "show ID", Short: "核对快照的设备、证据摘要与完整性", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
+		s, err := resolve(cmd)
+		if err != nil {
+			return err
+		}
+		set, err := snapshot.OpenSet(cmd.Context(), s.Profile.CacheDir, args[0])
+		if err != nil {
+			return err
+		}
+		if set.Manifest.Environment != s.Profile.Name {
+			return errors.New("快照环境不匹配")
+		}
+		if jsonOutput(cmd) {
+			return cli.WriteCommandResult(cmd, set.Manifest, nil)
+		}
+		t := term.NewTable("设备", "地址", "状态", "摘要")
+		for _, m := range set.Manifest.Members {
+			t.Add(m.Device.ID, m.Device.Mgmt.String(), m.Status, string(m.Digest))
+		}
+		_, err = t.Render(cmd.OutOrStdout(), 0)
+		return err
+	}}
+	parent.AddCommand(list, show)
+	return parent
+}
+
+// Pinned resolves a snapshot ID in its named environment before replay.
+func Pinned(ctx context.Context, env bootstrap.Env, selected, configured, id string) (*snapshot.Set, error) {
+	profile, err := env.ReadEnvironment(ctx, selected, configured)
+	if err != nil {
+		return nil, err
+	}
+	if profile == nil {
+		return nil, fmt.Errorf("%w: 请先指定快照所属环境", cli.ErrUsage)
+	}
+	members, err := inventory.ReadFile(ctx, profile.Inventory)
+	if err != nil {
+		return nil, err
+	}
+	return snapshot.OpenBoundSet(ctx, profile.CacheDir, profile.Name, id, members)
+}

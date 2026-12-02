@@ -125,19 +125,6 @@ func (f *Fleet) LoadAll(ctx context.Context) ([]capture.Capture, error) {
 	return out, nil
 }
 
-// Import resolves legacy snapshot addresses against the selected inventory.
-// Preview only reads existing files. Unselected addresses are reported as skipped.
-func (f *Fleet) Import(ctx context.Context, src string, preview bool) (ImportResult, error) {
-	return importSnapshots(ctx, src, preview, func(host netip.Addr) (string, bool, error) {
-		d, ok := f.members.ByAddr(host)
-		if !ok {
-			return "", false, nil
-		}
-		root, err := deviceRoot(f.root, d)
-		return root, true, err
-	})
-}
-
 // Prune removes interrupted writes in existing selected device stores.
 func (f *Fleet) Prune(now time.Time) (int, error) {
 	total := 0

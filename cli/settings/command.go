@@ -41,7 +41,7 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 		}
 		out := cmd.OutOrStdout()
 		write := func(result any) error {
-			return cli.WriteResult(out, "settings."+cmd.Name()+".v1", result, nil)
+			return cli.WriteCommandResult(cmd, result, nil)
 		}
 		switch cmd {
 		case show:

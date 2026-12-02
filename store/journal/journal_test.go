@@ -66,3 +66,35 @@ func TestJournal(t *testing.T) {
 		t.Errorf("audit %v", kinds)
 	}
 }
+
+func TestAttemptsRetainIndependentExecutions(t *testing.T) {
+	ctx := t.Context()
+	root := t.TempDir()
+	first, err := journal.StartAttempt(ctx, root, "digest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := journal.StartAttempt(ctx, root, "digest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.ID == second.ID {
+		t.Fatal("attempt collision")
+	}
+	for _, pair := range []struct {
+		a      *journal.Attempt
+		status apply.Status
+	}{{first, apply.StatusUncertain}, {second, apply.StatusVerified}} {
+		if err := pair.a.Execution("plan", "device").Write(ctx, apply.Record{Status: pair.status}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opened, err := journal.OpenAttempt(ctx, root, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := opened.Record(ctx, "plan", "device")
+	if err != nil || rec.Status != apply.StatusUncertain || opened.Plan != "digest" {
+		t.Fatalf("first attempt: %+v, %v", rec, err)
+	}
+}

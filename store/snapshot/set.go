@@ -1,0 +1,419 @@
+// Package snapshot stores verified device observations.
+package snapshot
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"time"
+	"unicode/utf8"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/config"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/store/disk"
+)
+
+// Member binds a device identity and view to its imported evidence.
+type Member struct {
+	Device     device.Device   `json:"device"`
+	Reason     string          `json:"reason,omitempty"`
+	Status     string          `json:"status"`
+	Digest     evidence.Digest `json:"digest,omitempty"`
+	ObservedAt time.Time       `json:"observed_at,omitzero"`
+	TimeBasis  string          `json:"time_basis,omitempty"`
+}
+
+// Manifest identifies one immutable import. Its canonical JSON digest is its ID.
+type Manifest struct {
+	Schema      int          `json:"schema"`
+	Environment string       `json:"environment"`
+	Kind        string       `json:"kind"`
+	Members     []Member     `json:"members"`
+	Skipped     []netip.Addr `json:"skipped,omitempty"`
+}
+
+// Set is a published evidence set in a named environment.
+type Set struct {
+	Manifest Manifest
+	ID       string
+	root     string
+}
+
+// RuntimeDir returns the canonical command capture directory.
+func (s *Set) RuntimeDir() string { return filepath.Join(s.root, "runtime") }
+
+// ConfigDir returns the canonical configuration backup directory.
+func (s *Set) ConfigDir() string { return filepath.Join(s.root, "configurations") }
+
+// OpenSet verifies the manifest digest before returning its replay paths.
+func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
+	if cacheDir == "" || !evidence.Digest(id).Valid() {
+		return nil, fmt.Errorf("snapshot: invalid snapshot ID %q", id)
+	}
+	root := filepath.Join(cacheDir, "snapshots", id)
+	st, err := store.OpenExisting(root)
+	if err != nil {
+		return nil, err
+	}
+	b, err := st.Read(ctx, "manifest.json", 64<<20)
+	if err != nil {
+		return nil, err
+	}
+	if string(evidence.DigestOf(b)) != id {
+		return nil, ErrCorrupt
+	}
+	s := &Set{ID: id, root: root}
+	if err = json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != 1 {
+		return nil, ErrCorrupt
+	}
+	return s, nil
+}
+
+// SetIDs lists published sets in deterministic order.
+func SetIDs(cacheDir string) ([]string, error) {
+	if cacheDir == "" {
+		return nil, errors.New("snapshot: missing environment cache directory")
+	}
+	entries, err := os.ReadDir(filepath.Join(cacheDir, "snapshots"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return []string{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	ids := []string{}
+	for _, e := range entries {
+		if e.IsDir() && evidence.Digest(e.Name()).Valid() {
+			ids = append(ids, e.Name())
+		}
+	}
+	return ids, nil
+}
+
+type importer struct {
+	cacheDir  string
+	inventory *device.Inventory
+	staging   *store.Store
+	set       Set
+	result    ImportResult
+	seen      map[netip.Addr]bool
+	failures  []error
+}
+
+func (i *importer) target(host netip.Addr) (device.Device, bool) {
+	d, ok := i.inventory.ByAddr(host)
+	if ok {
+		i.seen[d.Mgmt] = true
+		i.result.Devices++
+	} else {
+		i.result.Skipped = append(i.result.Skipped, host)
+	}
+	return d, ok
+}
+
+// missing records selected inventory devices for which the input contained no evidence.
+func (i *importer) missing() []device.Device {
+	var out []device.Device
+	for _, d := range i.inventory.All() {
+		if !i.seen[d.Mgmt] {
+			i.add(Member{Device: d, Status: string(backup.StatusMissing), Reason: "not_in_source"})
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
+func (i *importer) runtime(ctx context.Context, dirs []string) error {
+	i.set.Manifest.Kind = "runtime"
+	type result struct {
+		m        Member
+		updated  bool
+		cacheErr error
+	}
+	rows := make([]result, len(dirs))
+	g, work := errgroup.WithContext(ctx)
+	// Each worker holds a whole device capture and two directory generations.
+	g.SetLimit(4)
+	for n, path := range dirs {
+		if work.Err() != nil {
+			break
+		}
+		host, err := netip.ParseAddr(filepath.Base(path))
+		if err != nil {
+			return err
+		}
+		d, ok := i.target(host)
+		if !ok {
+			continue
+		}
+		g.Go(func() error {
+			m, updated, cacheErr, err := i.runtimeMember(work, path, d)
+			rows[n] = result{m, updated, cacheErr}
+			return err
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if row.m.Device.Mgmt.IsValid() {
+			i.add(row.m)
+			if row.cacheErr != nil {
+				i.failures = append(i.failures, fmt.Errorf("%s: %w", row.m.Device.ID, row.cacheErr))
+			}
+			if row.updated {
+				i.result.Updated++
+			}
+		}
+	}
+	i.missing()
+	return nil
+}
+
+func (i *importer) runtimeMember(ctx context.Context, path string, d device.Device) (Member, bool, error, error) {
+	m := Member{Device: d, Status: "available"}
+	if d.Labels["view"] != "" {
+		m.Status = "identity_conflict"
+		return m, false, nil, nil
+	}
+	c, err := ReadLegacyDir(ctx, path, nil)
+	if err != nil || len(c.Outputs) == 0 {
+		m.Status, m.Reason = "invalid", "invalid_capture"
+		return m, false, nil, ctx.Err()
+	}
+	m.Digest, m.ObservedAt = captureDigest(c), c.RecordedAt()
+	if len(c.Failures()) != 0 {
+		m.Status = "partial"
+	}
+	if i.staging != nil {
+		if err := WriteDir(ctx, filepath.Join(i.set.RuntimeDir(), d.Mgmt.String()), c); err != nil {
+			return m, false, nil, err
+		}
+	}
+	dst, err := deviceRoot(i.cacheDir, d)
+	if err != nil {
+		return m, false, nil, err
+	}
+	updated, err := importCapture(ctx, dst, c, i.staging == nil)
+	return m, updated, err, ctx.Err()
+}
+
+// VerifyCapture checks a full device replay against its immutable import receipt.
+func (m Member) VerifyCapture(c capture.Capture) error {
+	if c.Host != m.Device.Mgmt || !m.Digest.Valid() || m.Digest != captureDigest(c) {
+		return fmt.Errorf("snapshot: %s: %w", m.Device.ID, ErrCorrupt)
+	}
+	return nil
+}
+
+func captureDigest(c capture.Capture) evidence.Digest {
+	h := evidence.NewHasher("netops/runtime-set/v1").String("host", c.Host.String()).String("prompt", c.Prompt)
+	for _, o := range c.Outputs {
+		h.String("command", o.Command).String("body", string(o.Digest())).String("failure", string(o.Failure)).String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds())
+		if o.RecordedPrompts != nil {
+			h.String("before", o.RecordedPrompts.Before).String("after", o.RecordedPrompts.After)
+		}
+	}
+	return h.Sum()
+}
+func (i *importer) add(m Member) {
+	i.set.Manifest.Members = append(i.set.Manifest.Members, m)
+	if m.Status != "available" {
+		i.failures = append(i.failures, fmt.Errorf("%s: %s", m.Device.ID, m.Status))
+	}
+}
+
+func (i *importer) configurations(ctx context.Context, src string) error {
+	dir, err := backup.Open(ctx, src)
+	if err != nil {
+		return err
+	}
+	if dir.Counts().Selected == 0 {
+		return errors.New("snapshot: no device evidence found")
+	}
+	i.set.Manifest.Kind = "configuration"
+	var st *store.Store
+	if i.staging != nil {
+		st, err = store.Open(i.set.ConfigDir())
+		if err != nil {
+			return err
+		}
+	}
+	var selected []device.Device
+	var receipts []backup.FileReceipt
+	for _, r := range dir.Records() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		d, ok := i.target(r.Host)
+		if !ok {
+			continue
+		}
+		selected = append(selected, d)
+		m, row, err := i.configuration(ctx, st, dir, r, d)
+		if err != nil {
+			return err
+		}
+		receipts = append(receipts, row)
+		i.add(m)
+	}
+	for _, d := range i.missing() {
+		selected = append(selected, d)
+		receipts = append(receipts, backup.FileReceipt{Selection: backup.Target(d), Status: string(backup.StatusMissing), Code: "not_in_source"})
+	}
+	if st != nil {
+		if err := backup.Begin(ctx, st, selected); err != nil {
+			return err
+		}
+		return backup.Finish(ctx, st, receipts)
+	}
+	return nil
+}
+
+func (i *importer) configuration(ctx context.Context, st *store.Store, dir *backup.Directory, r backup.Record, d device.Device) (Member, backup.FileReceipt, error) {
+	m := Member{Device: d, Status: string(r.Status), Reason: r.Reason, TimeBasis: r.TimeBasis}
+	row := backup.FileReceipt{Selection: backup.Target(d), Status: string(r.Status), Code: r.Reason}
+	if !r.Matches(d) {
+		m.Status = "identity_conflict"
+		row.Status = string(backup.StatusConflict)
+		m.Reason = m.Status
+		row.Code = m.Reason
+		return m, row, nil
+	}
+	if r.Status != backup.StatusAvailable {
+		return m, row, nil
+	}
+	body, at, ok, err := dir.Read(ctx, r.Host, archive.MaxConfig)
+	if err != nil || !ok || body == "" || !utf8.ValidString(body) {
+		m.Status = "invalid"
+		m.Reason = "file_unreadable"
+		if errors.Is(err, backup.ErrIntegrity) {
+			m.Reason = "integrity_mismatch"
+		}
+		row.Status = m.Status
+		row.Code = m.Reason
+		return m, row, ctx.Err()
+	}
+	m.Digest = evidence.DigestString(body)
+	m.ObservedAt = at.UTC()
+	if st != nil {
+		row, err = backup.Save(ctx, st, d, []byte(body), at, r.Source)
+		row.TimeBasis = r.TimeBasis
+		if err != nil {
+			return m, row, err
+		}
+	}
+	entry := config.Backup{Device: store.DeviceKey(d, d.Labels["view"]), Text: body, At: at, Source: "backup"}
+	changed, err := archive.Import(ctx, filepath.Join(i.cacheDir, "configurations"), entry, st == nil)
+	if err != nil {
+		i.failures = append(i.failures, fmt.Errorf("%s: %w", d.ID, err))
+	}
+	if changed {
+		i.result.Updated++
+	}
+	return m, row, nil
+}
+
+// ImportSet canonicalizes external evidence once and merges observations into
+// the live cache by timestamp. A preview computes the same ID without writes.
+func ImportSet(ctx context.Context, cacheDir, environment string, inventory *device.Inventory, src string, preview bool) (ImportResult, *Set, error) {
+	i := importer{cacheDir: cacheDir, inventory: inventory, seen: make(map[netip.Addr]bool)}
+	i.set.Manifest = Manifest{Schema: 1, Environment: environment, Members: []Member{}}
+	if cacheDir == "" || inventory == nil {
+		return i.result, nil, errors.New("snapshot: environment and inventory required")
+	}
+	dirs, err := List(src)
+	if err != nil {
+		return i.result, nil, err
+	}
+	root := filepath.Join(cacheDir, "snapshots")
+	if !preview {
+		parent, err := store.Open(root)
+		if err != nil {
+			return i.result, nil, err
+		}
+		tmp, err := os.MkdirTemp(parent.Root(), ".import-")
+		if err != nil {
+			return i.result, nil, err
+		}
+		defer os.RemoveAll(tmp)
+		i.set.root = tmp
+		i.staging, err = store.Open(tmp)
+		if err != nil {
+			return i.result, nil, err
+		}
+		if len(dirs) > 0 {
+			if _, err := store.Open(i.set.RuntimeDir()); err != nil {
+				return i.result, nil, err
+			}
+		}
+	}
+	if len(dirs) > 0 {
+		err = i.runtime(ctx, dirs)
+	} else {
+		err = i.configurations(ctx, src)
+	}
+	if err != nil {
+		return i.result, nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return i.result, nil, err
+	}
+	i.set.Manifest.Skipped = i.result.Skipped
+	body, err := json.Marshal(i.set.Manifest)
+	if err != nil {
+		return i.result, nil, err
+	}
+	i.set.ID = string(evidence.DigestOf(body))
+	if !preview {
+		if _, err = i.staging.Write(ctx, "manifest.json", body); err != nil {
+			return i.result, nil, err
+		}
+		dest := filepath.Join(root, i.set.ID)
+		if err = os.Rename(i.set.root, dest); err != nil {
+			if _, openErr := OpenSet(ctx, cacheDir, i.set.ID); openErr != nil {
+				return i.result, nil, errors.Join(err, openErr)
+			}
+		}
+		if err = disk.SyncDir(root); err != nil {
+			return i.result, nil, err
+		}
+		i.set.root = dest
+	}
+	return i.result, &i.set, errors.Join(i.failures...)
+}
+
+// OpenBoundSet refuses replay after the inventory reassigns a management
+// address to a different device or configuration view.
+func OpenBoundSet(ctx context.Context, cacheDir, environment, id string, members *device.Inventory) (*Set, error) {
+	s, err := OpenSet(ctx, cacheDir, id)
+	if err != nil {
+		return nil, err
+	}
+	if s.Manifest.Environment != environment || members == nil {
+		return nil, errors.New("snapshot: environment identity mismatch")
+	}
+	for _, m := range s.Manifest.Members {
+		old := m.Device
+		d, ok := members.ByAddr(old.Mgmt)
+		if !ok || d.ID != old.ID || d.Platform != old.Platform || d.Labels["view"] != old.Labels["view"] {
+			return nil, fmt.Errorf("snapshot: device identity changed for %s", old.ID)
+		}
+	}
+	return s, nil
+}

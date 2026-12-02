@@ -209,10 +209,11 @@ func TestStore_ImportAndPrune(t *testing.T) {
 	src, _ := snapshot.Open(t.TempDir())
 	_ = src.Save(t.Context(), capture.Capture{Host: host, Outputs: []capture.Output{{Command: "a", Raw: "x", RecordedAt: t0}}})
 	dst, _ := snapshot.Open(t.TempDir())
+	inv, _ := device.New([]device.Device{{ID: "test", Mgmt: host, Platform: "nxos"}})
 	results := make(chan snapshot.ImportResult, 2)
 	for range cap(results) {
 		go func() {
-			r, err := dst.Import(t.Context(), src.Root())
+			r, _, err := snapshot.ImportSet(t.Context(), dst.Root(), "lab", inv, src.Root(), false)
 			if err != nil {
 				t.Errorf("import: %v", err)
 			}
@@ -223,7 +224,7 @@ func TestStore_ImportAndPrune(t *testing.T) {
 	if first.Devices != 1 || second.Devices != 1 || first.Updated+second.Updated != 1 {
 		t.Fatalf("concurrent imports: %+v, %+v", first, second)
 	}
-	if r, _ := dst.Import(t.Context(), src.Root()); r.Updated != 0 {
+	if r, _, _ := snapshot.ImportSet(t.Context(), dst.Root(), "lab", inv, src.Root(), false); r.Updated != 0 {
 		t.Error("re-import of older data updated the store")
 	}
 	for _, name := range []string{"192.0.2.99.old", ".192.0.2.1.notes"} {
