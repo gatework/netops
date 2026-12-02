@@ -9,6 +9,13 @@ import (
 	"github.com/gatework/netops/failure"
 )
 
+// DeviceKey identifies observations for an inventory device and logical view.
+// Stable keys allow stores and collection requests to verify the same identity.
+func DeviceKey(d device.Device, view string) string {
+	d = d.Normalize()
+	return string(evidence.DigestString(d.ID + "\x00" + d.Mgmt.String() + "\x00" + d.Platform + "\x00" + view))
+}
+
 // Source identifies the evidence actually used for a query.
 type Source string
 
@@ -61,6 +68,9 @@ func (r *Receipt) Clone() Receipt {
 	}
 	return out
 }
+
+// DeviceKey returns the observation identity of the device named in this receipt.
+func (r *Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Labels["view"]) }
 
 // ApplyAttempt marks shared commands as collected even when a fresh dimension
 // reused one of them from a neighboring dimension's probe.

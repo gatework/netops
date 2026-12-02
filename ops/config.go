@@ -44,7 +44,7 @@ type BackupRequest struct {
 // Backup collects each configuration, normalizes it and archives it. An
 // unchanged configuration is recorded as checked, not stored again.
 func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived], error) {
-	if r.Dialer == nil || r.Archive == nil || r.Command == nil || r.Dialect == nil {
+	if r.Dialer == nil || r.Archive == nil || r.Dialect == nil {
 		return batch.Report[config.Archived]{}, fmt.Errorf("ops: backup: missing dependency")
 	}
 	now := clock(r.Now)
@@ -92,7 +92,13 @@ func runningConfig(ctx context.Context, dialer Dialer, d device.Device, commandO
 			text, at = strings.TrimRight(cfg, "\n")+"\n", now().UTC()
 			return nil
 		}
+		if commandOf == nil {
+			return failure.New(failure.CodeUnsupported, "ops: running configuration")
+		}
 		command := commandOf(d)
+		if strings.TrimSpace(command) == "" {
+			return failure.New(failure.CodeUnsupported, "ops: running configuration")
+		}
 		c, err := s.Collect(ctx, []string{command})
 		if err != nil {
 			return err

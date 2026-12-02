@@ -136,3 +136,21 @@ func TestRun_retryAndPartition(t *testing.T) {
 		t.Error("results not in device order")
 	}
 }
+
+func TestTaskSkipped(t *testing.T) {
+	t.Parallel()
+	check := func(r batch.Result[int]) {
+		if r.State != batch.StateSkipped || r.Err != nil || len(r.Codes) != 0 || r.Value != 8 || r.Attempts != 1 {
+			t.Errorf("skipped task: %+v", r)
+		}
+	}
+	rep, err := batch.Run(t.Context(), fleet(1), batch.Options[int]{
+		Retry:  &batch.Retry{Attempts: 2, Retryable: func([]failure.Code) bool { return true }},
+		Task:   func(context.Context, device.Device) (int, error) { return 8, batch.ErrSkipped },
+		Sink:   func(_ context.Context, r batch.Result[int]) error { check(r); return nil },
+		Events: batch.Events[int]{Finished: check},
+	})
+	if err != nil || rep.Summary().Counts[batch.StateSkipped] != 1 || !rep.Results[0].Persisted {
+		t.Fatalf("skipped: %+v, %v", rep, err)
+	}
+}

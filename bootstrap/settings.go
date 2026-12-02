@@ -8,6 +8,12 @@ import (
 	"strings"
 )
 
+// FieldError names an invalid configuration field without exposing its value.
+// Callers must use a fixed schema field name, never a value from the document.
+type FieldError string
+
+func (f FieldError) Error() string { return "设置字段无效：" + string(f) }
+
 // SettingsFile identifies the YAML document selected for an invocation.
 type SettingsFile struct {
 	Path   string

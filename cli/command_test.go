@@ -3,6 +3,8 @@ package cli_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/netip"
 	"strings"
 	"testing"
@@ -12,6 +14,28 @@ import (
 	"github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
 )
+
+func TestCommandErrorsPreserveTheirCause(t *testing.T) {
+	root := &cobra.Command{Use: "app", SilenceUsage: true, SilenceErrors: true, RunE: func(*cobra.Command, []string) error {
+		t.Fatal("invalid flags reached handler")
+		return nil
+	}}
+	root.Flags().Bool("online", false, "")
+	root.Flags().Bool("offline", false, "")
+	root.MarkFlagsMutuallyExclusive("online", "offline")
+	cli.Configure(root)
+	root.SetArgs([]string{"--online", "--offline"})
+	if err := root.ExecuteContext(t.Context()); !errors.Is(err, cli.ErrUsage) {
+		t.Fatalf("expected usage error, got %v", err)
+	}
+	reader, writer := io.Pipe()
+	reader.Close()
+	defer writer.Close()
+	out := cli.CheckedWriter(writer)
+	if _, err := io.WriteString(out, "result"); !errors.Is(err, io.ErrClosedPipe) || !errors.Is(out.Err(), err) {
+		t.Fatalf("write %v, recorded %v", err, out.Err())
+	}
+}
 
 func TestOutputContract(t *testing.T) {
 	for _, tc := range []struct {
@@ -54,6 +78,30 @@ func TestOutputContract(t *testing.T) {
 		}
 		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || doc.Schema != "inventory.list.v1" || doc.Result == nil {
 			t.Fatalf("%v: %s", tc.args, &out)
+		}
+	}
+}
+
+func TestFormatFlagsSupportStandaloneCommands(t *testing.T) {
+	for _, tt := range []struct {
+		args []string
+		fail bool
+	}{
+		{[]string{"read", "--format=json"}, false},
+		{[]string{"--json", "read"}, false},
+		{[]string{"read", "--format=json", "--json=false"}, true},
+		{[]string{"read", "--format=unknown"}, true},
+	} {
+		root := &cobra.Command{Use: "test", SilenceUsage: true, SilenceErrors: true}
+		var asJSON bool
+		root.PersistentFlags().BoolVar(&asJSON, "json", false, "machine output")
+		cli.FormatFlags(root.PersistentFlags())
+		called := false
+		root.AddCommand(&cobra.Command{Use: "read", PreRunE: func(cmd *cobra.Command, _ []string) error { return cli.ValidateFormat(cmd) }, Run: func(_ *cobra.Command, _ []string) { called = true }})
+		root.SetArgs(tt.args)
+		err := root.ExecuteContext(t.Context())
+		if (err != nil) != tt.fail || called == tt.fail || called && !asJSON || root.PersistentFlags().Lookup("env-file") != nil {
+			t.Errorf("%v: called %v, JSON %v, err %v", tt.args, called, asJSON, err)
 		}
 	}
 }

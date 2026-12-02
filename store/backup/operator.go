@@ -53,7 +53,7 @@ func operatorReport(ctx context.Context, root string) ([]Entry, receipts, bool, 
 		d := t.Device
 		sel := Target(d)
 		e := Entry{Host: d.Mgmt.Unmap(), Name: d.Name, Vendor: sel.Vendor, File: sel.File, identity: sel.Identity}
-		r := receipt{Name: d.Name, Host: sel.Host, Vendor: e.Vendor, Status: "failed", ErrorCode: t.Reason}
+		r := receipt{Identity: &d, Name: d.Name, Host: sel.Host, Vendor: e.Vendor, Status: "failed", ErrorCode: t.Reason}
 		if t.Status == "succeeded" {
 			r.Status = ""
 			if ids := byID[d.ID]; len(ids) == 1 {

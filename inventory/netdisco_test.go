@@ -136,6 +136,9 @@ func TestNetdiscoRejectsUnknownPlatform(t *testing.T) {
 	t.Parallel()
 	n := source("https://netdisco.example.invalid", "", "", nil)
 	n.Config.HostOverrides = map[string]string{"192.0.2.1": "nope"}
+	if err := n.Validate(); !errors.Is(err, inventory.ErrInvalid) {
+		t.Fatalf("preflight error = %v, want ErrInvalid", err)
+	}
 	if _, _, err := n.Devices(t.Context()); !errors.Is(err, inventory.ErrInvalid) {
 		t.Fatalf("err = %v, want ErrInvalid", err)
 	}

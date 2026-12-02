@@ -2,6 +2,7 @@
 package settings
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -55,6 +56,12 @@ func (e *snapshotFieldError) Error() string {
 // Command constructs a command group for an application's typed YAML settings.
 // The schema callback receives the document bytes and must have no side effects.
 func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
+	return DocumentCommand(env, func(_ context.Context, doc bootstrap.SettingsFile) error { return validate(doc.Body) })
+}
+
+// DocumentCommand constructs settings commands whose validator also resolves local
+// references relative to the selected document. Validation must be read-only.
+func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) *cobra.Command {
 	group := &cobra.Command{Use: "settings", Short: "查看、校验和导入工具设置"}
 	// Management commands can repair an invalid active configuration.
 	group.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
@@ -115,7 +122,7 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 	return group
 }
 
-func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func([]byte) error) (bootstrap.SettingsFile, error) {
+func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) (bootstrap.SettingsFile, error) {
 	path, _ := cmd.Flags().GetString("settings")
 	disabled, _ := cmd.Flags().GetBool("no-settings")
 	if len(args) > 0 {
@@ -129,7 +136,13 @@ func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate
 		return bootstrap.SettingsFile{}, err
 	}
 	if doc.Path != "" {
-		if err := validate(doc.Body); err != nil {
+		if err := validate(cmd.Context(), doc); err != nil {
+			if ctxErr := cmd.Context().Err(); ctxErr != nil {
+				return bootstrap.SettingsFile{}, ctxErr
+			}
+			if field, ok := errors.AsType[bootstrap.FieldError](err); ok {
+				return bootstrap.SettingsFile{}, fmt.Errorf("%s：%w", doc.Path, field)
+			}
 			// YAML type errors may quote the rejected scalar, including secrets.
 			if field, ok := errors.AsType[*snapshotFieldError](err); ok {
 				return bootstrap.SettingsFile{}, fmt.Errorf("%s: %w", doc.Path, field)

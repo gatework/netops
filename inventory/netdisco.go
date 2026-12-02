@@ -124,14 +124,18 @@ type Netdisco struct {
 // Name returns "netdisco".
 func (Netdisco) Name() string { return "netdisco" }
 
+// Validate checks the source settings and platform selection rules without
+// using credentials, opening its cache, or contacting Netdisco.
+func (n Netdisco) Validate() error {
+	_, err := n.selectionRules()
+	return err
+}
+
 // Devices fetches (or reads from the cache), selects and classifies the
 // Netdisco rows.
 func (n Netdisco) Devices(ctx context.Context) ([]device.Device, Report, error) {
 	c := n.Config
-	if err := c.Validate(); err != nil {
-		return nil, Report{}, err
-	}
-	r, err := newRules(c, n.Classifier)
+	r, err := n.selectionRules()
 	if err != nil {
 		return nil, Report{}, err
 	}
@@ -159,6 +163,13 @@ func (n Netdisco) Devices(ctx context.Context) ([]device.Device, Report, error) 
 		out = append(out, d)
 	}
 	return out, rep, nil
+}
+
+func (n Netdisco) selectionRules() (*rules, error) {
+	if err := n.Config.Validate(); err != nil {
+		return nil, err
+	}
+	return newRules(n.Config, n.Classifier)
 }
 
 func (n Netdisco) fetcher() (fetcher, error) {

@@ -71,6 +71,13 @@ func TestDeploy_authorizeLeaseNotify(t *testing.T) {
 	notify, mem := notifier(t)
 	busy := base
 	busy.Leases, busy.Holder, busy.Notify = leases, lease.Holder{Tool: "fabric", Actor: "alice"}, notify
+	stale := busy
+	waveDevices := devices(2)
+	waveDevices[1].Mgmt = waveDevices[0].Mgmt.Next().Next()
+	stale.Waves = []rollout.Wave{{Devices: waveDevices}}
+	if _, err := ops.Deploy(t.Context(), stale); err == nil || dialer.Opens() != 0 {
+		t.Fatalf("mismatched wave target: %v, opens %d", err, dialer.Opens())
+	}
 	rep, _ = ops.Deploy(t.Context(), busy)
 	o := rep.Waves[0].Outcomes
 	if rep.Succeeded() || len(o) != 2 || o[0].Codes[0] != failure.CodeBusy || dialer.Opens() != 0 {

@@ -21,6 +21,25 @@ var (
 	t0   = time.Date(2026, 11, 13, 7, 47, 25, 0, time.UTC)
 )
 
+func TestListStatusHostsIncludesStatusOnly(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetStatus(t.Context(), host, cache.Status{LastAttempt: t0, Failure: failure.CodeTimeout}); err != nil {
+		t.Fatal(err)
+	}
+	hosts, err := snapshot.ListStatusHosts(st.Root())
+	if err != nil || len(hosts) != 1 || hosts[0] != host {
+		t.Fatalf("status-only hosts: %v %v", hosts, err)
+	}
+	path := filepath.Join(st.Root(), "missing")
+	if _, err := snapshot.ListStatusHosts(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing root: %v", err)
+	}
+}
+
 func TestStore_roundTripAndMerge(t *testing.T) {
 	t.Parallel()
 	st, err := snapshot.Open(t.TempDir())
@@ -174,6 +193,7 @@ func TestLegacyUnversionedBodies(t *testing.T) {
 		{`{"command":"show","bytes":0}`, false, true},
 		{fmt.Sprintf(`{"command":"show","schema":1,"success":true,"sha256":%q}`, sha("answer")), false, true},
 		{`{"command":"show","schema":1,"success":true,"bytes":6}`, false, true},
+		{`{"command":"show","schema":1}`, false, true},
 	} {
 		if err := os.WriteFile(path+".json", []byte(tc.meta), 0600); err != nil {
 			t.Fatal(err)

@@ -152,3 +152,28 @@ func TestMergeCommandsFailureAndConcurrentFullMerge(t *testing.T) {
 		t.Fatalf("committed generation %+v: %v", got, err)
 	}
 }
+
+func TestMergeCommandsReplacesReassignedDevice(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior := capture.Capture{Host: host, DeviceKey: "retired", Outputs: []capture.Output{{Command: "neighbors", Raw: "old device"}}}
+	if err := st.Save(t.Context(), prior); err != nil {
+		t.Fatal(err)
+	}
+	for _, cmd := range []string{"routes", "interfaces"} {
+		next := capture.Capture{Host: host, DeviceKey: "current", Outputs: []capture.Output{{Command: cmd, Raw: cmd}}}
+		if err := st.MergeCommands(t.Context(), next); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, ok, err := st.Load(t.Context(), host)
+	if err != nil || !ok || got.DeviceKey != "current" || len(got.Outputs) != 2 {
+		t.Fatalf("reassigned device: %+v, %v", got, err)
+	}
+	if _, found := got.Output("neighbors"); found {
+		t.Fatal("old device output survived reassignment")
+	}
+}

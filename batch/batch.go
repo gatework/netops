@@ -26,6 +26,10 @@ const MaxWorkers = 500
 // ErrInvalid reports invalid options or devices.
 var ErrInvalid = errors.New("batch: invalid")
 
+// ErrSkipped may be returned by a Task that declined to start the device
+// operation. Its value is retained and reported to Sink and Finished.
+var ErrSkipped = errors.New("batch: skipped")
+
 // State is the end state of one device.
 type State string
 
@@ -257,7 +261,10 @@ func (r *runner[T]) device(ctx context.Context, d device.Device) Result[T] {
 	res.Value, res.Attempts, res.Err = r.attempts(ctx, d)
 	res.Duration = r.o.Now().Sub(res.Started)
 	res.State = StateSucceeded
-	if res.Err != nil {
+	switch {
+	case errors.Is(res.Err, ErrSkipped):
+		res.State, res.Err = StateSkipped, nil
+	case res.Err != nil:
 		res.State, res.Codes = StateFailed, r.o.Classify(res.Err)
 	}
 	r.mu.Lock()
@@ -306,7 +313,7 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 		}
 		n++
 		v, err = r.once(ctx, d)
-		if err == nil || ctx.Err() != nil || !retryable(r.o.Classify(err)) {
+		if err == nil || errors.Is(err, ErrSkipped) || ctx.Err() != nil || !retryable(r.o.Classify(err)) {
 			break
 		}
 	}

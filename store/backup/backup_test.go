@@ -15,6 +15,7 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store"
 	"github.com/gatework/netops/store/backup"
 )
 
@@ -24,6 +25,109 @@ func put(t *testing.T, root, name, value string) {
 	t.Helper()
 	if err := os.WriteFile(filepath.Join(root, name), []byte(value), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestReuseBindsTheObservationToItsDevice(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	st, err := store.Open(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := device.Device{ID: "switch-a", Mgmt: netip.MustParseAddr("192.0.2.1"), Name: "lab", Vendor: "lab", Platform: "os-a"}
+	at, err := time.Parse(time.RFC3339, finished)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := backup.Begin(t.Context(), st, []device.Device{target}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := backup.Save(t.Context(), st, target, []byte("cfg"), at, cache.SourceCollected)
+	if err != nil || !row.Durable {
+		t.Fatalf("save: %+v, %v", row, err)
+	}
+	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
+		t.Fatal(err)
+	}
+	idx := openBackup(t, root)
+	if text, observed, ok, err := idx.Reuse(t.Context(), target, at.Add(time.Minute), time.Hour); err != nil || !ok || text != "cfg" || !observed.Equal(at) {
+		t.Fatalf("matching identity: %q, %s, %v, %v", text, observed, ok, err)
+	}
+	changedID, changedPlatform, changedView := target, target, target
+	changedID.ID, changedPlatform.Platform, changedView.Labels = "switch-b", "os-b", map[string]string{"view": "other"}
+	for _, d := range []device.Device{changedID, changedPlatform, changedView} {
+		if text, _, ok, err := idx.Reuse(t.Context(), d, at, time.Minute); err != nil || ok || text != "" {
+			t.Fatalf("reused across identity: %+v, %v, %v", d, ok, err)
+		}
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if failed, err := backup.Save(ctx, st, target, []byte("new"), at, cache.SourceCollected); !errors.Is(err, context.Canceled) || failed.Durable {
+		t.Fatalf("interrupted save: %+v, %v", failed, err)
+	}
+	row.Identity = &changedID
+	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
+		t.Fatal(err)
+	}
+	if idx := openBackup(t, root); idx.Records()[0].Status != backup.StatusConflict {
+		t.Fatalf("contradictory receipt identity: %+v", idx.Records()[0])
+	}
+	row.Identity = nil
+	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
+		t.Fatal(err)
+	}
+	idx = openBackup(t, root)
+	if text, _, ok, err := idx.Read(t.Context(), target.Mgmt, 100); err != nil || !ok || text != "cfg" {
+		t.Fatalf("offline legacy evidence: %q, %v, %v", text, ok, err)
+	}
+	if text, _, ok, err := idx.Reuse(t.Context(), target, at, time.Minute); err != nil || ok || text != "" {
+		t.Fatalf("ambiguous legacy identity: %q, %v, %v", text, ok, err)
+	}
+}
+
+func TestCompanionInventoryCannotReassignVerifiedConfig(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := device.Device{ID: "original", Name: "lab", Mgmt: netip.MustParseAddr("192.0.2.7"), Platform: "h3c", Site: "core", Labels: map[string]string{"view": "one"}}
+	if err := backup.Begin(ctx, st, []device.Device{target}); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := backup.Save(ctx, st, target, []byte("cfg"), time.Now(), cache.SourceCollected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = backup.Finish(ctx, st, []backup.FileReceipt{receipt}); err != nil {
+		t.Fatal(err)
+	}
+	original := openBackup(t, st.Root())
+	for _, field := range []string{"same", "id", "site", "view"} {
+		other := target.Clone()
+		switch field {
+		case "id":
+			other.ID = "other"
+		case "site":
+			other.Site = "edge"
+		case "view":
+			other.Labels["view"] = "two"
+		}
+		inv, _ := device.New([]device.Device{other})
+		d, err := original.WithInventory(inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o, err := d.VerifiedObservations(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _, found, err := d.Read(ctx, target.Mgmt, 100)
+		valid := field == "same"
+		if err != nil || found != valid || (o.Counts.Available == 1) != valid || (o.Counts.Conflicts == 1) == valid || d.Records()[0].Device().ID != target.ID {
+			t.Fatalf("%s: %+v, found=%v err=%v", field, o, found, err)
+		}
 	}
 }
 

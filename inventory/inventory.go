@@ -104,6 +104,10 @@ func DecodeFile(body []byte) ([]device.Device, error) {
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: expected one YAML document", ErrInvalid)
+	}
 	out := make([]device.Device, len(f.Devices))
 	for i, d := range f.Devices {
 		d.Platform = cmpOr(d.Platform, f.Defaults.Platform)

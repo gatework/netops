@@ -83,7 +83,10 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 		answers[o.Command] = answers[o.Command] || o.OK()
 	}
 	files := make(map[string]commandFile, len(answers))
-	old, replaced, err := selectedOutputs(ctx, source, entries, files, answers)
+	old, replaced, err := selectedOutputs(ctx, source, entries, files, answers, fresh.DeviceKey)
+	if errors.Is(err, errDeviceChanged) {
+		return WriteDir(ctx, dir, fresh)
+	}
 	if err != nil {
 		return err
 	}
@@ -115,7 +118,7 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 				base = outputName(next, o.Command)
 				next++
 			}
-			if err := writeOutput(ctx, filepath.Join(staging, base), merged.Prompt, o); err != nil {
+			if err := writeOutput(ctx, filepath.Join(staging, base), merged.Prompt, merged.DeviceKey, o); err != nil {
 				return err
 			}
 		}
@@ -142,8 +145,10 @@ func linkUnchanged(ctx context.Context, source, staging string, entries []os.Dir
 	return used, nil
 }
 
-func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, files map[string]commandFile, answers map[string]bool) (capture.Capture, map[string]bool, error) {
-	var old capture.Capture
+var errDeviceChanged = errors.New("snapshot: device identity changed")
+
+func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, files map[string]commandFile, answers map[string]bool, key string) (capture.Capture, map[string]bool, error) {
+	old := capture.Capture{DeviceKey: key}
 	replaced := map[string]bool{}
 	keep := func(cmd string) bool {
 		_, selected := answers[cmd]
@@ -155,6 +160,9 @@ func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, fil
 			continue
 		}
 		o, meta, err := readOutput(ctx, filepath.Join(dir, entry.Name()), keep, false)
+		if meta.Command != "" && meta.DeviceKey != key {
+			return capture.Capture{}, nil, errDeviceChanged
+		}
 		if p := cleanPrompt(meta.PromptAfter); p != "" {
 			old.Prompt = p
 		}

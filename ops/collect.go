@@ -30,6 +30,8 @@ type CollectRequest struct {
 	Workers    int
 	Timeout    time.Duration
 	Events     batch.Events[capture.Capture]
+	// RequireIdentity binds stored captures to this inventory device and view.
+	RequireIdentity bool
 	// OnCapture, when set, sees each device's fresh capture before it is
 	// merged into the store, for derived records such as sighting logs.
 	// Its error fails the device.
@@ -47,16 +49,41 @@ type CollectRequest struct {
 // the capture into the store (a partial capture is kept) and records the
 // attempt status. Each result contains the merged snapshot. Receipts describe the current attempt.
 func Collect(ctx context.Context, r CollectRequest) (batch.Report[capture.Capture], error) {
-
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
+		return batch.Report[capture.Capture]{}, err
+	}
+	r.Devices = devices
 	return collect(ctx, r, false)
+}
+
+// Collection storage and receipts are keyed by management address. Reject
+// ambiguous requests before cache reads, progress notifications or device I/O.
+func collectionTargets(input []device.Device) ([]device.Device, error) {
+	devices := slices.Clone(input)
+	for i := range devices {
+		if err := devices[i].Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", batch.ErrInvalid, err)
+		}
+		devices[i].Mgmt = devices[i].Mgmt.Unmap()
+	}
+	slices.SortFunc(devices, device.Compare)
+	ids := make(map[string]struct{}, len(devices))
+	for i, d := range devices {
+		if _, ok := ids[d.ID]; ok {
+			return nil, fmt.Errorf("%w: duplicate device %s", batch.ErrInvalid, d.ID)
+		}
+		if i > 0 && d.Mgmt == devices[i-1].Mgmt {
+			return nil, fmt.Errorf("%w: duplicate management address %s", batch.ErrInvalid, d.Mgmt)
+		}
+		ids[d.ID] = struct{}{}
+	}
+	return devices, nil
 }
 
 func collect(ctx context.Context, r CollectRequest, currentOnly bool) (batch.Report[capture.Capture], error) {
 	if r.Dialer == nil || r.Snapshots == nil || r.Probes == nil {
 		return batch.Report[capture.Capture]{}, fmt.Errorf("ops: collect: missing dependency")
-	}
-	if _, err := deviceIndex(r.Devices); err != nil {
-		return batch.Report[capture.Capture]{}, err
 	}
 	now := clock(r.Now)
 	return runCollection(ctx, r, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
@@ -118,6 +145,10 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		})
 	}
 	fresh.Host = d.Mgmt
+	key := cache.DeviceKey(d, d.Labels["view"])
+	if r.RequireIdentity {
+		fresh.DeviceKey = key
+	}
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	merged := fresh
@@ -146,6 +177,9 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	st, _, readErr := r.Snapshots.Status(persistCtx, d.Mgmt)
 	var statusErr error
 	if readErr == nil {
+		if st.Receipt != nil && st.Receipt.DeviceKey() != key {
+			st = cache.Status{}
+		}
 		st = st.Attempted(started, err)
 		st.Receipt = &receipt
 		statusErr = r.Snapshots.SetStatus(persistCtx, d.Mgmt, st)
@@ -187,6 +221,9 @@ type RefreshRequest struct {
 	// OnPlan, when set, receives the number of devices that actually need
 	// collection. It runs once before the first group, only for a nonempty plan.
 	OnPlan func(devices int)
+	// RequireIdentity permits automatic reuse only for captures bound to the
+	// selected device, platform and logical view. Offline replay supports legacy files.
+	RequireIdentity bool
 	// Eligible checks decoded completeness before a stored dimension may be reused.
 	Eligible  func(context.Context, device.Device, capture.Capture) (map[evidence.Dimension]bool, error)
 	OnCapture func(ctx context.Context, d device.Device, fresh capture.Capture) error
@@ -204,7 +241,9 @@ type Refreshed struct {
 }
 
 // Read delivers each bounded group of refreshed devices to consume in device order.
-// The callback may discard raw captures after processing the group.
+// The callback may discard raw captures after processing the group. If the
+// context ends, later groups report cancelled receipts without opening sessions.
+// Returning an error from consume stops delivery.
 func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) error {
 	if consume == nil || r.Probes == nil || r.Snapshots == nil {
 		return fmt.Errorf("ops: read: missing dependency")
@@ -219,27 +258,58 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 	if width < 1 || width > batch.MaxWorkers || r.Timeout < 0 {
 		return fmt.Errorf("%w: workers %d timeout %s", batch.ErrInvalid, width, r.Timeout)
 	}
-	devices := slices.Clone(r.Devices)
-	slices.SortFunc(devices, device.Compare)
-	if _, err := deviceIndex(devices); err != nil {
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
 		return err
+	}
+	if r.OnPlan != nil && len(devices) > width {
+		r.notifyReadPlan(ctx, devices)
+		r.OnPlan = nil
 	}
 	var result error
 	for group := range slices.Chunk(devices, width) {
-		if err := ctx.Err(); err != nil {
-			return errors.Join(result, err)
-		}
+		interrupted := ctx.Err() != nil
 		r.Devices = group
-		out, err := Refresh(ctx, r)
-		result = errors.Join(result, err)
-		if err := consume(out); err != nil {
-			return errors.Join(result, err)
+		out, err := r.refresh(ctx)
+		if !interrupted {
+			result = errors.Join(result, err)
 		}
-		if err != nil && (r.Policy.Mode != cache.ModeLive || len(out.Freshness) == 0) {
+		if err := consume(out); err != nil {
+			return errors.Join(result, err, ctx.Err())
+		}
+		if err != nil && ctx.Err() == nil && (r.Policy.Mode != cache.ModeLive || len(out.Freshness) == 0) {
 			break
 		}
 	}
-	return result
+	return errors.Join(result, ctx.Err())
+}
+
+// A progress observer needs the size of the initial plan before the first
+// device starts. Auto mode inspects each snapshot independently and releases
+// its body here. The bounded execution pass verifies the then-current evidence.
+func (r RefreshRequest) notifyReadPlan(ctx context.Context, devices []device.Device) {
+	if r.Policy.Mode == cache.ModeOffline || r.Dialer == nil || ctx.Err() != nil {
+		return
+	}
+	at := clock(r.Now)()
+	total := 0
+	for _, d := range devices {
+		if ctx.Err() != nil {
+			return
+		}
+		if validateDevice(r.Snapshots, d) != nil || len(r.activeDimensions(d)) == 0 {
+			continue
+		}
+		if r.Policy.Mode == cache.ModeAuto {
+			if _, plan := r.plan(ctx, d, at); !plan.Fetch {
+				continue
+			}
+		}
+		total++
+	}
+	if total > 0 && ctx.Err() == nil {
+		r.OnPlan(total)
+	}
 }
 
 // Refresh decides per device what is stale under the policy, collects the
@@ -253,16 +323,20 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	if err := r.Policy.Validate(); err != nil {
 		return Refreshed{}, err
 	}
+	devices, err := collectionTargets(r.Devices)
+	if err != nil {
+		return Refreshed{}, err
+	}
+	r.Devices = devices
+	return r.refresh(ctx)
+}
+
+func (r RefreshRequest) refresh(ctx context.Context) (Refreshed, error) {
 	now := clock(r.Now)
 	if r.Policy.Mode == cache.ModeLive {
 		return r.liveScoped(ctx, now)
 	}
-	devices := slices.Clone(r.Devices)
-	slices.SortFunc(devices, device.Compare)
-	index, err := deviceIndex(devices)
-	if err != nil {
-		return Refreshed{}, err
-	}
+	devices := r.Devices
 	entries := make([]storedDevice, len(devices))
 	decisions := make([]cache.Decision, len(devices))
 	at := now()
@@ -278,6 +352,10 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	receipts := map[string]cache.Receipt{}
 	groups := cache.Groups(decisions)
 	notifyPlan(ctx, r.OnPlan, groups)
+	index := make(map[string]int, len(devices))
+	for i, d := range devices {
+		index[d.ID] = i
+	}
 	for _, g := range groups {
 		if ctx.Err() != nil {
 			break
@@ -285,7 +363,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		request := CollectRequest{
 			Devices: g.Devices, Dimensions: g.Dimensions, Probes: r.Probes, Dialer: r.Dialer,
 			Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events,
-			OnCapture: r.OnCapture, Now: now, Notify: r.Notify,
+			OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now, Notify: r.Notify,
 			OnReceipt: func(receipt cache.Receipt) { receipts[receipt.Device.ID] = receipt },
 		}
 		rep, err := runCollection(ctx, request, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
@@ -304,6 +382,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 		result := actual[d.ID]
 		current := receipts[d.ID]
 		if ctx.Err() != nil && !current.Device.Mgmt.IsValid() && (decisions[i].Fetch || entries[i].readErr != nil) {
+			decisions[i].Skip = cache.SkipNone
 			result = batch.Result[capture.Capture]{Device: d, State: batch.StateSkipped, Err: ctx.Err()}
 			current = Receipt(d, r.Probes, decisions[i].Stale, result.Value, cache.SourceUnavailable, ctx.Err())
 		}
@@ -361,21 +440,6 @@ func (r RefreshRequest) refreshOne(ctx context.Context, request CollectRequest, 
 	return collectOne(ctx, rr, d, now, true)
 }
 
-func deviceIndex(devices []device.Device) (map[string]int, error) {
-	ids := make(map[string]int, len(devices))
-	hosts := make(map[netip.Addr]bool, len(devices))
-	for i, d := range devices {
-		if err := d.Validate(); err != nil {
-			return nil, fmt.Errorf("%w: %w", batch.ErrInvalid, err)
-		}
-		if _, exists := ids[d.ID]; exists || hosts[d.Mgmt.Unmap()] {
-			return nil, fmt.Errorf("%w: duplicate device %s (%s)", batch.ErrInvalid, d.ID, d.Mgmt)
-		}
-		ids[d.ID], hosts[d.Mgmt.Unmap()] = i, true
-	}
-	return ids, nil
-}
-
 func validateDevice(st Snapshots, d device.Device) error {
 	if scoped, ok := st.(interface{ ValidateDevice(d device.Device) error }); ok {
 		if err := scoped.ValidateDevice(d); err != nil {
@@ -413,6 +477,27 @@ func (r RefreshRequest) evidenceProbes() Probes {
 	return r.Probes
 }
 
+// loadCommands uses a selective store when available and otherwise filters the full capture.
+func loadCommands(ctx context.Context, snapshots Snapshots, host netip.Addr, commands []string) (capture.Capture, bool, error) {
+	if scoped, ok := snapshots.(interface {
+		LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error)
+	}); ok {
+		return scoped.LoadCommands(ctx, host, commands)
+	}
+	c, ok, err := snapshots.Load(ctx, host)
+	if err != nil || !ok {
+		return c, ok, err
+	}
+	outputs := commandOutputs(c)
+	c.Outputs = nil
+	for _, cmd := range commands {
+		if o, present := outputs[cmd]; present {
+			c.Outputs = append(c.Outputs, o)
+		}
+	}
+	return c, true, nil
+}
+
 func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.Time) storedDevice {
 	e := storedDevice{Entry: cache.Entry{Device: d}}
 	if err := ctx.Err(); err != nil {
@@ -421,6 +506,11 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 	}
 	st, _, err := r.Snapshots.Status(ctx, d.Mgmt)
 	e.Status, e.readErr = st, storageError(err)
+	key := cache.DeviceKey(d, d.Labels["view"])
+	otherDevice := st.Receipt != nil && st.Receipt.DeviceKey() != key
+	if otherDevice || st.Receipt == nil && r.RequireIdentity {
+		e.Status = cache.Status{}
+	}
 	if r.Policy.Mode == cache.ModeLive {
 		return e
 	}
@@ -429,30 +519,22 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 	if len(commands) == 0 {
 		return e
 	}
-	var c capture.Capture
-	var ok bool
-	if st, scoped := r.Snapshots.(interface {
-		LoadCommands(ctx context.Context, host netip.Addr, commands []string) (capture.Capture, bool, error)
-	}); scoped {
-		c, ok, err = st.LoadCommands(ctx, d.Mgmt, commands)
-	} else {
-		c, ok, err = r.Snapshots.Load(ctx, d.Mgmt)
-		if ok && err == nil {
-			outputs := commandOutputs(c)
-			c.Outputs = nil
-			for _, cmd := range commands {
-				if o, present := outputs[cmd]; present {
-					c.Outputs = append(c.Outputs, o)
-				}
-			}
-		}
-	}
+	c, ok, err := loadCommands(ctx, r.Snapshots, d.Mgmt, commands)
 	if err != nil || !ok {
 		e.readErr = errors.Join(e.readErr, storageError(err))
 		return e
 	}
 	if c.Host.Unmap() != d.Mgmt.Unmap() {
 		e.readErr = failure.New(failure.CodeStorage, "snapshot identity mismatch")
+		return e
+	}
+	if c.DeviceKey != "" && c.DeviceKey != key {
+		if r.Policy.Mode == cache.ModeOffline {
+			e.readErr = errors.Join(e.readErr, failure.New(failure.CodeDrifted, "ops: stored observation identity"))
+		}
+		return e
+	}
+	if c.DeviceKey == "" && r.Policy.Mode != cache.ModeOffline && (r.RequireIdentity || otherDevice) {
 		return e
 	}
 	e.capture = c
@@ -497,7 +579,10 @@ func (r RefreshRequest) chooseAuto(e storedDevice, decision cache.Decision, resu
 			stored[cmd] = true
 		}
 	}
-	chosen := capture.Capture{Host: d.Mgmt, Prompt: e.capture.Prompt}
+	chosen := capture.Capture{Host: d.Mgmt, Prompt: e.capture.Prompt, DeviceKey: e.capture.DeviceKey}
+	if result.Value.DeviceKey != "" {
+		chosen.DeviceKey = result.Value.DeviceKey
+	}
 	if result.Value.Prompt != "" {
 		chosen.Prompt = result.Value.Prompt
 	}
@@ -654,11 +739,7 @@ func (r RefreshRequest) liveScoped(ctx context.Context, now func() time.Time) (R
 	if r.ReadProbes == nil {
 		return r.live(ctx, now)
 	}
-	devices := slices.Clone(r.Devices)
-	slices.SortFunc(devices, device.Compare)
-	if _, err := deviceIndex(devices); err != nil {
-		return Refreshed{}, err
-	}
+	devices := r.Devices
 	var active []device.Device
 	var skipped []device.Device
 	for _, d := range devices {
@@ -700,7 +781,7 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		r.OnPlan(len(r.Devices))
 	}
 	var receipts []cache.Receipt
-	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, Now: now}, true)
+	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now}, true)
 	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
 	out.Receipts = receipts
 	for i, item := range rep.Results {
@@ -713,8 +794,8 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		fr.Receipt = &out.Receipts[i]
 		attempt := fr.Receipt.Clone()
 		fr.Attempt = &attempt
+		fr.Failure = fr.Receipt.Failure
 		if item.Err != nil {
-			fr.Failure = failure.Primary(item.Err)
 			err = errors.Join(err, item.Err)
 		}
 		out.Freshness = append(out.Freshness, fr)

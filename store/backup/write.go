@@ -37,6 +37,8 @@ type FileReceipt struct {
 	Finished  time.Time       `json:"finished_at,omitzero"`
 	Source    cache.Source    `json:"source,omitempty"`
 	Code      string          `json:"error_code,omitempty"`
+	// Durable reports whether Save synchronized both the file and its directory entry.
+	Durable bool `json:"-"`
 }
 
 // Target assigns a bounded hostname-IP.txt basename; the address distinguishes duplicate names.
@@ -90,7 +92,8 @@ func writeSummary(ctx context.Context, s *store.Store, rows []FileReceipt, final
 func Save(ctx context.Context, s *store.Store, d device.Device, body []byte, at time.Time, source cache.Source) (FileReceipt, error) {
 	row := FileReceipt{Selection: Target(d), Format: "text", Status: "backed_up", Finished: at.UTC(), Source: source, Bytes: len(body), Digest: evidence.DigestOf(body)}
 	row.Path = row.File
-	_, err := s.Write(ctx, row.File, body)
+	written, err := s.Write(ctx, row.File, body)
+	row.Durable = written.Durable
 	return row, err
 }
 
@@ -104,10 +107,14 @@ func (d *Directory) Reuse(ctx context.Context, target device.Device, now time.Ti
 		return "", time.Time{}, false, nil
 	}
 	r := d.records[i]
-	if r.TimeBasis != timeObservation || r.Digest == "" || r.Name != target.Name || !strings.EqualFold(r.Vendor, cmp.Or(target.Vendor, target.Platform)) || r.CapturedAt.IsZero() || r.CapturedAt.After(now) || now.Sub(r.CapturedAt) > maxAge {
+	if !r.identityVerified || !r.matchesTarget(target) || r.TimeBasis != timeObservation || r.Digest == "" || r.CapturedAt.IsZero() || r.CapturedAt.After(now) || now.Sub(r.CapturedAt) > maxAge {
 		return "", time.Time{}, false, nil
 	}
 	return d.Read(ctx, r.Host, 64<<20)
+}
+
+func (e Entry) matchesTarget(d device.Device) bool {
+	return e.Matches(d) && e.Name == d.Name && strings.EqualFold(e.Vendor, cmp.Or(d.Vendor, d.Platform))
 }
 
 // LatestAttempt returns the newest terminal configuration batch, including
