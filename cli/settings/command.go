@@ -116,27 +116,18 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 }
 
 func showSettings(cmd *cobra.Command, env bootstrap.Env, doc bootstrap.SettingsFile, jsonOutput bool) error {
-	source := doc.Source
-	if source == "" {
-		source = "defaults"
+	var explicit string
+	if cmd.Flags().Changed("environment") {
+		explicit, _ = cmd.Flags().GetString("environment")
 	}
-	configSource, dataSource := "default", "default"
-	if env.Environ["GATEWORK_CONFIG_HOME"] != "" {
-		configSource = "GATEWORK_CONFIG_HOME"
-	}
-	if env.Environ["GATEWORK_DATA_HOME"] != "" {
-		dataSource = "GATEWORK_DATA_HOME"
+	locations, err := Describe(cmd.Context(), env, doc, explicit)
+	if err != nil {
+		return err
 	}
 	if jsonOutput {
-		return cli.WriteCommandResult(cmd, map[string]string{
-			"path": doc.Path, "source": source,
-			"config_dir": env.ConfigDir(), "config_dir_source": configSource,
-			"data_root": env.DataRoot(), "data_root_source": dataSource,
-		}, nil)
+		return cli.WriteCommandResult(cmd, locations, nil)
 	}
-	_, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n配置目录 %s (%s)\n数据根目录 %s (%s)\n",
-		source, doc.Path, env.ConfigDir(), configSource, env.DataRoot(), dataSource)
-	return err
+	return locations.WriteText(cmd.OutOrStdout())
 }
 
 func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) (bootstrap.SettingsFile, error) {
