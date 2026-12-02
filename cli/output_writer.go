@@ -15,7 +15,12 @@ type OutputWriter struct {
 }
 
 // CheckedWriter wraps the output of one command invocation.
-func CheckedWriter(out io.Writer) *OutputWriter { return &OutputWriter{out: out} }
+func CheckedWriter(out io.Writer) *OutputWriter {
+	if checked, ok := out.(*OutputWriter); ok && checked != nil {
+		return checked
+	}
+	return &OutputWriter{out: out}
+}
 
 // Write forwards p until the first failure.
 func (w *OutputWriter) Write(p []byte) (int, error) {
