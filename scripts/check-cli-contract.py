@@ -11,6 +11,7 @@ import tempfile
 
 COMMAND = re.compile(r"^  ([a-z][a-z0-9-]*) +\S")
 COMMON = {"settings", "cache", "snapshot", "completion"}
+CHANGE_TOOLS = {"baseline", "fabric", "firemon", "netops"}
 
 
 def check(binary, home):
@@ -66,8 +67,43 @@ def check(binary, home):
     walk((), help_text)
     expected = {(c,) for c in COMMON} | {("cache","import"), ("cache","status"), ("snapshot","list"),
                ("snapshot","show"), ("settings","show"), ("settings","validate"), ("settings","import")}
+    if name in CHANGE_TOOLS:
+        expected.add(("change",))
     if ("change",) in paths:
-        expected.update(("change", c) for c in ("plan", "show", "apply", "verify"))
+        help_change = run("change", "--help")
+        for action in ("plan", "show", "apply", "verify", "confirm"):
+            if not re.search(rf"^\s+(?:-\w,\s+)?--{action}(?=[ ,=\t]|$)", help_change, re.MULTILINE):
+                raise ValueError(f"{name}: change is missing --{action}")
+        if any(len(path) > 1 and path[0] == "change" for path in paths):
+            raise ValueError(f"{name}: change actions must be flags")
+        digest = "a" * 64
+        before = set(Path(home).rglob("*"))
+        # These calls run offline with closed stdin and an empty home.
+        # Every conflict must be rejected before reading a plan or opening an attempt.
+        for args in (
+            (),
+            ("--plan=false",),
+            ("--apply=",),
+            ("--show=",),
+            ("--show", "--plan"),
+            ("--verify=",),
+            ("--plan", "--show", digest),
+            ("--apply", digest, "--verify", "attempt", "--confirm", digest),
+            ("--show", digest, "--confirm", digest),
+            ("--verify", "invalid-attempt"),
+            ("--apply", digest),
+            ("--apply", digest, "--confirm", digest[:12]),
+            ("--apply", digest, "--confirm", "b" * 64),
+            ("--apply", digest[:12], "--confirm", digest[:12]),
+            ("plan",),
+            ("show", digest),
+            ("apply", digest, "--confirm", digest),
+            ("verify", "attempt"),
+        ):
+            run("change", *args, code=2)
+        run("help", "change", "apply", code=2)
+        if set(Path(home).rglob("*")) != before:
+            raise ValueError(f"{name}: rejected change arguments modified local state")
     if missing := expected - paths:
         raise ValueError(f"{name}: missing {sorted(missing)}")
     # With the reader gone before exec, the first help write is guaranteed
