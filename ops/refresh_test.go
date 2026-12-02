@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +19,154 @@ import (
 	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/snapshot"
 )
+
+type credentialChecks struct {
+	*fake.Dialer
+	checks int
+}
+
+func (d *credentialChecks) CanConnect(ctx context.Context, target device.Device) bool {
+	d.checks++
+	return d.Dialer.CanConnect(ctx, target)
+}
+
+func TestReadProbes(t *testing.T) {
+	t.Parallel()
+	const clients, version = "show clients", "show version"
+	target := devices(1)
+	read := ops.ProbeTable{"clients": clients, "version": version}
+	old := t0.Add(-time.Hour)
+	for _, tc := range []struct {
+		name      string
+		mode      cache.Mode
+		at        time.Time
+		rawErr    failure.Code
+		reject    bool
+		source    cache.Source
+		wantErr   failure.Code
+		wantStale bool
+	}{
+		{name: "fresh", mode: cache.ModeAuto, at: t0, source: cache.SourceReused},
+		{name: "stale", mode: cache.ModeAuto, at: old, source: cache.SourceFallback, wantStale: true},
+		{name: "absent", mode: cache.ModeAuto, source: cache.SourceUnavailable, wantErr: failure.CodeUnsupported, wantStale: true},
+		{name: "stored failure", mode: cache.ModeAuto, at: t0, rawErr: failure.CodeTimeout, source: cache.SourceUnavailable, wantErr: failure.CodeTimeout, wantStale: true},
+		{name: "future", mode: cache.ModeAuto, at: t0.Add(time.Hour), source: cache.SourceUnavailable, wantErr: failure.CodeIncomplete, wantStale: true},
+		{name: "decoder rejected", mode: cache.ModeAuto, at: old, reject: true, source: cache.SourceUnavailable, wantErr: failure.CodeIncomplete, wantStale: true},
+		{name: "offline", mode: cache.ModeOffline, at: old, source: cache.SourceStored, wantStale: true},
+		{name: "live", mode: cache.ModeLive, at: t0, source: cache.SourceUnavailable, wantErr: failure.CodeUnsupported, wantStale: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := snapshot.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tc.at.IsZero() {
+				if err := store.Save(t.Context(), capture.Capture{Host: target[0].Mgmt, Outputs: []capture.Output{
+					{Command: version, Raw: "cached", RecordedAt: tc.at, Failure: tc.rawErr},
+					{Command: clients, Raw: "another dimension", RecordedAt: t0},
+				}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fakeDialer, _ := lab(1)
+			dialer := &credentialChecks{Dialer: fakeDialer}
+			req := ops.RefreshRequest{Devices: target, Dimensions: []evidence.Dimension{"version"}, Probes: probes, ReadProbes: read,
+				Snapshots: store, Dialer: dialer, Policy: cache.Policy{Mode: tc.mode, DefaultTTL: time.Minute}, Now: func() time.Time { return t0 },
+				Eligible: func(_ context.Context, d device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
+					if d.ID != target[0].ID || len(c.Outputs) != 1 || c.Outputs[0].Command != version {
+						t.Fatal("eligibility saw evidence outside the read")
+					}
+					return map[evidence.Dimension]bool{"version": !tc.reject}, nil
+				},
+			}
+			var got ops.Refreshed
+			err = ops.Read(t.Context(), req, func(r ops.Refreshed) error { got = r; return nil })
+			if (err != nil && tc.mode != cache.ModeLive) || len(got.Freshness) != 1 || len(got.Receipts) != 1 || dialer.checks != 0 || dialer.Opens() != 0 || len(got.Rounds) != 0 {
+				t.Fatalf("checks %d opens %d rounds %d receipts %+v err %v", dialer.checks, dialer.Opens(), len(got.Rounds), got.Receipts, err)
+			}
+			f := got.Freshness[0]
+			if f.Attempt != nil || f.Skipped == cache.SkipNoCredentials || f.Failure != tc.wantErr || f.Receipt.Source != tc.source ||
+				slices.Contains(f.Stale, "version") != tc.wantStale || len(f.Receipt.Dimensions) != 1 || len(f.Receipt.Dimensions[0].Commands) != 1 {
+				t.Fatalf("freshness %+v receipt %+v", f, f.Receipt)
+			}
+			cmd := f.Receipt.Dimensions[0].Commands[0]
+			if cmd.Command != version || cmd.Source != tc.source || cmd.Failure != tc.wantErr ||
+				(len(got.Captures) == 1) != (tc.wantErr == "") || (tc.wantErr == "" && !f.Oldest.Equal(tc.at)) {
+				t.Fatalf("command %+v, captures %d, oldest %v", cmd, len(got.Captures), f.Oldest)
+			}
+			if _, ok, err := store.Status(t.Context(), target[0].Mgmt); err != nil || ok {
+				t.Fatalf("unexpected persisted attempt: %t, %v", ok, err)
+			}
+		})
+	}
+}
+
+func TestReadProbesMixedAndLockedRecheck(t *testing.T) {
+	t.Parallel()
+	const clients, version = "show clients", "show version"
+	for _, tc := range []struct {
+		name      string
+		versionAt time.Time
+		underLock bool
+	}{
+		{name: "refresh clients and reuse version", versionAt: t0},
+		{name: "missing version is optional"},
+		{name: "another reader refreshed clients", versionAt: t0.Add(-time.Hour), underLock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			store, err := snapshot.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := devices(1)
+			c := capture.Capture{Host: target[0].Mgmt, Outputs: []capture.Output{{Command: clients, RecordedAt: t0.Add(-time.Hour)}}}
+			if !tc.versionAt.IsZero() {
+				c.Outputs = append(c.Outputs, capture.Output{Command: version, Raw: "cached", RecordedAt: tc.versionAt})
+			}
+			if err := store.Save(t.Context(), c); err != nil {
+				t.Fatal(err)
+			}
+			dialer, _ := lab(1)
+			req := ops.RefreshRequest{Devices: target, Dimensions: []evidence.Dimension{"clients", "version"}, Probes: probes,
+				ReadProbes: ops.ProbeTable{"clients": clients, "version": version}, Dialer: dialer, Snapshots: store,
+				Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Minute}, Now: func() time.Time { return t0 }}
+			if tc.underLock {
+				req.OnPlan = func(int) {
+					c.Outputs[0].RecordedAt = t0
+					if err := store.Save(t.Context(), c); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			var got ops.Refreshed
+			if err := ops.Read(t.Context(), req, func(r ops.Refreshed) error { got = r; return nil }); err != nil || len(got.Freshness) != 1 {
+				t.Fatalf("read: %v, %+v", err, got.Freshness)
+			}
+			f := got.Freshness[0]
+			dims := f.Receipt.Dimensions
+			if f.Failure != "" || f.Skipped != "" || len(dims) == 0 || dims[0].Dimension != "clients" || !dims[0].Status.Complete() {
+				t.Fatalf("freshness %+v, dimensions %+v", f, dims)
+			}
+			if tc.underLock {
+				if f.Attempt != nil || dialer.Opens() != 0 || dims[0].Source != cache.SourceReused || len(dims) != 2 ||
+					dims[1].Source != cache.SourceFallback || !slices.Equal(f.Stale, []evidence.Dimension{"version"}) {
+					t.Fatalf("recheck: opens %d freshness %+v dimensions %+v", dialer.Opens(), f, dims)
+				}
+			} else {
+				if f.Attempt == nil || dialer.Opens() != 1 || len(f.Attempt.Dimensions) != 1 || f.Attempt.Dimensions[0].Dimension != "clients" ||
+					len(f.Attempt.Dimensions[0].Commands) != 1 || f.Attempt.Dimensions[0].Commands[0].Command != clients || len(f.Stale) != 0 ||
+					dims[0].Source != cache.SourceCollected || f.Oldest.IsZero() {
+					t.Fatalf("mixed: opens %d freshness %+v attempt %+v", dialer.Opens(), f, f.Attempt)
+				}
+				if tc.versionAt.IsZero() && len(dims) != 1 || !tc.versionAt.IsZero() && (len(dims) != 2 || dims[1].Source != cache.SourceReused) {
+					t.Fatalf("optional dimension: %+v", dims)
+				}
+			}
+		})
+	}
+}
 
 func TestRefreshValidatesEveryCommandTime(t *testing.T) {
 	t.Parallel()

@@ -15,7 +15,7 @@
 | 批量采集 | `capture` `batch` `store/snapshot` | 原始回显模型；有界并发与完整账目；快照目录 |
 | 拓扑与描述 | `neighbor` `iface` `describe` | LLDP/CDP 邻居解析；接口名规范化；描述审计与可回滚变更 |
 | 设备事实 | `facts` | 型号、序列号、版本、运行时间解析（7 个平台），与清单记录比对 |
-| 缓存管理 | `cache` `ops.Refresh` | 按维度 TTL、离线/实时模式、失败退避、按维度分组刷新 |
+| 缓存管理 | `cache` `ops.Read` `ops.Refresh` | 按维度 TTL、按需联机、离线回放、失败退避与逐命令取数回执 |
 | 差异比对 | `diff` `drift` | 有界行级 diff 与统一格式、配置块结构 diff；语义偏差与共识 |
 | 配置管理 | `store/archive` `baseline` `ops.Backup` `ops.Compare` `ops.Compliance` | 内容寻址版本库；分层基线与文本合规 |
 | 巡检 | `assess` `health` | 规则引擎与类型化参数；健康快照、门禁与评级 |
@@ -29,6 +29,8 @@
 | 权限 | `authz` | 角色、权限、按设备选择器的作用域；拒绝时给出原因 |
 | 报表 | `report` | 统一文档模型；文本、Markdown、CSV（防公式注入）、JSON |
 | 带外变更检测 | `ops.CheckSync` | 运行配置与版本库最新版本比较（只读），不一致时发布事件 |
+
+`ops.Read` 按设备分组交付查询所需的回显。`RefreshRequest.Probes` 声明允许向设备发送的命令。工具还可用 `ReadProbes` 声明能从本地缓存解析的完整命令集合。例如，软件资产查询可以复用已有的版本回显，即使当前采集策略关闭了版本探针。
 
 平台能力（事件、调度、租约、生命周期、权限、报表）的设计与商用产品对照见 [docs/design-platform.md](docs/design-platform.md)。
 

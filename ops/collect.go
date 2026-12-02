@@ -173,6 +173,9 @@ type RefreshRequest struct {
 	Devices    []device.Device
 	Dimensions []evidence.Dimension
 	Probes     Probes
+	// ReadProbes defines the commands whose evidence may satisfy Dimensions.
+	// Nil uses Probes. Only Probes may schedule commands on a device.
+	ReadProbes Probes
 	// Dialer may be nil in offline use; devices then report
 	// SkipNoCredentials when stale.
 	Dialer    Dialer
@@ -252,7 +255,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	}
 	now := clock(r.Now)
 	if r.Policy.Mode == cache.ModeLive {
-		return r.live(ctx, now)
+		return r.liveScoped(ctx, now)
 	}
 	devices := slices.Clone(r.Devices)
 	slices.SortFunc(devices, device.Compare)
@@ -268,11 +271,7 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 			entries[i] = storedDevice{Entry: cache.Entry{Device: d}, readErr: err}
 			continue
 		}
-		entries[i] = r.inspect(ctx, d, at)
-		if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entries[i].Recorded, r.Dimensions)) > 0 {
-			entries[i].CanConnect = r.Dialer.CanConnect(ctx, d)
-		}
-		decisions[i] = r.Policy.Decide(at, entries[i].Entry, r.Dimensions)
+		entries[i], decisions[i] = r.plan(ctx, d, at)
 	}
 	var out Refreshed
 	actual := map[string]batch.Result[capture.Capture]{}
@@ -318,6 +317,15 @@ func Refresh(ctx context.Context, r RefreshRequest) (Refreshed, error) {
 	return out, ctx.Err()
 }
 
+func (r RefreshRequest) plan(ctx context.Context, d device.Device, at time.Time) (storedDevice, cache.Decision) {
+	entry := r.inspect(ctx, d, at)
+	dims := r.activeDimensions(d)
+	if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entry.Recorded, dims)) > 0 {
+		entry.CanConnect = r.Dialer.CanConnect(ctx, d)
+	}
+	return entry, r.Policy.Decide(at, entry.Entry, dims)
+}
+
 func notifyPlan(ctx context.Context, notify func(int), groups []cache.Group) {
 	if notify != nil && len(groups) > 0 && ctx.Err() == nil {
 		total := 0
@@ -343,7 +351,7 @@ func (r RefreshRequest) refreshOne(ctx context.Context, request CollectRequest, 
 		at := now()
 		entry := r.inspect(ctx, d, at)
 		entry.CanConnect = old.CanConnect
-		decision := r.Policy.Decide(at, entry.Entry, r.Dimensions)
+		decision := r.Policy.Decide(at, entry.Entry, r.activeDimensions(d))
 		*old, *plan = entry, decision
 		if !decision.Fetch {
 			return capture.Capture{}, cache.Receipt{}, nil
@@ -383,6 +391,28 @@ type storedDevice struct {
 	readErr error
 }
 
+// activeDimensions is the collection profile. Read-only dimensions never
+// participate in credential checks, refresh grouping, or the locked recheck.
+func (r RefreshRequest) activeDimensions(d device.Device) []evidence.Dimension {
+	if r.ReadProbes == nil {
+		return r.Dimensions
+	}
+	var active []evidence.Dimension
+	for _, dim := range r.Dimensions {
+		if len(dimensionCommands(r.Probes, d, dim)) != 0 {
+			active = append(active, dim)
+		}
+	}
+	return active
+}
+
+func (r RefreshRequest) evidenceProbes() Probes {
+	if r.ReadProbes != nil {
+		return r.ReadProbes
+	}
+	return r.Probes
+}
+
 func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.Time) storedDevice {
 	e := storedDevice{Entry: cache.Entry{Device: d}}
 	if err := ctx.Err(); err != nil {
@@ -394,6 +424,7 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 	if r.Policy.Mode == cache.ModeLive {
 		return e
 	}
+	r.Probes = r.evidenceProbes()
 	commands := Commands(r.Probes, d, r.Dimensions)
 	if len(commands) == 0 {
 		return e
@@ -489,6 +520,18 @@ func (r RefreshRequest) chooseAuto(e storedDevice, decision cache.Decision, resu
 
 func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.Decision, result batch.Result[capture.Capture], current cache.Receipt) (capture.Capture, cache.Freshness) {
 	d := e.Device
+	active := r.activeDimensions(d)
+	if r.ReadProbes != nil {
+		r.Probes = r.ReadProbes
+		if r.Policy.Mode == cache.ModeAuto {
+			if len(active) > 0 && len(active) < len(r.Dimensions) {
+				r.Dimensions = slices.DeleteFunc(slices.Clone(r.Dimensions), func(dim evidence.Dimension) bool {
+					return !slices.Contains(active, dim) && e.Recorded[dim].IsZero()
+				})
+			}
+			decision.Stale = r.Policy.Stale(now, e.Recorded, r.Dimensions)
+		}
+	}
 	attempted := current.Device.Mgmt.IsValid()
 	chosen := e.capture
 	var origins map[string]cache.Source
@@ -516,6 +559,9 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		} else if decision.Skip == cache.SkipBackoff {
 			receipt.Failure = e.Status.Failure
 		}
+		if r.ReadProbes != nil && len(active) == 0 && receipt.Failure == "" && chosen.Empty() {
+			reportUnavailable(&receipt, e.capture)
+		}
 	}
 	if chosen.Empty() {
 		receipt.Source = cache.SourceUnavailable
@@ -527,6 +573,24 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		f.Attempt = &current
 	}
 	return chosen, f
+}
+
+func reportUnavailable(receipt *cache.Receipt, stored capture.Capture) {
+	old := commandOutputs(stored)
+	for i := range receipt.Dimensions {
+		dim := &receipt.Dimensions[i]
+		for j := range dim.Commands {
+			cmd := &dim.Commands[j]
+			if o, ok := old[cmd.Command]; !ok {
+				cmd.Failure = failure.CodeUnsupported
+			} else if o.Failure != "" {
+				cmd.Failure = o.Failure
+			}
+			if receipt.Failure == "" {
+				receipt.Failure = cmd.Failure
+			}
+		}
+	}
 }
 
 // applyOrigins distinguishes two decoders using the same bytes with different
@@ -582,6 +646,49 @@ type noCredentials struct{}
 func (noCredentials) CanConnect(context.Context, device.Device) bool { return false }
 func (noCredentials) Open(context.Context, device.Device, func(context.Context, Session) error) (error, error) {
 	return failure.New(failure.CodeNoCreds, "ops: live"), nil
+}
+
+// liveScoped accounts for devices without any enabled command without opening
+// a session or recording an attempt for them.
+func (r RefreshRequest) liveScoped(ctx context.Context, now func() time.Time) (Refreshed, error) {
+	if r.ReadProbes == nil {
+		return r.live(ctx, now)
+	}
+	devices := slices.Clone(r.Devices)
+	slices.SortFunc(devices, device.Compare)
+	if _, err := deviceIndex(devices); err != nil {
+		return Refreshed{}, err
+	}
+	var active []device.Device
+	var skipped []device.Device
+	for _, d := range devices {
+		if len(r.activeDimensions(d)) == 0 {
+			skipped = append(skipped, d)
+		} else {
+			active = append(active, d)
+		}
+	}
+	if len(skipped) == 0 {
+		return r.live(ctx, now)
+	}
+	var out Refreshed
+	var err error
+	if len(active) > 0 {
+		r.Devices = active
+		out, err = r.live(ctx, now)
+	}
+	for _, d := range skipped {
+		cause := failure.New(failure.CodeUnsupported, "ops: no enabled probe")
+		rc := Receipt(d, r.ReadProbes, r.Dimensions, capture.Capture{}, cache.SourceUnavailable, cause)
+		f := r.Policy.Fresh(now(), cache.Entry{Device: d}, r.Dimensions, cache.Decision{}, false)
+		f.Receipt, f.Failure = &rc, rc.Failure
+		out.Receipts = append(out.Receipts, rc)
+		out.Freshness = append(out.Freshness, f)
+		err = errors.Join(err, cause)
+	}
+	slices.SortFunc(out.Receipts, func(a, b cache.Receipt) int { return device.Compare(a.Device, b.Device) })
+	slices.SortFunc(out.Freshness, func(a, b cache.Freshness) int { return device.Compare(a.Device, b.Device) })
+	return out, errors.Join(err, ctx.Err())
 }
 
 // live reports only this invocation's outputs, including partial captures.
