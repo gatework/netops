@@ -2,9 +2,12 @@ package environment
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -20,15 +23,77 @@ import (
 // populated only from the explicitly enumerated versioned projections.
 func Export(ctx context.Context, path, destination string, private bool) error {
 	return newFile(ctx, destination, func(tmp string) error {
-		return withSource(ctx, path, func(db *sql.DB) error {
-			if err := checkVersion(ctx, db); err != nil {
+		return exportDatabase(ctx, path, tmp, private)
+	})
+}
+
+// ExportReceipt identifies the completed file and the source represented by its digest.
+type ExportReceipt struct {
+	Kind        string `json:"kind"`
+	File        string `json:"file"`
+	Environment string `json:"environment"`
+	Source      string `json:"source"`
+	Bytes       int64  `json:"bytes"`
+	SHA256      string `json:"sha256"`
+}
+
+// WriteExport publishes a SQLite export or one raw observation and returns its receipt.
+// The source is the database's environment name or the observation ID, respectively.
+func WriteExport(ctx context.Context, path, destination, observationID string, private bool) (ExportReceipt, error) {
+	receipt := ExportReceipt{Kind: "public_sqlite", File: destination}
+	if observationID != "" {
+		if private || !strings.EqualFold(filepath.Ext(destination), ".txt") {
+			return ExportReceipt{}, errors.New("environment: raw observations require a .txt destination and cannot be combined with private backup")
+		}
+		receipt.Kind, receipt.Source = "observation_text", observationID
+	} else if private {
+		receipt.Kind = "private_backup"
+	}
+	err := newFile(ctx, destination, func(tmp string) error {
+		if observationID != "" {
+			name, err := exportObservation(ctx, path, observationID, tmp)
+			if err != nil {
 				return err
 			}
-			if private {
-				return onlineBackup(ctx, db, tmp)
+			receipt.Environment = name
+		} else {
+			if err := exportDatabase(ctx, path, tmp, private); err != nil {
+				return err
 			}
-			return publicCopy(ctx, db, tmp)
-		})
+			if err := withSource(ctx, tmp, func(db *sql.DB) error {
+				return errors.Join(db.QueryRowContext(ctx, "SELECT environment FROM metadata").Scan(&receipt.Environment))
+			}); err != nil {
+				return err
+			}
+			receipt.Source = receipt.Environment
+		}
+		f, err := os.Open(tmp)
+		if err != nil {
+			return fmt.Errorf("environment: read export: %w", err)
+		}
+		sum := sha256.New()
+		receipt.Bytes, err = io.Copy(sum, f)
+		if err = errors.Join(err, f.Close()); err != nil {
+			return err
+		}
+		receipt.SHA256 = hex.EncodeToString(sum.Sum(nil))
+		return ctx.Err()
+	})
+	if err != nil {
+		return ExportReceipt{}, err
+	}
+	return receipt, nil
+}
+
+func exportDatabase(ctx context.Context, path, tmp string, private bool) error {
+	return withSource(ctx, path, func(db *sql.DB) error {
+		if err := checkVersion(ctx, db); err != nil {
+			return err
+		}
+		if private {
+			return onlineBackup(ctx, db, tmp)
+		}
+		return publicCopy(ctx, db, tmp)
 	})
 }
 
@@ -160,20 +225,25 @@ func ExportText(ctx context.Context, path, observationID, destination string) er
 		return errors.New("environment: output must be a .txt file")
 	}
 	return newFile(ctx, destination, func(tmp string) error {
-		var raw []byte
-		var digest string
-		var size int
-		err := Read(ctx, path, func(db *sql.DB) error {
-			return errors.Join(db.QueryRowContext(ctx, `SELECT b.body,o.body_sha256,o.bytes FROM observations o JOIN private_outputs p USING(observation_id) JOIN bodies b ON b.digest=p.digest WHERE observation_id=?`, observationID).Scan(&raw, &digest, &size))
-		})
-		if err != nil {
-			return err
-		}
-		if string(evidence.DigestString(string(raw))) != digest || len(raw) != size {
-			return errors.New("environment: evidence digest mismatch")
-		}
-		return errors.Join(os.WriteFile(tmp, raw, 0o600))
+		_, err := exportObservation(ctx, path, observationID, tmp)
+		return err
 	})
+}
+
+func exportObservation(ctx context.Context, path, observationID, destination string) (string, error) {
+	var raw []byte
+	var name, digest string
+	var size int
+	err := Read(ctx, path, func(db *sql.DB) error {
+		return errors.Join(db.QueryRowContext(ctx, `SELECT m.environment,b.body,o.body_sha256,o.bytes FROM observations o JOIN private_outputs p USING(observation_id) JOIN bodies b ON b.digest=p.digest CROSS JOIN metadata m WHERE observation_id=?`, observationID).Scan(&name, &raw, &digest, &size))
+	})
+	if err != nil {
+		return "", err
+	}
+	if string(evidence.DigestOf(raw)) != digest || len(raw) != size {
+		return "", errors.New("environment: evidence digest mismatch")
+	}
+	return name, errors.Join(os.WriteFile(destination, raw, 0o600))
 }
 
 func newFile(ctx context.Context, path string, populate func(string) error) (err error) {

@@ -33,6 +33,8 @@ func (granted Grants) Permits(effect string) (bool, error) {
 	switch effect {
 	case "read", "operator_cli", "cancel":
 		return true, nil
+	case "deploy":
+		return granted["deploy"], nil
 	case "watch":
 		return granted["collect"], nil
 	}

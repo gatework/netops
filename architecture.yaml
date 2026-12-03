@@ -33,6 +33,7 @@ declared:
   - ./store/backup
   - ./store/snapshot
   - ./store/environment
+  - ./store/artifact
   - ./store/archive
   - ./store/journal
   - ./store/disk

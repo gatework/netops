@@ -1,0 +1,54 @@
+package operator_test
+
+import (
+	"errors"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/operator"
+)
+
+func TestNextActionReplaysOnlyDeclaredScope(t *testing.T) {
+	root := &cobra.Command{Use: "probe"}
+	query := &cobra.Command{Use: "find VALUE", Run: func(*cobra.Command, []string) {}}
+	query.Flags().Int("view", 0, "")
+	query.Flags().Bool("live", false, "")
+	root.PersistentFlags().String("environment", "", "")
+	root.AddCommand(query)
+	op, err := operator.BindRoute(query, nil, operator.Route{Path: "find", Effect: "collect", Action: "refresh", Operands: "value", Flags: "view", Fixed: []string{"--live"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := operator.NextAction(op, map[string]any{"value": "domain name", "view": 17, "environment": "lab"})
+	want := []string{"probe", "find", "--json", "--live", "--view=17", "--environment=lab", "--", "domain name"}
+	if err != nil || !reflect.DeepEqual(doc["cli"], want) {
+		t.Fatal(doc, err)
+	}
+	reg, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		in            map[string]any
+		field, reason string
+	}{
+		{map[string]any{"secret-field": "secret-value"}, "", "unknown_field"},
+		{map[string]any{}, "value", "required"}, {map[string]any{"value": true}, "value", "invalid_value"},
+	} {
+		e := reg.ValidateArguments(op.ID, c.in)
+		issue := operator.ErrorIssue(e)
+		if !errors.Is(e, operator.ErrArguments) || strings.Contains(e.Error(), "secret") || issue.Field != c.field || issue.Reason != c.reason {
+			t.Fatalf("%v: %#v", e, issue)
+		}
+		if _, e = operator.NextAction(op, c.in); !errors.Is(e, operator.ErrArguments) {
+			t.Fatal(e)
+		}
+	}
+	bad := operator.Catalog(root, nil, []operator.Route{{Path: "find", Effect: "read", Flags: "typo"}})
+	if _, err = operator.NewRegistry(bad); err == nil {
+		t.Fatal("ignored nonexistent declared flag")
+	}
+}

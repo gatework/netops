@@ -43,7 +43,14 @@ func Outcome(incomplete, thresholdHit bool) int {
 func flagError(cmd *cobra.Command, err error) error {
 	if missing, ok := errors.AsType[*pflag.NotExistError](err); ok {
 		name := missing.GetSpecifiedName()
-		return fmt.Errorf("%w: 未知参数 --%s，请查看 %s --help", ErrUsage, term.SingleLine(name), cmd.CommandPath())
+		return WithIssue(fmt.Errorf("%w: 未知参数 --%s，请查看 %s --help", ErrUsage, term.SingleLine(name), cmd.CommandPath()), "", "unknown_field")
 	}
-	return fmt.Errorf("%w: 参数值无效，请查看 %s --help", ErrUsage, cmd.CommandPath())
+	cause := fmt.Errorf("%w: 参数值无效，请查看 %s --help", ErrUsage, cmd.CommandPath())
+	if f, ok := errors.AsType[*pflag.InvalidValueError](err); ok {
+		return WithIssue(cause, f.GetFlag().Name, "invalid_value")
+	}
+	if f, ok := errors.AsType[*pflag.ValueRequiredError](err); ok {
+		return WithIssue(cause, f.GetFlag().Name, "required")
+	}
+	return WithIssue(cause, "", "invalid_value")
 }

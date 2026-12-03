@@ -33,5 +33,19 @@ func (run *Invocation) WriteResult(value, freshness any) error {
 
 // WriteCommandResult derives a stable schema name from the canonical command path.
 func WriteCommandResult(cmd *cobra.Command, value, freshness any) error {
-	return WriteResult(cmd.OutOrStdout(), strings.ReplaceAll(cmd.CommandPath(), " ", ".")+".v1", value, freshness)
+	return WriteResult(cmd.OutOrStdout(), resultSchema(cmd), value, freshness)
+}
+
+// SetResultSchema sets the wire contract for both successful and early failed results.
+func SetResultSchema(cmd *cobra.Command, schema string) {
+	if cmd.Annotations == nil {
+		cmd.Annotations = map[string]string{}
+	}
+	cmd.Annotations["gatework.dev/result-schema"] = schema
+}
+func resultSchema(cmd *cobra.Command) string {
+	if schema := cmd.Annotations["gatework.dev/result-schema"]; schema != "" {
+		return schema
+	}
+	return strings.ReplaceAll(cmd.CommandPath(), " ", ".") + ".v1"
 }

@@ -85,6 +85,13 @@ type Issue struct {
 	Fields []Field    `json:"fields,omitempty"`
 }
 
+// CollectionGap identifies missing evidence in a historical collection.
+// DeviceKey is present when the gap is attributable to one member.
+type CollectionGap struct {
+	Code      string `json:"code"`
+	DeviceKey string `json:"device_key,omitempty"`
+}
+
 // Observation is the typed result of observing one dimension.
 //
 // Construct it with NewObservation, NotRequested or Failed; the zero value

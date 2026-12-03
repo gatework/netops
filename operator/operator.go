@@ -21,15 +21,22 @@ import (
 
 // Operation binds a stable ID and public data contract to an in-process handler.
 type Operation struct {
-	Usage        string                                                        `json:"usage,omitempty"`
-	ID           string                                                        `json:"id"`
-	Description  string                                                        `json:"description"`
-	Effect       string                                                        `json:"effect"`
-	Route        []string                                                      `json:"route"`
-	Aliases      []string                                                      `json:"aliases,omitempty"`
-	InputSchema  map[string]any                                                `json:"input_schema"`
-	OutputSchema map[string]any                                                `json:"output_schema"`
-	Invoke       func(context.Context, map[string]any) (map[string]any, error) `json:"-"`
+	handoffOperands                 []HandoffOperand
+	handoffRequired                 []string
+	binding                         *binding
+	declarationErr                  error
+	managedRunner                   Runner
+	managed                         *managedChange
+	managedPermission, managedScope string
+	Usage                           string                                                        `json:"usage,omitempty"`
+	ID                              string                                                        `json:"id"`
+	Description                     string                                                        `json:"description"`
+	Effect                          string                                                        `json:"effect"`
+	Route                           []string                                                      `json:"route"`
+	Aliases                         []string                                                      `json:"aliases,omitempty"`
+	InputSchema                     map[string]any                                                `json:"input_schema"`
+	OutputSchema                    map[string]any                                                `json:"output_schema"`
+	Invoke                          func(context.Context, map[string]any) (map[string]any, error) `json:"-"`
 }
 
 // Route declares the subset of a command's parameters available to programmatic
@@ -40,6 +47,7 @@ type Route struct {
 	Action   string
 	Effect   string
 	Operands string // required string properties in positional order
+	Tail     string // optional additional positional string values after Operands
 	Flags    string // property names matching flags, separated by spaces
 	Required string // required flag properties
 	Fixed    []string
@@ -51,6 +59,7 @@ type Runner func(context.Context, []string, io.Writer, io.Writer) int
 // Catalog walks the module's actual command tree. Operations with no linked
 // data contract are discoverable with their exact CLI route for human handoff.
 func Catalog(root *cobra.Command, run Runner, routes []Route) []Operation {
+	declarationErr := checkRoutes(root, routes)
 	specs := make(map[string][]Route)
 	for _, r := range routes {
 		specs[r.Path] = append(specs[r.Path], r)
@@ -74,6 +83,14 @@ func Catalog(root *cobra.Command, run Runner, routes []Route) []Operation {
 		}
 	}
 	walk(root, "")
+	if declarationErr != nil {
+		if len(ops) == 0 {
+			ops = []Operation{{}}
+		}
+		for i := range ops {
+			ops[i].declarationErr = declarationErr
+		}
+	}
 	return ops
 }
 
@@ -90,6 +107,7 @@ type binding struct {
 	fixed              []string
 	flags              []boundFlag
 	operands, required []string
+	tail               string
 	fields             map[string]any
 	changeAction, id   string
 }
@@ -109,11 +127,12 @@ func bind(cmd *cobra.Command, run Runner, r Route) Operation {
 		}
 	}
 	b.id = id
+	b.tail = r.Tail
 	if r.Effect == "read" && cmd.Flag("offline") != nil && b.changeAction == "" {
 		b.fixed = append(b.fixed, "--offline")
 	}
 	b.declare(cmd, r)
-	op := Operation{ID: id, Usage: cmd.UseLine(), Effect: r.Effect, Route: route, Aliases: slices.Clone(cmd.Aliases), Description: cmd.Short, OutputSchema: ResultSchema()}
+	op := Operation{binding: &b, ID: id, Usage: cmd.UseLine(), Effect: r.Effect, Route: route, Aliases: slices.Clone(cmd.Aliases), Description: cmd.Short, OutputSchema: ResultSchema()}
 	if r.Effect == "operator_cli" {
 		op.OutputSchema = HandoffSchema()
 	}
@@ -141,6 +160,9 @@ func (b *binding) declare(cmd *cobra.Command, r Route) {
 	b.required = append(slices.Clone(b.operands), strings.Fields(r.Required)...)
 	for _, name := range b.operands {
 		b.fields[name] = b.schema(name, "string", "")
+	}
+	if b.tail != "" {
+		b.fields[b.tail] = parameter("stringArray", "additional positional values")
 	}
 	names := strings.Fields(r.Flags)
 	if r.Effect != "operator_cli" {
@@ -181,12 +203,12 @@ func (b *binding) schema(name, kind, description string) map[string]any {
 func (b *binding) arguments(input map[string]any) ([]string, error) {
 	for k := range input {
 		if _, ok := b.fields[k]; !ok {
-			return nil, fmt.Errorf("unsupported parameter %q", k)
+			return nil, argumentIssue("", "unknown_field")
 		}
 	}
 	for _, k := range b.required {
 		if input[k] == nil {
-			return nil, fmt.Errorf("missing parameter %q", k)
+			return nil, argumentIssue(k, "required")
 		}
 	}
 	args := append(slices.Clone(b.command), "--json")
@@ -195,7 +217,7 @@ func (b *binding) arguments(input map[string]any) ([]string, error) {
 	case "verify", "show":
 		ref, ok := input["reference"].(string)
 		if !ok || !(attemptID.MatchString(ref) || digest.MatchString(ref)) {
-			return nil, errors.New("invalid reference")
+			return nil, argumentIssue("reference", "invalid_value")
 		}
 		args = append(args, "--"+b.changeAction+"="+ref)
 	case "plan":
@@ -212,20 +234,36 @@ func (b *binding) arguments(input map[string]any) ([]string, error) {
 		}
 		for _, value := range values {
 			if !b.accept(f.name, value) {
-				return nil, fmt.Errorf("invalid %s", f.name)
+				return nil, argumentIssue(f.name, "invalid_value")
 			}
 			args = append(args, "--"+f.name+"="+value)
 		}
 	}
+	return b.appendOperands(args, input)
+}
+
+func (b *binding) appendOperands(args []string, input map[string]any) ([]string, error) {
 	if len(b.operands) > 0 {
 		args = append(args, "--")
 	}
 	for _, name := range b.operands {
 		val, ok := input[name].(string)
 		if !ok || !b.accept(name, val) || strings.HasPrefix(val, "-") {
-			return nil, fmt.Errorf("invalid %s", name)
+			return nil, argumentIssue(name, "invalid_value")
 		}
 		args = append(args, val)
+	}
+	if b.tail != "" && input[b.tail] != nil {
+		vals, err := flagValues(b.tail, "stringArray", input[b.tail])
+		if err != nil {
+			return nil, err
+		}
+		for _, s := range vals {
+			if strings.HasPrefix(s, "-") {
+				return nil, argumentIssue(b.tail, "invalid_value")
+			}
+		}
+		args = append(args, vals...)
 	}
 	return args, nil
 }
@@ -248,7 +286,7 @@ func parameter(typ, description string) map[string]any {
 	switch typ {
 	case "bool":
 		s["type"] = "boolean"
-	case "int", "uint", "int64":
+	case "int", "uint", "int32", "uint32", "int64", "uint64":
 		s["type"] = "integer"
 	case "stringSlice", "stringArray":
 		s["type"] = "array"
@@ -264,13 +302,13 @@ func validString(value string) bool {
 }
 
 func flagValues(name, typ string, value any) ([]string, error) {
-	invalid := fmt.Errorf("invalid parameter %q", name)
+	invalid := argumentIssue(name, "invalid_value")
 	switch typ {
 	case "bool":
 		if v, ok := value.(bool); ok {
 			return []string{strconv.FormatBool(v)}, nil
 		}
-	case "int", "uint", "int64":
+	case "int", "uint", "int32", "uint32", "int64", "uint64":
 		s, ok := integer(value)
 		if ok {
 			return []string{s}, nil

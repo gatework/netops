@@ -240,6 +240,9 @@ func ReadYAML(ctx context.Context, path string, missingOK bool, v any) (found bo
 // The file is explicit, or ".env" beside the configuration when it exists.
 // It must not be accessible to group or others.
 func LoadEnv(ctx context.Context, explicit, configPath string, process map[string]string) (map[string]string, error) {
+	if env, ok := ctx.Value(credentialSourceKey{}).(map[string]string); ok {
+		return maps.Clone(env), nil
+	}
 	path := explicit
 	if path == "" && configPath != "" {
 		path = filepath.Join(filepath.Dir(configPath), ".env")
