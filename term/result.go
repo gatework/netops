@@ -95,7 +95,8 @@ func (o *CommandOutput) Finish(code *int) {
 	}
 }
 
-func (o *CommandOutput) begin(d Document) error {
+// WriteDocument starts a structured result. Finish completes it with the final exit status.
+func (o *CommandOutput) WriteDocument(d Document) error {
 	if o.pending {
 		return errors.New("term: multiple result documents in one command")
 	}

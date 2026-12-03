@@ -3,6 +3,8 @@ package cli
 import (
 	"io"
 	"sync"
+
+	"github.com/gatework/netops/term"
 )
 
 // OutputWriter remembers the first output failure, including a short write.
@@ -38,6 +40,20 @@ func (w *OutputWriter) Write(p []byte) (int, error) {
 	}
 	w.err = err
 	return n, err
+}
+
+// WriteDocument preserves final-outcome reporting when Cobra wraps stdout.
+func (w *OutputWriter) WriteDocument(d term.Document) error {
+	if out, ok := w.out.(term.DocumentWriter); ok {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		if w.err == nil {
+			w.err = out.WriteDocument(d)
+		}
+		return w.err
+	}
+	// A plain destination still receives the same short-write checks as text.
+	return term.WriteJSON(struct{ io.Writer }{w}, d)
 }
 
 // Err returns the first failure observed by Write.

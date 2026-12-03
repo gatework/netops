@@ -289,11 +289,16 @@ type Document struct {
 	Result    any `json:"result"`
 }
 
+// DocumentWriter preserves structured results through command output wrappers.
+type DocumentWriter interface {
+	WriteDocument(d Document) error
+}
+
 // WriteJSON writes v as indented JSON without HTML escaping.
 func WriteJSON(w io.Writer, v any) error {
 	if d, ok := v.(Document); ok {
-		if tracked, ok := w.(*CommandOutput); ok {
-			return tracked.begin(d)
+		if tracked, ok := w.(DocumentWriter); ok {
+			return tracked.WriteDocument(d)
 		}
 		// Standalone emitters have not supplied an execution outcome.
 		return encodeJSON(w, struct {

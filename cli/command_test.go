@@ -13,6 +13,7 @@ import (
 
 	"github.com/gatework/netops/cli"
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/term"
 )
 
 func TestCommandErrorsPreserveTheirCause(t *testing.T) {
@@ -132,5 +133,24 @@ func TestDeviceFlagsArePairedAndValidatedBeforeRun(t *testing.T) {
 		if tc.fail && (err == nil || !strings.Contains(err.Error(), "--exclude")) || !tc.fail && err != nil || called == tc.fail {
 			t.Fatalf("%v: called %v, error %v", tc.args, called, err)
 		}
+	}
+}
+
+func TestExecutePreservesFinalResultStatus(t *testing.T) {
+	var buf bytes.Buffer
+	output := term.NewCommandOutput(&buf)
+	root := &cobra.Command{Use: "probe", RunE: func(cmd *cobra.Command, _ []string) error {
+		return cli.WriteCommandResult(cmd, []string{}, nil)
+	}}
+	root.SetOut(output)
+	root.SetArgs([]string{})
+	if _, err := cli.Execute(t.Context(), root); err != nil {
+		t.Fatal(err)
+	}
+	code := term.ExitError
+	output.Finish(&code)
+	var doc struct{ Status string }
+	if err := json.Unmarshal(buf.Bytes(), &doc); err != nil || doc.Status != term.OutcomeStatus(code) {
+		t.Fatalf("status %q, decode %v", doc.Status, err)
 	}
 }
