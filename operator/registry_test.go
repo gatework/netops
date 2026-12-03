@@ -21,10 +21,11 @@ func TestCheckedRoutesAndTypedCalls(t *testing.T) {
 	}
 	input := map[string]any{"type": "object", "additionalProperties": false}
 	type row struct {
-		Device string `json:"device"`
+		Device    string            `json:"device"`
+		Overrides map[string]string `json:"overrides"`
 	}
 	op := operator.Operation{ID: "tool.check", Effect: "plan+verify", InputSchema: input, OutputSchema: operator.ResultSchemaFor[row]()}
-	var value any = row{"ac1"}
+	var value any = row{Device: "ac1"}
 	op.Invoke = func(context.Context, map[string]any) (map[string]any, error) {
 		return map[string]any{"schema": "tool.check.v1", "status": "ok", "result": value, "issues": []any{}, "evidence": []any{}, "next_actions": []any{}}, nil
 	}
@@ -46,6 +47,10 @@ func TestCheckedRoutesAndTypedCalls(t *testing.T) {
 	value = map[string]any{"different": true}
 	if _, err := registry.Call(t.Context(), op.ID, nil, both); !errors.Is(err, operator.ErrResult) {
 		t.Fatal(err)
+	}
+	value = map[string]any{"device": "ac1", "overrides": map[string]any{"port": 1}}
+	if _, err := registry.Call(t.Context(), op.ID, nil, both); !errors.Is(err, operator.ErrResult) {
+		t.Fatal("accepted a non-string override", err)
 	}
 	if _, err := operator.NewRegistry([]operator.Operation{op, op}); err == nil {
 		t.Fatal("duplicate accepted")

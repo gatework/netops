@@ -33,6 +33,7 @@ func ResultSchemaFor[T any]() map[string]any {
 	if err != nil {
 		panic(err)
 	}
+	allowNilMaps(schema)
 	doc, err := json.Marshal(schema)
 	if err != nil {
 		panic(err)
@@ -42,6 +43,32 @@ func ResultSchemaFor[T any]() map[string]any {
 		panic(err)
 	}
 	return WithResultSchema(shape)
+}
+
+// encoding/json emits null for a nil map. The inferred schema distinguishes
+// maps by their value schema; structs have additionalProperties set to false.
+func allowNilMaps(s *jsonschema.Schema) {
+	if s == nil {
+		return
+	}
+	if values := s.AdditionalProperties; values != nil && values.Not == nil {
+		if s.Type == "object" {
+			s.Type = ""
+			s.Types = []string{"object", "null"}
+		}
+		allowNilMaps(values)
+	}
+	for _, group := range []map[string]*jsonschema.Schema{s.Properties, s.Defs, s.Definitions} {
+		for _, child := range group {
+			allowNilMaps(child)
+		}
+	}
+	for _, group := range [][]*jsonschema.Schema{s.AllOf, s.AnyOf, s.OneOf, s.PrefixItems} {
+		for _, child := range group {
+			allowNilMaps(child)
+		}
+	}
+	allowNilMaps(s.Items)
 }
 
 // Standard text-encoded values are strings even when the Go representation
