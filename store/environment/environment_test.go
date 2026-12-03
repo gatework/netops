@@ -103,6 +103,12 @@ func TestEvidenceAndPublication(t *testing.T) {
 			kind = "private_backup"
 		}
 		checkReceipt(dst, "", kind, privateCopy)
+		// Header bytes 18 and 19 must both advertise rollback journals. An
+		// ordinary SQLite read-only open cannot create a WAL or SHM sidecar.
+		data, err := os.ReadFile(dst)
+		if err != nil || len(data) < 20 || data[18] != 1 || data[19] != 1 {
+			t.Fatalf("export requires a WAL sidecar: %v", err)
+		}
 		assertCounts(dst, expected)
 		if !privateCopy {
 			b, err := os.ReadFile(dst)

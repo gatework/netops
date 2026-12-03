@@ -86,7 +86,7 @@ func WriteExport(ctx context.Context, path, destination, observationID string, p
 }
 
 func exportDatabase(ctx context.Context, path, tmp string, private bool) error {
-	return withSource(ctx, path, func(db *sql.DB) error {
+	err := withSource(ctx, path, func(db *sql.DB) error {
 		if err := checkVersion(ctx, db); err != nil {
 			return err
 		}
@@ -95,6 +95,21 @@ func exportDatabase(ctx context.Context, path, tmp string, private bool) error {
 		}
 		return publicCopy(ctx, db, tmp)
 	})
+	if err != nil {
+		return err
+	}
+	// A distributed snapshot must open on a read-only filesystem without
+	// WAL sidecars. Change only the closed staging copy before hashing it.
+	db, err := sql.Open("sqlite", fileURI(tmp)+"?mode=rw")
+	if err != nil {
+		return fmt.Errorf("environment: open export copy: %w", err)
+	}
+	var mode string
+	err = db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode)
+	if err == nil && mode != "delete" {
+		err = errors.New("environment: export still requires a journal")
+	}
+	return errors.Join(err, db.Close())
 }
 
 // BackupDatabase copies a private SQLite database, including committed WAL pages,

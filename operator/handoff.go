@@ -3,7 +3,7 @@ package operator
 import (
 	"fmt"
 	"maps"
-	"regexp"
+
 	"slices"
 	"strconv"
 	"strings"
@@ -22,7 +22,7 @@ func HandoffWithArguments(op Operation, args map[string]any) map[string]any {
 		if marker, _ := field["x-gatework-cli-placeholder"].(string); marker != "" {
 			if value, ok := args[key].(string); ok {
 				replacements[marker] = value
-				usage = append(usage, marker, shellWord(value))
+				usage = append(usage, marker, term.ShellCommand([]string{value}))
 			}
 		}
 		if name, _ := field["x-gatework-cli-flag"].(string); name != "" {
@@ -45,6 +45,11 @@ func HandoffWithArguments(op Operation, args map[string]any) map[string]any {
 	for j, word := range route {
 		// The bound environment is literal even if its name matches a placeholder.
 		if j > 0 && op.Route[j-1] == "--environment" {
+			if _, collision := replacements[word]; collision {
+				// A custom usage may include this environment alongside other placeholders.
+				literal := "--environment " + word
+				usage = append([]string{literal, literal}, usage...)
+			}
 			continue
 		}
 		if value, ok := replacements[word]; ok {
@@ -96,13 +101,4 @@ func flagValue(v any) string {
 		return strconv.FormatFloat(n, 'f', -1, 64)
 	}
 	return fmt.Sprint(v)
-}
-
-var plainWord = regexp.MustCompile(`^[a-zA-Z0-9_@%+=:,./-]+$`)
-
-func shellWord(value string) string {
-	if plainWord.MatchString(value) {
-		return value
-	}
-	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
