@@ -114,6 +114,9 @@ func bind(cmd *cobra.Command, run Runner, r Route) Operation {
 	}
 	b.declare(cmd, r)
 	op := Operation{ID: id, Usage: cmd.UseLine(), Effect: r.Effect, Route: route, Aliases: slices.Clone(cmd.Aliases), Description: cmd.Short, OutputSchema: ResultSchema()}
+	if r.Effect == "operator_cli" {
+		op.OutputSchema = HandoffSchema()
+	}
 	op.InputSchema = map[string]any{"type": "object", "properties": b.fields, "additionalProperties": false}
 	if len(b.required) > 0 {
 		op.InputSchema["required"] = slices.Clone(b.required)
@@ -123,7 +126,7 @@ func bind(cmd *cobra.Command, run Runner, r Route) Operation {
 			return nil, err
 		}
 		if r.Effect == "operator_cli" {
-			return Handoff(op), nil
+			return HandoffWithArguments(op, input), nil
 		}
 		args, err := b.arguments(input)
 		if err != nil {
@@ -250,6 +253,7 @@ func parameter(typ, description string) map[string]any {
 	case "stringSlice", "stringArray":
 		s["type"] = "array"
 		s["items"] = map[string]any{"type": "string"}
+		s["minItems"] = 1
 		s["maxItems"] = 256
 	}
 	return s

@@ -51,6 +51,18 @@ func TestSpec_Next(t *testing.T) {
 	}
 }
 
+func TestEvery(t *testing.T) {
+	t.Parallel()
+	base := time.Unix(0, 0)
+	s, err := job.Every(30 * time.Second)
+	if err != nil || !s.Next(base).Equal(base.Add(30*time.Second)) {
+		t.Fatalf("30-second sampling schedule: %v, %v", s, err)
+	}
+	if _, err := job.Every(time.Millisecond); !errors.Is(err, job.ErrInvalid) {
+		t.Fatalf("sub-second interval: %v", err)
+	}
+}
+
 type memHistory struct {
 	mu   sync.Mutex
 	runs []job.Run

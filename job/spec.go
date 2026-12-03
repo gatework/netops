@@ -24,6 +24,15 @@ type cron struct {
 	domAny, dowAny                bool
 }
 
+// Every schedules a job at a fixed interval with the scheduler's one-second
+// resolution. Callers can enforce the sampling minimum of their device.
+func Every(interval time.Duration) (Spec, error) {
+	if interval < time.Second {
+		return Spec{}, fmt.Errorf("%w: interval must be at least 1s", ErrInvalid)
+	}
+	return Spec{text: "@every " + interval.String(), every: interval}, nil
+}
+
 // ParseSpec parses expr in loc (nil means UTC).
 func ParseSpec(expr string, loc *time.Location) (Spec, error) {
 	if loc == nil {

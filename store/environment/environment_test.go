@@ -226,6 +226,18 @@ func TestAttestedReplayKeepsRepeatedCommands(t *testing.T) {
 	if err != nil || len(members) != 1 || members[0].Device.Site != "hq" {
 		t.Fatalf("latest replay: %+v, %v", members, err)
 	}
+	scope, err := device.ParseSelector("site=retired")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pinned, err := environment.CollectionMembers(ctx, path, "swtele", older.ID, scope)
+	if err != nil || len(pinned) != 1 || pinned[0].Device.Site != "retired" {
+		t.Fatalf("pinned identity changed: %+v %v", pinned, err)
+	}
+	if _, err := environment.CollectionMembers(ctx, path, "fabric", older.ID, scope); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("foreign collection: %v", err)
+	}
+
 }
 
 func TestReadersSeeOnlyCommittedCollections(t *testing.T) {

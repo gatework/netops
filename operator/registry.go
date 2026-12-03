@@ -1,0 +1,137 @@
+package operator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"slices"
+	"strings"
+
+	"github.com/google/jsonschema-go/jsonschema"
+)
+
+var operationID = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$`)
+
+// Registry indexes one entry point's public operations and validates their wire contracts.
+type Registry struct {
+	ops           []Operation
+	byID          map[string]int
+	input, output map[string]*jsonschema.Resolved
+}
+
+// NewRegistry binds schemas and rejects duplicate IDs, invalid declarations and wire-name collisions.
+func NewRegistry(ops []Operation) (*Registry, error) {
+	r := &Registry{ops: slices.Clone(ops), byID: make(map[string]int, len(ops)), input: map[string]*jsonschema.Resolved{}, output: map[string]*jsonschema.Resolved{}}
+	names := map[string]bool{}
+	for i, op := range r.ops {
+		name := strings.ReplaceAll(op.ID, ".", "_")
+		if !operationID.MatchString(op.ID) || len(name) > 128 || names[name] {
+			return nil, fmt.Errorf("operator: invalid or duplicate operation %q", op.ID)
+		}
+		names[name] = true
+		if _, err := (Grants{}).Permits(op.Effect); err != nil {
+			return nil, fmt.Errorf("%s: %w", op.ID, err)
+		}
+		if op.Effect == "operator_cli" {
+			if len(op.Route) == 0 {
+				return nil, fmt.Errorf("%s: missing operator CLI route", op.ID)
+			}
+		} else if op.Invoke == nil {
+			return nil, fmt.Errorf("%s: missing handler", op.ID)
+		}
+		if extra, ok := op.InputSchema["additionalProperties"].(bool); !ok || extra {
+			return nil, fmt.Errorf("%s: input must reject undeclared properties", op.ID)
+		}
+		in, err := resolve(op.InputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("%s input: %w", op.ID, err)
+		}
+		out, err := resolve(op.OutputSchema)
+		if err != nil {
+			return nil, fmt.Errorf("%s output: %w", op.ID, err)
+		}
+		r.byID[op.ID], r.input[op.ID], r.output[op.ID] = i, in, out
+	}
+	return r, nil
+}
+
+func resolve(fields map[string]any) (*jsonschema.Resolved, error) {
+	if fields["type"] != "object" {
+		return nil, errors.New("expected object schema")
+	}
+	b, err := json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(b, &schema); err != nil {
+		return nil, err
+	}
+	return schema.Resolve(nil)
+}
+
+// Operations returns this entry point's descriptors in registration order.
+func (r *Registry) Operations() []Operation { return slices.Clone(r.ops) }
+
+// Lookup returns a descriptor by its exact public operation ID.
+func (r *Registry) Lookup(id string) (Operation, bool) {
+	i, ok := r.byID[id]
+	if !ok {
+		return Operation{}, false
+	}
+	return r.ops[i], true
+}
+
+// These errors identify the failed stage without disclosing provider data.
+var (
+	ErrNotFound  = errors.New("operator: unknown operation")
+	ErrDenied    = errors.New("operator: permission denied")
+	ErrArguments = errors.New("operator: invalid arguments")
+	ErrResult    = errors.New("operator: invalid result")
+)
+
+// Call applies grants, validates input, and validates the exact JSON result.
+// Operator-only actions always return the reviewed handoff without running provider code.
+func (r *Registry) Call(ctx context.Context, id string, args map[string]any, grants Grants) (map[string]any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	op, ok := r.Lookup(id)
+	if !ok {
+		return nil, ErrNotFound
+	}
+	allowed, err := grants.Permits(op.Effect)
+	if err != nil || !allowed {
+		return nil, ErrDenied
+	}
+	if args == nil {
+		args = map[string]any{}
+	}
+	if !wireValid(r.input[id], args) {
+		return nil, ErrArguments
+	}
+	var result map[string]any
+	if op.Effect == "operator_cli" {
+		result = HandoffWithArguments(op, args)
+	} else {
+		result, err = op.Invoke(ctx, args)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if result == nil || !wireValid(r.output[id], result) {
+		return nil, ErrResult
+	}
+	return result, nil
+}
+
+func wireValid(schema *jsonschema.Resolved, value map[string]any) bool {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return false
+	}
+	var document map[string]any
+	return json.Unmarshal(b, &document) == nil && document != nil && schema.Validate(document) == nil
+}

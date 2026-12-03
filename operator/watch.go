@@ -21,14 +21,15 @@ func WatchSession(ops []Operation) ([]Operation, func()) {
 	for i, op := range ops {
 		if op.Effect == "watch" && op.Invoke != nil {
 			run := op.Invoke
+			ops[i].OutputSchema = ResultSchemaFor[watchRun]()
 			ops[i].Invoke = func(ctx context.Context, input map[string]any) (map[string]any, error) {
 				return w.start(ctx, op.ID, input, run)
 			}
 		}
 	}
 	for _, action := range []string{"status", "cancel"} {
-		op := Operation{ID: "netops.watch." + action, Effect: "read", Description: "按任务 ID 查看本地监听状态与已完成轮数", Route: []string{"netops", "watch", action},
-			InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "additionalProperties": false, "properties": map[string]any{"id": map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}}}, OutputSchema: ResultSchema()}
+		op := Operation{ID: "netops.watch." + action, Effect: "read", Description: "按任务 ID 查看本地监听状态与已完成轮数",
+			InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "additionalProperties": false, "properties": map[string]any{"id": map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}}}, OutputSchema: ResultSchemaFor[watchRun]()}
 		if action == "cancel" {
 			op.Effect = "cancel"
 			op.Description = "请求停止该客户端启动的监听任务"
