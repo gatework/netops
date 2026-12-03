@@ -52,3 +52,25 @@ func TestNextActionReplaysOnlyDeclaredScope(t *testing.T) {
 		t.Fatal("ignored nonexistent declared flag")
 	}
 }
+
+func TestCustomHandoffKeepsBoundEnvironmentAndQuotesInput(t *testing.T) {
+	op := operator.Operation{
+		ID: "probe.import", Effect: "operator_cli", Route: []string{"probe", "import", "--environment", "FILE", "--", "FILE"},
+		Usage:       "probe import --environment FILE [--preview] -- FILE",
+		InputSchema: map[string]any{"properties": map[string]any{"file": map[string]any{"type": "string", "x-gatework-cli-placeholder": "FILE"}}},
+	}
+	value := "operator's\nfile"
+	doc := operator.HandoffWithArguments(op, map[string]any{"file": value})
+	result, ok := doc["result"].(map[string]any)
+	if !ok {
+		t.Fatal(doc)
+	}
+	want := []string{"probe", "import", "--environment", "FILE", "--", value}
+	if !reflect.DeepEqual(result["cli"], want) {
+		t.Fatal(result["cli"])
+	}
+	usage, _ := result["usage"].(string)
+	if !strings.Contains(usage, "--environment FILE") || strings.Contains(usage, "\n") || !strings.Contains(usage, "[--preview]") {
+		t.Fatalf("unexpected usage %q", usage)
+	}
+}
