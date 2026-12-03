@@ -111,7 +111,8 @@ func wireTypes(root reflect.Type) map[reflect.Type]*jsonschema.Schema {
 // HandoffSchema describes the argv and display usage returned to a human.
 func HandoffSchema() map[string]any {
 	return ResultSchemaFor[struct {
-		CLI   []string `json:"cli"`
-		Usage string   `json:"usage"`
+		CLI     []string `json:"cli"`
+		Usage   string   `json:"usage"`
+		Missing []string `json:"missing_inputs,omitempty"`
 	}]()
 }

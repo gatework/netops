@@ -26,6 +26,9 @@ func NewRegistry(ops []Operation) (*Registry, error) {
 	r := &Registry{ops: slices.Clone(ops), byID: make(map[string]int, len(ops)), input: map[string]*jsonschema.Resolved{}, output: map[string]*jsonschema.Resolved{}}
 	names := map[string]bool{}
 	for i, op := range r.ops {
+		if op.declarationErr != nil {
+			return nil, op.declarationErr
+		}
 		name := strings.ReplaceAll(op.ID, ".", "_")
 		if !operationID.MatchString(op.ID) || len(name) > 128 || names[name] {
 			return nil, fmt.Errorf("operator: invalid or duplicate operation %q", op.ID)
@@ -109,8 +112,8 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if args == nil {
 		args = map[string]any{}
 	}
-	if !wireValid(r.input[id], args) {
-		return nil, ErrArguments
+	if err := r.ValidateArguments(id, args); err != nil {
+		return nil, err
 	}
 	var result map[string]any
 	if op.Effect == "operator_cli" {
@@ -121,10 +124,22 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err != nil {
 		return nil, err
 	}
-	if result == nil || !wireValid(r.output[id], result) {
-		return nil, ErrResult
+	if err := r.ValidateResult(id, result); err != nil {
+		return nil, err
 	}
 	return result, nil
+}
+
+// ValidateResult checks the document after a transport prepares a scoped projection.
+func (r *Registry) ValidateResult(id string, doc map[string]any) error {
+	schema, ok := r.output[id]
+	if !ok {
+		return ErrNotFound
+	}
+	if doc == nil || !wireValid(schema, doc) {
+		return ErrResult
+	}
+	return nil
 }
 
 func wireValid(schema *jsonschema.Resolved, value map[string]any) bool {

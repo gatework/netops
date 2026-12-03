@@ -3,8 +3,10 @@ package environment_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -66,6 +68,29 @@ func TestEvidenceAndPublication(t *testing.T) {
 		}
 	}
 	assertCounts(path, 1)
+	checkReceipt := func(file, id, kind string, private bool) {
+		t.Helper()
+		receipt, err := environment.WriteExport(ctx, path, file, id, private)
+		if err != nil {
+			t.Fatal(err)
+		}
+		contents, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := id
+		if source == "" {
+			source = "campus"
+		}
+		want := environment.ExportReceipt{Kind: kind, Environment: "campus", Source: source, File: file, Bytes: int64(len(contents)), SHA256: fmt.Sprintf("%x", sha256.Sum256(contents))}
+		if receipt != want {
+			t.Fatalf("receipt %+v, want %+v", receipt, want)
+		}
+		empty, err := environment.WriteExport(ctx, path, file, id, private)
+		if !errors.Is(err, os.ErrExist) || empty != (environment.ExportReceipt{}) {
+			t.Fatalf("repeated publication: %+v %v", empty, err)
+		}
+	}
 	for _, privateCopy := range []bool{false, true} {
 		dst := filepath.Join(root, "export-public.sqlite")
 		expected := 0
@@ -73,9 +98,11 @@ func TestEvidenceAndPublication(t *testing.T) {
 			dst = filepath.Join(root, "export-private.sqlite")
 			expected = 1
 		}
-		if err := environment.Export(ctx, path, dst, privateCopy); err != nil {
-			t.Fatal(err)
+		kind := "public_sqlite"
+		if privateCopy {
+			kind = "private_backup"
 		}
+		checkReceipt(dst, "", kind, privateCopy)
 		assertCounts(dst, expected)
 		if !privateCopy {
 			b, err := os.ReadFile(dst)
@@ -86,9 +113,7 @@ func TestEvidenceAndPublication(t *testing.T) {
 	}
 	id := environment.ObservationID("a", cache.DeviceKey(d, ""), 0)
 	txt := filepath.Join(root, "capture.txt")
-	if err := environment.ExportText(ctx, path, id, txt); err != nil {
-		t.Fatal(err)
-	}
+	checkReceipt(txt, id, "observation_text", false)
 	b, err := os.ReadFile(txt)
 	if err != nil || string(b) != private {
 		t.Fatalf("wrong bytes: %v", err)

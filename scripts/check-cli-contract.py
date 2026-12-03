@@ -17,11 +17,16 @@ CHANGE_TOOLS = {"baseline", "fabric", "firemon", "netops"}
 def check(binary, home):
     env = {"HOME": home, "PATH": os.defpath, "TERM": "dumb", "NO_COLOR": "1"}
 
-    def run(*args, code=0):
+    def run(*args, code=0, failure_schema=None):
         p = subprocess.run([str(binary), *args], stdin=subprocess.DEVNULL, capture_output=True,
                            cwd=home, env=env, encoding="utf-8", timeout=10)
-        if p.returncode != code or (code == 0 and p.stderr) or (code == 2 and p.stdout):
+        if p.returncode != code or (code == 0 and p.stderr) or (code == 2 and failure_schema is None and p.stdout):
             raise ValueError(f"{binary.name} {' '.join(args)}: exit {p.returncode}, stderr {p.stderr[:240]!r}")
+        if failure_schema:
+            doc = json.loads(p.stdout)
+            issues = doc.get("issues") or []
+            if doc.get("schema") != failure_schema or not issues or issues[0].get("code") != "invalid_arguments" or issues[0].get("exit_code") != code:
+                raise ValueError(f"{binary.name}: missing structured argument error for {failure_schema}")
         return p.stdout
 
     help_text = run("--help")
@@ -120,7 +125,7 @@ def check(binary, home):
         data = json.loads(run("settings", "show", *flags))
         if data.get("schema") != f"{name}.settings.show.v1" or not data.get("generated") or "result" not in data:
             raise ValueError(f"{name}: invalid settings result")
-    run("settings", "show", "--format", "text", "--json", code=2)
+    run("settings", "show", "--format", "text", "--json", code=2, failure_schema=f"{name}.settings.show.v1")
     run("settings", "show", "--not-an-option", code=2)
     run("cache", "unknown-subcommand", "--help", code=2)
     run("help", "unknown-subcommand", code=2)

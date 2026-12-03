@@ -58,6 +58,9 @@ type CommandOutput struct {
 	pending   bool
 	freshness any
 	reported  string
+	schema    string
+	issue     Issue
+	wrote     bool
 }
 
 // NewCommandOutput wraps stdout for one invocation.
@@ -70,12 +73,20 @@ func (o *CommandOutput) Write(p []byte) (int, error) {
 	if o.dst == nil {
 		return 0, io.ErrClosedPipe
 	}
-	return o.dst.Write(p)
+	n, err := o.dst.Write(p)
+	o.wrote = o.wrote || n > 0
+	return n, err
 }
 
 // Finish writes the operation outcome. An output failure also fails the command.
 func (o *CommandOutput) Finish(code *int) {
 	if !o.pending {
+		if *code != ExitOK && o.schema != "" && !o.wrote && o.dst != nil {
+			if err := o.writeFailure(*code); err != nil {
+				*code = ExitError
+			}
+			o.wrote = true
+		}
 		return
 	}
 	o.pending = false
@@ -84,7 +95,11 @@ func (o *CommandOutput) Finish(code *int) {
 	if *code == ExitOK && o.reported != "" {
 		status = o.reported
 	}
-	err := encodeJSON(&footer, documentOutcome(status, *code, o.freshness))
+	outcome := documentOutcome(status, *code, o.freshness)
+	if o.issue.Code != "" && *code != ExitOK {
+		outcome.Issues = []map[string]any{o.failureIssue(*code)}
+	}
+	err := encodeJSON(&footer, outcome)
 	if err == nil {
 		b := footer.Bytes()
 		b[0] = ','

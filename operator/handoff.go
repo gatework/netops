@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gatework/netops/term"
 )
 
 // HandoffWithArguments builds the CLI argument vector from declared flags and placeholders. No
@@ -32,7 +34,14 @@ func HandoffWithArguments(op Operation, args map[string]any) map[string]any {
 	if i < 0 {
 		i = len(route)
 	}
-	renderUsage := len(flags) > 0 || (len(replacements) > 0 && op.Usage == strings.Join(op.Route, " "))
+	tail, missing := op.handoffTail(args)
+	for _, key := range slices.Sorted(maps.Keys(properties)) {
+		field, _ := properties[key].(map[string]any)
+		if marker, _ := field["x-gatework-cli-placeholder"].(string); marker != "" && slices.Contains(op.Route, marker) && args[key] == nil {
+			missing = append(missing, key)
+		}
+	}
+	renderUsage := len(tail) > 0 || len(flags) > 0 || (len(replacements) > 0 && op.Usage == strings.Join(op.Route, " "))
 	for j, word := range route {
 		// The bound environment is literal even if its name matches a placeholder.
 		if j > 0 && op.Route[j-1] == "--environment" {
@@ -43,19 +52,30 @@ func HandoffWithArguments(op Operation, args map[string]any) map[string]any {
 		}
 	}
 	op.Route = slices.Insert(route, i, flags...)
+	if len(tail) > 0 {
+		op.Route = append(op.Route, "--")
+		op.Route = append(op.Route, tail...)
+	}
 	if !renderUsage {
 		op.Usage = strings.NewReplacer(usage...).Replace(op.Usage)
 	} else {
-		words := make([]string, len(op.Route))
-		for j, word := range op.Route {
-			words[j] = shellWord(word)
-		}
-		op.Usage = strings.Join(words, " ")
+		op.Usage = term.ShellCommand(op.Route)
 	}
-	return Handoff(op)
+	doc := Handoff(op)
+	if len(missing) > 0 {
+		value, _ := doc["result"].(map[string]any)
+		value["missing_inputs"] = missing
+	}
+	return doc
 }
 
 func appendFlags(flags []string, name string, value any) []string {
+	if values, ok := value.([]int64); ok {
+		for _, item := range values {
+			flags = append(flags, "--"+name+"="+strconv.FormatInt(item, 10))
+		}
+		return flags
+	}
 	if values, ok := value.([]string); ok {
 		for _, item := range values {
 			flags = append(flags, "--"+name+"="+item)

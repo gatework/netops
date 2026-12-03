@@ -20,6 +20,14 @@ func TestSanitize(t *testing.T) {
 	}
 }
 
+func TestShellCommandPreservesArgumentBoundaries(t *testing.T) {
+	got := term.ShellCommand([]string{"wireless", "--select=site=north hall", "operator's room", ""})
+	want := `wireless '--select=site=north hall' 'operator'"'"'s room' ''`
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestTableOwnsLineBreaks(t *testing.T) {
 	t.Parallel()
 	labels := []string{"设备", "状态\n详情"}
