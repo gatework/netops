@@ -3,7 +3,6 @@ package term
 import (
 	"bufio"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -292,13 +291,17 @@ type Document struct {
 
 // WriteJSON writes v as indented JSON without HTML escaping.
 func WriteJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
-		return fmt.Errorf("term: %w", err)
+	if d, ok := v.(Document); ok {
+		if tracked, ok := w.(*CommandOutput); ok {
+			return tracked.begin(d)
+		}
+		// Standalone emitters have not supplied an execution outcome.
+		return encodeJSON(w, struct {
+			Document
+			outcome
+		}{d, documentOutcome("unreported", -1, d.Freshness)})
 	}
-	return nil
+	return encodeJSON(w, v)
 }
 
 // Messages maps stable codes (failure codes, governance reasons, rule

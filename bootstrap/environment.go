@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"time"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // Environment describes the common sources and connection settings for one network.
@@ -51,10 +53,45 @@ func (e Env) selectEnvironment(explicit, configured string) (name, source string
 	}
 }
 
+// SuiteProfile resolves the selected environment from the shared configuration.
+func (e Env) SuiteProfile(ctx context.Context, explicit, configured string) (string, string, *Environment, error) {
+	var conf struct {
+		Default      string               `yaml:"environment"`
+		Environments map[string]yaml.Node `yaml:"environments"`
+	}
+	dir := e.ConfigDir()
+	if dir != "" {
+		body, _, err := ReadFile(ctx, filepath.Join(dir, "netops.yml"), true)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if err := yaml.Unmarshal(body, &conf); err != nil {
+			return "", "", nil, fmt.Errorf("%w: invalid netops.yml", ErrConfig)
+		}
+	}
+	name, source := e.selectEnvironment(explicit, cmp.Or(configured, conf.Default))
+	if !environmentName.MatchString(name) {
+		return "", "", nil, fmt.Errorf("%w: invalid environment", ErrConfig)
+	}
+	node, ok := conf.Environments[name]
+	if !ok {
+		return name, source, nil, nil
+	}
+	body, err := yaml.Marshal(node)
+	if err != nil {
+		return "", "", nil, err
+	}
+	p, err := e.decodeEnvironment(body, name, source, filepath.Join(dir, "netops.yml"))
+	return name, source, p, err
+}
+
 // ReadEnvironment resolves a named network without opening its cache or credentials.
 // A nil result means there is no configured default environment.
 func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (*Environment, error) {
-	name, source := e.selectEnvironment(explicit, configured)
+	name, source, suite, err := e.SuiteProfile(ctx, explicit, configured)
+	if err != nil || suite != nil {
+		return suite, err
+	}
 	if !environmentName.MatchString(name) {
 		return nil, fmt.Errorf("%w: invalid environment name %q", ErrConfig, name)
 	}
@@ -74,6 +111,11 @@ func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (
 	if !found {
 		return nil, nil //nolint:nilnil // An absent optional default leaves the tool in standalone mode.
 	}
+	return e.decodeEnvironment(body, name, source, path)
+}
+
+func (e Env) decodeEnvironment(body []byte, name, source, path string) (*Environment, error) {
+	dir := filepath.Dir(path)
 	dataDir := e.EnvironmentDir(name)
 	if dataDir == "" {
 		return nil, fmt.Errorf("%w: environment requires a data directory", ErrConfig)
@@ -91,4 +133,12 @@ func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (
 	profile.EnvFile = ResolvePath(profile.EnvFile, dir, e.Home)
 	profile.SSH.KnownHosts = ResolvePath(profile.SSH.KnownHosts, dir, e.Home)
 	return &profile, nil
+}
+
+// EnvironmentName returns the selected namespace, including standalone mode.
+func (e Env) EnvironmentName(profile *Environment) string {
+	if profile != nil && profile.Name != "" {
+		return profile.Name
+	}
+	return cmp.Or(e.Environ["GATEWORK_ENVIRONMENT"], "default")
 }

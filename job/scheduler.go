@@ -140,6 +140,9 @@ func (s *Scheduler) RunNow(ctx context.Context, j Job) Run {
 			}
 		}
 	}
+	if observer, ok := ctx.Value(observerKey{}).(func(Run)); ok && observer != nil {
+		observer(r)
+	}
 	return r
 }
 

@@ -1,0 +1,220 @@
+package environment
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"modernc.org/sqlite"
+
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/store/disk"
+)
+
+// Export copies the committed database to a new file. Public copies are
+// populated only from the explicitly enumerated versioned projections.
+func Export(ctx context.Context, path, destination string, private bool) error {
+	return newFile(ctx, destination, func(tmp string) error {
+		return withSource(ctx, path, func(db *sql.DB) error {
+			if err := checkVersion(ctx, db); err != nil {
+				return err
+			}
+			if private {
+				return onlineBackup(ctx, db, tmp)
+			}
+			return publicCopy(ctx, db, tmp)
+		})
+	})
+}
+
+// BackupDatabase copies a private SQLite database, including committed WAL pages,
+// into a new file. Domain migration can inspect the copy and then Adopt it.
+func BackupDatabase(ctx context.Context, source, destination string) error {
+	return newFile(ctx, destination, func(tmp string) error {
+		return withSource(ctx, source, func(db *sql.DB) error { return onlineBackup(ctx, db, tmp) })
+	})
+}
+
+func withSource(ctx context.Context, path string, f func(*sql.DB) error) (err error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("environment: source: %w", err)
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+		return disk.ErrUnsafe
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("environment: database path: %w", err)
+	}
+	db, err := sql.Open("sqlite", fileURI(path)+"?mode=ro&_pragma=query_only(ON)&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return fmt.Errorf("environment: source: %w", err)
+	}
+	defer func() { err = errors.Join(err, db.Close()) }()
+	return f(db)
+}
+
+func onlineBackup(ctx context.Context, db *sql.DB, tmp string) (err error) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("environment: backup connection: %w", err)
+	}
+	defer func() { err = errors.Join(err, conn.Close()) }()
+	err = conn.Raw(func(driverConn any) (err error) {
+		b, ok := driverConn.(interface {
+			NewBackup(uri string) (*sqlite.Backup, error)
+		})
+		if !ok {
+			return errors.New("environment: SQLite driver has no backup API")
+		}
+		cp, err := b.NewBackup(fileURI(tmp))
+		if err != nil {
+			return fmt.Errorf("environment: backup: %w", err)
+		}
+		defer func() { err = errors.Join(err, cp.Finish()) }()
+		for {
+			if err = ctx.Err(); err != nil {
+				return err
+			}
+			more, stepErr := cp.Step(256)
+			if stepErr != nil {
+				return fmt.Errorf("environment: backup step: %w", stepErr)
+			}
+			if !more {
+				return nil
+			}
+		}
+	})
+	return errors.Join(err)
+}
+
+func publicCopy(ctx context.Context, src *sql.DB, tmp string) (err error) {
+	from, err := src.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("environment: begin export: %w", err)
+	}
+	defer from.Rollback() //nolint:errcheck // read transaction
+	var name string
+	if err = from.QueryRowContext(ctx, "SELECT environment FROM metadata").Scan(&name); err != nil {
+		return fmt.Errorf("environment: export identity: %w", err)
+	}
+	dest, err := OpenWriter(ctx, tmp, name)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, dest.Close()) }()
+	return dest.Write(ctx, func(to *sql.Tx) error {
+		for _, table := range []string{"devices", "collections", "members", "coverage", "observations", "locations", "findings", "plans", "attempts"} {
+			if e := copyRows(ctx, from, to, "SELECT * FROM v1_"+table, table); e != nil {
+				return e
+			}
+		}
+		if e := copyExtensions(ctx, from, to); e != nil {
+			return e
+		}
+		return exec(ctx, to, "UPDATE metadata SET private=0")
+	})
+}
+
+func copyRows(ctx context.Context, from, to *sql.Tx, query, table string) (err error) {
+	// table is selected by publicCopy's fixed projection list.
+	rows, err := from.QueryContext(ctx, query)
+	if err != nil {
+		return fmt.Errorf("environment: select view: %w", err)
+	}
+	defer func() { err = errors.Join(err, rows.Close()) }()
+	columns, err := rows.Columns()
+	if err != nil {
+		return fmt.Errorf("environment: columns: %w", err)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",")
+	stmt, err := to.PrepareContext(ctx, "INSERT INTO "+table+" VALUES("+placeholders+")") //nolint:gosec // table is a fixed core name or a validated projection identifier
+	if err != nil {
+		return fmt.Errorf("environment: prepare copy: %w", err)
+	}
+	defer func() { err = errors.Join(err, stmt.Close()) }()
+	vals, ptrs := make([]any, len(columns)), make([]any, len(columns))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err = rows.Scan(ptrs...); err != nil {
+			return fmt.Errorf("environment: view row: %w", err)
+		}
+		if _, err = stmt.ExecContext(ctx, vals...); err != nil {
+			return fmt.Errorf("environment: copy row: %w", err)
+		}
+	}
+	return errors.Join(rows.Err())
+}
+
+// ExportText writes an exact response's original bytes after checking length and digest.
+func ExportText(ctx context.Context, path, observationID, destination string) error {
+	if !strings.EqualFold(filepath.Ext(destination), ".txt") {
+		return errors.New("environment: output must be a .txt file")
+	}
+	return newFile(ctx, destination, func(tmp string) error {
+		var raw []byte
+		var digest string
+		var size int
+		err := Read(ctx, path, func(db *sql.DB) error {
+			return errors.Join(db.QueryRowContext(ctx, `SELECT b.body,o.body_sha256,o.bytes FROM observations o JOIN private_outputs p USING(observation_id) JOIN bodies b ON b.digest=p.digest WHERE observation_id=?`, observationID).Scan(&raw, &digest, &size))
+		})
+		if err != nil {
+			return err
+		}
+		if string(evidence.DigestString(string(raw))) != digest || len(raw) != size {
+			return errors.New("environment: evidence digest mismatch")
+		}
+		return errors.Join(os.WriteFile(tmp, raw, 0o600))
+	})
+}
+
+func newFile(ctx context.Context, path string, populate func(string) error) (err error) {
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return fmt.Errorf("environment: destination: %w", err)
+	}
+	if _, e := os.Lstat(path); !errors.Is(e, fs.ErrNotExist) {
+		if e != nil {
+			return fmt.Errorf("environment: destination: %w", e)
+		}
+		return fmt.Errorf("environment: destination %w", fs.ErrExist)
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(path), ".export-*")
+	if err != nil {
+		return fmt.Errorf("environment: stage: %w", err)
+	}
+	defer os.RemoveAll(stage)
+	tmp := filepath.Join(stage, "data")
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("environment: create stage: %w", err)
+	}
+	if err = f.Close(); err != nil {
+		return fmt.Errorf("environment: close stage: %w", err)
+	}
+	if err = populate(f.Name()); err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	f, err = os.Open(f.Name())
+	if err != nil {
+		return fmt.Errorf("environment: reopen stage: %w", err)
+	}
+	if err = errors.Join(f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	if err = os.Link(f.Name(), path); err != nil {
+		return fmt.Errorf("environment: publish export: %w", err)
+	}
+	return disk.SyncDir(filepath.Dir(path))
+}

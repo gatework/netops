@@ -12,7 +12,6 @@ import (
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store"
 )
 
 // Fleet routes runtime evidence by inventory identity within an environment.
@@ -158,9 +157,5 @@ func (f *Fleet) deviceStore(host netip.Addr, create bool) (*Store, error) {
 	if create {
 		return Open(root)
 	}
-	st, err := store.OpenExisting(root)
-	if err != nil {
-		return nil, err
-	}
-	return &Store{root: st}, nil
+	return OpenExisting(root)
 }

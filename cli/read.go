@@ -48,7 +48,7 @@ func (o *ReadOptions) Mode() cache.Mode {
 	if o.Live {
 		return cache.ModeLive
 	}
-	return cache.ModeAuto
+	return cache.ModeOffline
 }
 
 func (o *ReadOptions) bind(cmd *cobra.Command, f *pflag.FlagSet) {

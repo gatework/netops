@@ -176,3 +176,19 @@ func TestEnv_SharedDir(t *testing.T) {
 		t.Errorf("override = %q", got)
 	}
 }
+
+func TestSuiteProfileSelection(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	env := bootstrap.Env{App: "wireless", Home: root, Environ: map[string]string{"GATEWORK_CONFIG_HOME": root}}
+	if err := os.WriteFile(filepath.Join(root, "netops.yml"), []byte("environment: lab\nenvironments:\n  lab:\n    inventory: lab.yml\n    runtime_ttl: 2h\n  east:\n    inventory: east.yml\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ flag, variable, want string }{{"", "", "lab"}, {"", "east", "east"}, {"lab", "east", "lab"}} {
+		env.Environ["GATEWORK_ENVIRONMENT"] = tc.variable
+		profile, err := env.ReadEnvironment(t.Context(), tc.flag, "")
+		if err != nil || profile == nil || profile.Name != tc.want || profile.Inventory != filepath.Join(root, tc.want+".yml") {
+			t.Fatalf("profile %v, err %v", profile, err)
+		}
+	}
+}

@@ -1,0 +1,141 @@
+package operator
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"maps"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/gatework/netops/job"
+)
+
+// WatchSession binds declared watch operations to the lifetime of a local
+// client connection. Closing it cancels and joins every owned worker.
+func WatchSession(ops []Operation) ([]Operation, func()) {
+	w := &watches{runs: map[string]*watchRun{}}
+	ops = slices.Clone(ops)
+	for i, op := range ops {
+		if op.Effect == "watch" && op.Invoke != nil {
+			run := op.Invoke
+			ops[i].Invoke = func(ctx context.Context, input map[string]any) (map[string]any, error) {
+				return w.start(ctx, op.ID, input, run)
+			}
+		}
+	}
+	for _, action := range []string{"status", "cancel"} {
+		op := Operation{ID: "netops.watch." + action, Effect: "read", Description: "按任务 ID 查看本地监听状态与已完成轮数", Route: []string{"netops", "watch", action},
+			InputSchema: map[string]any{"type": "object", "required": []string{"id"}, "additionalProperties": false, "properties": map[string]any{"id": map[string]any{"type": "string", "pattern": "^[0-9a-f]{32}$"}}}, OutputSchema: ResultSchema()}
+		if action == "cancel" {
+			op.Effect = "cancel"
+			op.Description = "请求停止该客户端启动的监听任务"
+		}
+		op.Invoke = func(ctx context.Context, args map[string]any) (map[string]any, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			id, _ := args["id"].(string)
+			return w.inspect(id, action)
+		}
+		ops = append(ops, op)
+	}
+	return ops, w.close
+}
+
+type watches struct {
+	mu       sync.Mutex
+	wg       sync.WaitGroup
+	runs     map[string]*watchRun
+	finished []string
+	closed   bool
+}
+
+// Snapshot values are copied under the session mutex before returning.
+type watchRun struct {
+	cancel    context.CancelFunc
+	ID        string    `json:"id"`
+	Operation string    `json:"operation"`
+	State     string    `json:"state"`
+	Started   time.Time `json:"started"`
+	Finished  time.Time `json:"finished,omitzero"`
+	Rounds    int       `json:"rounds"`
+	Last      *job.Run  `json:"last_round,omitempty"`
+}
+
+func (w *watches) start(caller context.Context, op string, input map[string]any, run func(context.Context, map[string]any) (map[string]any, error)) (map[string]any, error) {
+	if err := caller.Err(); err != nil {
+		return nil, err
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return nil, errors.New("operator: watch session closed")
+	}
+	var b [16]byte
+	rand.Read(b[:])
+	id := hex.EncodeToString(b[:])
+	// Foreground invocation ends after the ticket is returned. The session
+	// and the explicit cancellation operation now own the watcher.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
+	r := &watchRun{cancel: cancel, ID: id, Operation: op, State: "running", Started: time.Now().UTC()}
+	w.runs[id] = r
+	ctx = job.Observe(ctx, func(round job.Run) { w.mu.Lock(); defer w.mu.Unlock(); r.Rounds++; r.Last = &round })
+	args := maps.Clone(input)
+	w.wg.Go(func() {
+		defer cancel()
+		out, err := run(ctx, args)
+		w.finish(ctx, r, out, err)
+	})
+	return watchResult(op, r), nil
+}
+
+func (w *watches) finish(ctx context.Context, r *watchRun, out map[string]any, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r.Finished = time.Now().UTC()
+	switch {
+	case ctx.Err() != nil:
+		r.State = "cancelled"
+	case err != nil || out["status"] != "ok":
+		r.State = "failed"
+	default:
+		r.State = "succeeded"
+	}
+	w.finished = append(w.finished, r.ID)
+	const keep = 128
+	if len(w.finished) > keep {
+		delete(w.runs, w.finished[0])
+		w.finished = w.finished[1:]
+	}
+}
+
+func (w *watches) inspect(id, action string) (map[string]any, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	r, ok := w.runs[id]
+	if !ok {
+		return nil, errors.New("operator: watch ID is unknown in this session")
+	}
+	if action == "cancel" && r.State == "running" {
+		r.State = "cancelling"
+		r.cancel()
+	}
+	return watchResult("netops.watch."+action, r), nil
+}
+
+func watchResult(op string, r *watchRun) map[string]any {
+	return result(op, "ok", *r, []any{}, []any{}, []any{map[string]any{"operation": "netops.watch.status", "arguments": map[string]any{"id": r.ID}}})
+}
+
+func (w *watches) close() {
+	w.mu.Lock()
+	w.closed = true
+	for _, r := range w.runs {
+		r.cancel()
+	}
+	w.mu.Unlock()
+	w.wg.Wait()
+}

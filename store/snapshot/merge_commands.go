@@ -96,6 +96,7 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 		if prev, ok := files[o.Command]; ok && prev.output == o {
 			delete(replaced, prev.base+".json")
 			delete(replaced, prev.base+".output")
+			delete(replaced, prev.base+".txt")
 		} else {
 			updates = append(updates, o)
 		}
@@ -179,7 +180,7 @@ func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, fil
 		if _, exists := files[meta.Command]; !exists {
 			files[meta.Command] = commandFile{base: base, output: o}
 		}
-		replaced[entry.Name()], replaced[base+".output"] = true, true
+		replaced[entry.Name()], replaced[base+".output"], replaced[base+".txt"] = true, true, true
 	}
 	return old, replaced, nil
 }

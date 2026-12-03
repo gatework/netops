@@ -209,7 +209,7 @@ func TestRefreshIsolatesUnreadableDevice(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	files, err := filepath.Glob(filepath.Join(root, targets[0].Mgmt.String(), "*.output"))
+	files, err := filepath.Glob(filepath.Join(root, targets[0].Mgmt.String(), "*.txt"))
 	if err != nil || len(files) != 1 {
 		t.Fatalf("fixture outputs %v, error %v", files, err)
 	}
@@ -374,7 +374,7 @@ func TestAutoReturnsVerifiedFallbackAndActualAttempt(t *testing.T) {
 	}
 	req.Probes = ops.ProbeTable{"clients": "show clients", "absent": "show absent"}
 	// A damaged unrequested body must not invalidate the requested evidence.
-	extra, err := filepath.Glob(filepath.Join(store.Root(), d.Mgmt.String(), "*show-others.output"))
+	extra, err := filepath.Glob(filepath.Join(store.Root(), d.Mgmt.String(), "*show-others.txt"))
 	if err != nil || len(extra) != 1 {
 		t.Fatalf("unrelated file %v: %v", extra, err)
 	}

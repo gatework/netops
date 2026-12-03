@@ -154,6 +154,9 @@ func (rs receipts) match(e Entry) Record {
 			r.Status, r.Reason = StatusMissing, collectorReason(row.ErrorCode)
 		case "filtered", "unsupported_vendor", "sample_limit", "invalid_address", "remote_filename_collision", "skipped":
 			r.Status, r.Reason = StatusMissing, "collection_skipped"
+			if code := failure.Code(row.ErrorCode); code.Valid() {
+				r.Reason = string(code)
+			}
 		default:
 			r.Status, r.Reason = StatusInvalid, "invalid_receipt"
 		}

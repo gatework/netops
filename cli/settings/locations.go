@@ -17,6 +17,7 @@ import (
 // An empty environment means standalone mode. Its tool directory still has a
 // default namespace, while shared cache and snapshots require a selected profile.
 type Locations struct {
+	Database           string `json:"database"`
 	Path               string `json:"path"`
 	Source             string `json:"source"`
 	ConfigDir          string `json:"config_dir"`
@@ -86,6 +87,9 @@ func DescribeResolved(env bootstrap.Env, doc bootstrap.SettingsFile, profile *bo
 		l.CacheDir, l.CacheDirSource = profile.CacheDir, "environment"
 		l.SnapshotsDir, l.SnapshotsDirSource = filepath.Join(env.EnvironmentDir(profile.Name), "snapshots"), "environment"
 	}
+	if l.DataRoot != "" {
+		l.Database = filepath.Join(l.DataRoot, cmp.Or(l.Environment, "default")+".sqlite")
+	}
 	return l
 }
 
@@ -104,6 +108,7 @@ func rootSource(env bootstrap.Env, key, path string) string {
 // effective settings to the same output. Each path occupies one terminal line.
 func (l Locations) WriteText(w io.Writer) error {
 	for _, row := range [...]struct{ label, value, source string }{
+		{"环境数据库", l.Database, l.DataRootSource},
 		{"设置文件", l.Path, l.Source},
 		{"配置目录", l.ConfigDir, l.ConfigDirSource},
 		{"数据根目录", l.DataRoot, l.DataRootSource},

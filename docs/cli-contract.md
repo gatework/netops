@@ -1,6 +1,6 @@
 # 网络运维 CLI 契约
 
-适用于 NetOps CLI、Fabric、Wireless、Baseline、SWTele、Firemon，以及后续采用 NetOps 的命令行工具。业务模块负责解释设备数据，NetOps 负责操作员可以跨工具复用的行为。Expect 和 Net Connector 提供会话和采集能力，库的入口接受调用方的 context 和明确的执行模式。
+适用于 NetOps CLI、Fabric、Wireless、Baseline、SWTele、Firemon、BAM，以及后续采用 NetOps 的命令行工具。业务模块负责解释设备数据，NetOps 负责操作员可以跨工具复用的行为。Expect 和 Net Connector 提供会话和采集能力，库的入口接受调用方的 context 和明确的执行模式。
 
 ## 从资料到结论
 
@@ -20,9 +20,11 @@
 
 ## 配置和证据目录
 
-工具设置放在 `~/.gatework/<工具>.yml`，环境定义放在 `~/.gatework/environments/<环境>.yml`。环境引用清单、连接策略和凭据文件，工具设置引用本领域的策略、意图和显示选项。相对路径以声明它的文件为基准。进程环境覆盖凭据文件中的同名值。查看帮助或回放证据时无需加载凭据。
+共用环境清单、SSH 设置和有效期在 `~/.gatework/netops.yml` 的 `environments.<环境>` 中声明。模块设置位于 `~/.gatework/<工具>.yml`。读旧配置时也支持 `~/.gatework/environments/<环境>.yml`。环境引用清单、连接策略和凭据文件，工具设置引用本领域的策略、意图和显示选项。相对路径以声明它的文件为基准。进程环境覆盖凭据文件中的同名值。查看帮助或回放证据时无需加载凭据。
 
-以 `~/.local/share/gatework/environments/lab` 为例：
+每个环境使用数据根目录下的 `<环境>.sqlite` 存储带来源的采集与结构化投影。通过 `netops export -o FILE` 导出版本化 SQL 视图，通过 `netops export --private -o FILE` 备份完整数据库。设备原文文件使用 `.txt` 扩展名，单条导出需提供能核对字节和摘要的观测 ID。
+
+旧环境目录和仍使用原生文件的业务归档位于 `~/.local/share/gatework/environments/lab` 下。
 
 | 相对位置 | 用途 |
 |---|---|
@@ -35,10 +37,10 @@
 ## 参数和默认值
 
 - `--settings FILE` 指工具设置。使用 `--no-settings` 跳过自动发现。设置中的相对资源路径以设置文件所在目录解析。
-- 环境的选择顺序是显式参数、`GATEWORK_ENVIRONMENT`、工具设置的 `environment`、存在的 `default.yml`。环境清单内用稳定设备 ID、管理地址、平台及视图区分目标。
+- 环境的选择顺序是显式参数、`GATEWORK_ENVIRONMENT`、工具设置的 `environment`、共享设置的 `environment`、`default`。环境清单内用稳定设备 ID、管理地址、平台及视图区分目标。
 - `--env-file FILE` 指凭据文件。帮助、版本、设置校验和固定快照回放可在没有设备凭据时运行。
 - 外部目录只在导入或明确的导出操作中出现。查询中的 `--snapshot` 接受 ID。`--live` 与显式快照、`--offline` 互斥，冲突在连接前返回。
-- 无来源参数时，支持自动读取的命令按环境和所需维度判断新鲜度。使用允许的缓存回退时，结果应给出实际来源、观测时间及刷新失败原因。
+- 普通查询使用当前环境最近的本地证据。显式采集通过 `collect`、`--collect` 或 `--live` 发起。按时间复核时，保留实际来源、观测时间、缺口和刷新失败原因。
 - 使用完整的长参数编写脚本。保留 `-h` 给帮助、`--version` 给版本、`-o` 给输出。避免跨工具复用相同短参数来表达不同概念。
 
 ## 变更动作
@@ -81,3 +83,10 @@ Fabric 从运行快照和意图生成计划，也可用 `--plan --rollback-from 
 4. 对一次有缺项的导入检查逐设备状态。对同一资料重复导入、预览导入和较早资料重放分别验证 ID、写入范围和缓存时间。涉及写设备的命令通过可计数的测试传输验证拒绝或复核时的写入次数。
 
 在 NetOps 仓库运行 `python3 scripts/check-cli-contract.py /path/to/fabric /path/to/baseline /path/to/firemon /path/to/netops` 可验收完整的变更命令集。也可单独传入任意工具。检查程序在临时用户目录中遍历帮助，校验 JSON、退出码、动作互斥与摘要确认。
+
+
+## 面向 agent 的路由
+
+`netops describe [操作 ID] --json` 与 `net-mcp` 的 `tools/list` 发布已链接模块的操作契约。专业模块定义业务参数和处理器。操作 ID 使用点号，MCP 工具名使用下划线。新路由需声明读取、采集、规划、复核或人工操作效果，输入 schema 仅接受已登记业务参数。会写设备的操作提供人工 CLI 交接。
+
+结构化查询给出 `schema`、`status`、`result`、`evidence`、`issues` 和 `next_actions`。采集与执行回执使用各自的稳定 ID。后续查询携带 ID 时须绑定原环境和来源，保留当时的设备身份、采样时间和局部失败。

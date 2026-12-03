@@ -4,6 +4,7 @@
 # through the ops ports, which a transport module (net-connector) implements;
 # netops never imports a transport.
 declared:
+  - ./operator
   - .
   - ./set
   - ./secret
@@ -31,6 +32,7 @@ declared:
   - ./store
   - ./store/backup
   - ./store/snapshot
+  - ./store/environment
   - ./store/archive
   - ./store/journal
   - ./store/disk

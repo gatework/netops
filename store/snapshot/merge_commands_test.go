@@ -59,7 +59,7 @@ func TestMergeCommandsPreservesOtherBodiesAndSuccessfulAnswers(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(st.Root(), host.String())
-	path := filepath.Join(dir, "02-unrelated.output")
+	path := filepath.Join(dir, "02-unrelated.txt")
 	if err := os.WriteFile(path, []byte("damaged"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -78,7 +78,7 @@ func TestMergeCommandsPreservesOtherBodiesAndSuccessfulAnswers(t *testing.T) {
 	if err := merge(capture.Output{Command: "selected", Raw: "current", RecordedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	selectedPath := filepath.Join(dir, "01-selected.output")
+	selectedPath := filepath.Join(dir, "01-selected.txt")
 	current, err := os.Stat(selectedPath)
 	if err != nil {
 		t.Fatal(err)

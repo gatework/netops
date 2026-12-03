@@ -71,6 +71,15 @@ func Open(root string) (*Store, error) {
 	return &Store{root: st}, nil
 }
 
+// OpenExisting validates a private snapshot root without creating it.
+func OpenExisting(root string) (*Store, error) {
+	st, err := store.OpenExisting(root)
+	if err != nil {
+		return nil, err
+	}
+	return &Store{root: st}, nil
+}
+
 // OpenDevice opens the runtime cache for one inventory device in an environment.
 func OpenDevice(environmentCache string, d device.Device) (*Store, error) {
 	root, err := deviceRoot(environmentCache, d)
@@ -566,11 +575,32 @@ func readOutput(ctx context.Context, path string, keep func(string) bool, legacy
 	return readOutputBody(ctx, path, fields, legacy)
 }
 
+// BodyPath returns the text body for a command sidecar, including older exports.
+func BodyPath(sidecar string) string {
+	base := strings.TrimSuffix(sidecar, ".json")
+	if _, err := os.Lstat(base + ".txt"); errors.Is(err, fs.ErrNotExist) {
+		if _, err := os.Lstat(base + ".output"); err == nil {
+			return base + ".output"
+		}
+	}
+	return base + ".txt"
+}
+
 func readOutputBody(ctx context.Context, path string, fields sidecarFields, legacy bool) (capture.Output, Sidecar, error) {
 	meta := fields.Sidecar
 	optional := legacy && meta.Schema == 0
-	outPath := strings.TrimSuffix(path, ".json") + ".output"
+	outPath := BodyPath(path)
 	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
+	if err == nil && strings.HasSuffix(outPath, ".txt") {
+		old := strings.TrimSuffix(path, ".json") + ".output"
+		_, other, oldErr := disk.ReadFile(ctx, old, MaxOutput)
+		if oldErr == nil && other != sha {
+			return capture.Output{}, meta, fmt.Errorf("%w: conflicting .txt and .output", ErrCorrupt)
+		}
+		if oldErr != nil && !errors.Is(oldErr, fs.ErrNotExist) {
+			return capture.Output{}, meta, oldErr
+		}
+	}
 	declaredFailure := meta.Error != "" || fields.DeclaredSuccess != nil && !*fields.DeclaredSuccess
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0 && (!optional || fields.DeclaredBytes != nil || declaredFailure):
@@ -692,7 +722,7 @@ func writeOutput(ctx context.Context, base, prompt, deviceKey string, o capture.
 	if err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
-	if _, err := disk.WriteFile(ctx, base+".output", []byte(o.Raw)); err != nil {
+	if _, err := disk.WriteFile(ctx, base+".txt", []byte(o.Raw)); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	if _, err := disk.WriteFile(ctx, base+".json", body); err != nil {

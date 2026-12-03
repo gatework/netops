@@ -1,0 +1,194 @@
+// Package environment stores immutable collections, private command evidence,
+// and versioned operational SQL views in one SQLite database per environment.
+package environment
+
+import (
+	"context"
+	"database/sql"
+	_ "embed"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+
+	_ "modernc.org/sqlite" // register the SQLite driver
+
+	"github.com/gatework/netops/store/disk"
+)
+
+//go:embed schema.sql
+var schema string
+
+var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
+
+// Path resolves the environment database without touching the filesystem.
+func Path(dataRoot, name string) (string, error) {
+	if dataRoot == "" || !validName.MatchString(name) {
+		return "", errors.New("environment: invalid data root or environment name")
+	}
+	return filepath.Join(dataRoot, name+".sqlite"), nil
+}
+
+// DB holds a private writer. Readers use Read instead.
+type DB struct{ db *sql.DB }
+
+// OpenWriter opens an existing environment or initializes a private database.
+func OpenWriter(ctx context.Context, path, name string) (*DB, error) {
+	return openWriter(ctx, path, name, false)
+}
+
+// OpenDomainWriter opens the private environment for an existing domain adapter
+// which owns its table schema and transaction lifecycle. The caller closes the DB.
+func OpenDomainWriter(ctx context.Context, path, name string) (*sql.DB, error) {
+	writer, err := OpenWriter(ctx, path, name)
+	if err != nil {
+		return nil, err
+	}
+	return writer.db, nil
+}
+
+// Adopt installs the environment schema on a staged copy of a domain database.
+func Adopt(ctx context.Context, path, name string) (*DB, error) {
+	if _, err := os.Lstat(path); err != nil {
+		return nil, fmt.Errorf("environment: staged database: %w", err)
+	}
+	return openWriter(ctx, path, name, true)
+}
+
+func openWriter(ctx context.Context, path, name string, adopt bool) (*DB, error) {
+	if !validName.MatchString(name) {
+		return nil, errors.New("environment: invalid name")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("environment: path: %w", err)
+	}
+	if err := disk.PrepareDir(filepath.Dir(path)); err != nil {
+		return nil, err
+	}
+	if err := prepareDatabase(path); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", fileURI(path)+"?mode=rw&_txlock=immediate&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)")
+	if err != nil {
+		return nil, fmt.Errorf("environment: open: %w", err)
+	}
+	if err := initialize(ctx, db, name, adopt); err != nil {
+		return nil, errors.Join(err, db.Close())
+	}
+	// Keep the last committed generation available to read-only queries while a
+	// collector streams its transaction. Check identity before changing journal mode.
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+		return nil, errors.Join(fmt.Errorf("environment: enable WAL: %w", err), db.Close())
+	}
+	if mode != "wal" {
+		return nil, errors.Join(errors.New("environment: SQLite did not enable WAL"), db.Close())
+	}
+	return &DB{db}, nil
+}
+
+func fileURI(path string) string {
+	u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
+	return u.String()
+}
+
+func prepareDatabase(path string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
+	if err == nil {
+		return errors.Join(f.Close(), disk.SyncDir(filepath.Dir(path)))
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return fmt.Errorf("environment: create: %w", err)
+	}
+	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
+		info, err := os.Lstat(path + suffix)
+		if suffix != "" && errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("environment: stat: %w", err)
+		}
+		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("%w: %s", disk.ErrUnsafe, filepath.Base(path+suffix))
+		}
+	}
+	return nil
+}
+
+func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("environment: begin: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // a committed transaction is already closed
+	var objects int
+	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
+		return fmt.Errorf("environment: inspect: %w", err)
+	}
+	var app int
+	if err = tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err != nil {
+		return fmt.Errorf("environment: inspect application: %w", err)
+	}
+	if objects == 0 || adopt && app == 0 {
+		if _, err = tx.ExecContext(ctx, schema+transcriptSchema); err != nil {
+			return fmt.Errorf("environment: schema: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO metadata VALUES(?,1)", name); err != nil {
+			return fmt.Errorf("environment: initialize: %w", err)
+		}
+		if _, err = tx.ExecContext(ctx, "PRAGMA application_id=1196901718; PRAGMA user_version=1"); err != nil {
+			return fmt.Errorf("environment: stamp: %w", err)
+		}
+	} else {
+		if err = checkVersion(ctx, tx); err != nil {
+			return err
+		}
+		var existing string
+		var private bool
+		if err = tx.QueryRowContext(ctx, "SELECT environment,private FROM metadata").Scan(&existing, &private); err != nil {
+			return fmt.Errorf("environment: metadata: %w", err)
+		}
+		if existing != name || !private {
+			return errors.New("environment: destination is a different environment or public export")
+		}
+	}
+	return errors.Join(tx.Commit())
+}
+
+type querier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func checkVersion(ctx context.Context, q querier) error {
+	var app, version int
+	if err := q.QueryRowContext(ctx, "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version").Scan(&app, &version); err != nil {
+		return fmt.Errorf("environment: read version: %w", err)
+	}
+	if app != 1196901718 || version != 1 {
+		return errors.New("environment: unrecognized database format")
+	}
+	return nil
+}
+
+// Close releases writer resources.
+func (s *DB) Close() error { return errors.Join(s.db.Close()) }
+
+// Write commits a domain operation atomically with all its references.
+func (s *DB) Write(ctx context.Context, f func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("environment: begin write: %w", err)
+	}
+	defer tx.Rollback() //nolint:errcheck // rollback is only needed until commit
+	if err = f(tx); err != nil {
+		return err
+	}
+	return errors.Join(tx.Commit())
+}

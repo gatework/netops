@@ -51,7 +51,7 @@ func TestPinnedCommandsVerifyOnlyRequestedBodies(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := filepath.Join(set.RuntimeDir(), dev.Mgmt.String())
-	outputs, err := filepath.Glob(filepath.Join(dir, "*.output"))
+	outputs, err := filepath.Glob(filepath.Join(dir, "*.txt"))
 	if err != nil || len(outputs) != 2 {
 		t.Fatalf("unexpected device files: %v, %v", outputs, err)
 	}
@@ -68,7 +68,7 @@ func TestPinnedCommandsVerifyOnlyRequestedBodies(t *testing.T) {
 	}
 	// A replacement body with a matching replacement sidecar still differs
 	// from the original immutable member digest.
-	sidecar := strings.TrimSuffix(outputs[0], ".output") + ".json"
+	sidecar := strings.TrimSuffix(outputs[0], ".txt") + ".json"
 	meta, err := snapshot.ReadSidecar(ctx, sidecar)
 	if err != nil {
 		t.Fatal(err)
