@@ -24,7 +24,14 @@ func fleet(n int) []device.Device {
 
 func TestRun(t *testing.T) {
 	t.Parallel()
-	rep, err := batch.Run(t.Context(), fleet(5), batch.Options[int]{
+	completed := -1
+	ctx := batch.Observe(t.Context(), func(done, total int) {
+		if total != 5 || done != completed+1 {
+			t.Errorf("batch progress %d/%d following %d", done, total, completed)
+		}
+		completed = done
+	})
+	rep, err := batch.Run(ctx, fleet(5), batch.Options[int]{
 		Workers: 3, Timeout: time.Second,
 		Task: func(ctx context.Context, d device.Device) (int, error) {
 			if d.ID == "d2" {
@@ -35,6 +42,9 @@ func TestRun(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if completed != 5 {
+		t.Fatalf("finished %d/5", completed)
 	}
 	s := rep.Summary()
 	if s.Counts[batch.StateSucceeded] != 4 || s.Counts[batch.StateFailed] != 1 || s.Devices[0].Device.ID != "d0" {

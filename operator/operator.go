@@ -21,6 +21,7 @@ import (
 
 // Operation binds a stable ID and public data contract to an in-process handler.
 type Operation struct {
+	catalogScope                    func(context.Context, []Operation) context.Context
 	handoffOperands                 []HandoffOperand
 	handoffRequired                 []string
 	binding                         *binding
@@ -28,6 +29,7 @@ type Operation struct {
 	managedRunner                   Runner
 	managed                         *managedChange
 	managedPermission, managedScope string
+	addressSelection                bool
 	Usage                           string                                                        `json:"usage,omitempty"`
 	ID                              string                                                        `json:"id"`
 	Description                     string                                                        `json:"description"`

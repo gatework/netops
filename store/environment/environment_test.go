@@ -41,6 +41,10 @@ func TestEvidenceAndPublication(t *testing.T) {
 	private := "private\r\nexact\x00evidence"
 	raw := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show config", Raw: private, RecordedAt: at}}}
 	c := environment.Collection{ID: "a", Module: "wireless", Started: at, Finished: at, Devices: []environment.Member{{Device: d, Capture: raw}}}
+	var committed []string
+	ctx = evidence.ObservePublications(ctx, func(module, field, id string) {
+		committed = append(committed, module+"/"+field+"/"+id)
+	})
 	for _, id := range []string{"a", "a", "b"} {
 		c.ID = id
 		if err := db.Save(ctx, c); err != nil {
@@ -50,6 +54,9 @@ func TestEvidenceAndPublication(t *testing.T) {
 	c.Devices[0].Capture.Outputs[0].Raw = "changed"
 	if err := db.Save(ctx, c); err == nil {
 		t.Fatal("overwrote immutable evidence")
+	}
+	if !reflect.DeepEqual(committed, []string{"wireless/collection_id/a", "wireless/collection_id/a", "wireless/collection_id/b"}) {
+		t.Fatalf("committed collection notifications = %v", committed)
 	}
 	assertCounts := func(path string, wantBodies int) {
 		t.Helper()

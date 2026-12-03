@@ -103,6 +103,7 @@ func Run[T any](ctx context.Context, devices []device.Device, o Options[T]) (Rep
 	if err := validate(devices, &o); err != nil {
 		return Report[T]{}, err
 	}
+	o.Events = observeBatch(ctx, len(devices), o.Events)
 	ordered := slices.Clone(devices)
 	slices.SortStableFunc(ordered, device.Compare)
 	runCtx, cancel := context.WithCancel(ctx)

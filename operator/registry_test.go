@@ -3,10 +3,12 @@ package operator_test
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/operator"
 )
 
@@ -79,5 +81,53 @@ func TestResultReferences(t *testing.T) {
 		if _, err := r.Call(t.Context(), op.ID, nil, nil); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestFreezeAddressesRequiresDeclarationAndComposesAuthorization(t *testing.T) {
+	t.Parallel()
+	a := netip.MustParseAddr("192.0.2.1")
+	b := netip.MustParseAddr("192.0.2.2")
+	op := operator.Operation{ID: "wireless.watch"}
+	ctx := op.WithDeviceAuthorization(t.Context(), func(_ string, d device.Device) bool { return d.ID == "ac" })
+	if _, ok := op.FreezeAddresses(ctx, []netip.Addr{a}); ok {
+		t.Fatal("unreviewed route acquired a device reservation")
+	}
+	op = op.WithAddressSelection()
+	ctx, ok := op.FreezeAddresses(ctx, []netip.Addr{a})
+	if !ok {
+		t.Fatal("reviewed route did not freeze its targets")
+	}
+	allow := operator.DeviceAuthorization(ctx)
+	if !allow("wireless", device.Device{ID: "ac", Mgmt: a}) || allow("wireless", device.Device{ID: "other", Mgmt: a}) ||
+		allow("wireless", device.Device{ID: "ac", Mgmt: b}) || allow("fabric", device.Device{ID: "ac", Mgmt: a}) {
+		t.Fatal("frozen targets failed to preserve the provider and original authorization")
+	}
+}
+
+func TestSchemaReuseRetainsDistinctConstraints(t *testing.T) {
+	t.Parallel()
+	route := func(id, value string) operator.Operation {
+		input := map[string]any{"type": "object", "additionalProperties": false, "properties": map[string]any{
+			"kind": map[string]any{"type": "string", "const": value},
+		}}
+		return operator.Operation{ID: id, Effect: "operator_cli", Route: []string{"example"}, InputSchema: input, OutputSchema: operator.HandoffSchema()}
+	}
+	a, b, c := route("example.a", "one"), route("example.b", "one"), route("example.c", "two")
+	registry, err := operator.NewRegistry([]operator.Operation{a, b, c})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []operator.Operation{a, b} {
+		if _, err := registry.Call(t.Context(), op.ID, map[string]any{"kind": "one"}, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := registry.Call(t.Context(), c.ID, map[string]any{"kind": "one"}, nil); !errors.Is(err, operator.ErrArguments) {
+		t.Fatal(err)
+	}
+	c.OutputSchema = map[string]any{"type": "object", "$ref": "#/$defs/missing"}
+	if _, err := operator.NewRegistry([]operator.Operation{a, b, c}); err == nil {
+		t.Fatal("accepted an unresolved schema at startup")
 	}
 }

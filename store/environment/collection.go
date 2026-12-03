@@ -93,7 +93,7 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 		return fmt.Errorf("environment: collection metadata: %w", err)
 	}
 	h := evidence.NewHasher("environment-collection-v1").String("collection", string(header))
-	return s.Write(ctx, func(tx *sql.Tx) error {
+	err = s.Write(ctx, func(tx *sql.Tx) error {
 		var old string
 		err := tx.QueryRowContext(ctx, "SELECT digest FROM collection_hash WHERE collection_id=?", c.ID).Scan(&old)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -119,6 +119,10 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 		}
 		return exec(ctx, tx, "INSERT INTO collection_hash VALUES(?,?)", c.ID, digest)
 	})
+	if err == nil {
+		evidence.Published(ctx, c.Module, "collection_id", c.ID)
+	}
+	return err
 }
 
 func consumeMembers(ctx context.Context, tx *sql.Tx, c Collection, h *evidence.Hasher, write bool, members iter.Seq2[Member, error]) error {
