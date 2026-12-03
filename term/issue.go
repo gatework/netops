@@ -19,6 +19,9 @@ type issueError struct {
 
 func (e *issueError) Unwrap() error { return e.error }
 
+// ArgumentIssue returns safe validation metadata independently of the term API version.
+func (e *issueError) ArgumentIssue() (field, reason string) { return e.issue.Field, e.issue.Reason }
+
 // WithIssue annotates a cause using constants from the caller's contract.
 func WithIssue(err error, issue Issue) error {
 	if err == nil {

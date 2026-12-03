@@ -25,6 +25,7 @@ type Registry struct {
 func NewRegistry(ops []Operation) (*Registry, error) {
 	r := &Registry{ops: slices.Clone(ops), byID: make(map[string]int, len(ops)), input: map[string]*jsonschema.Resolved{}, output: map[string]*jsonschema.Resolved{}}
 	names := map[string]bool{}
+	schemas := make(schemaCache)
 	for i, op := range r.ops {
 		if op.declarationErr != nil {
 			return nil, op.declarationErr
@@ -47,11 +48,11 @@ func NewRegistry(ops []Operation) (*Registry, error) {
 		if extra, ok := op.InputSchema["additionalProperties"].(bool); !ok || extra {
 			return nil, fmt.Errorf("%s: input must reject undeclared properties", op.ID)
 		}
-		in, err := resolve(op.InputSchema)
+		in, err := schemas.resolve(op.InputSchema)
 		if err != nil {
 			return nil, fmt.Errorf("%s input: %w", op.ID, err)
 		}
-		out, err := resolve(op.OutputSchema)
+		out, err := schemas.resolve(op.OutputSchema)
 		if err != nil {
 			return nil, fmt.Errorf("%s output: %w", op.ID, err)
 		}
@@ -60,7 +61,15 @@ func NewRegistry(ops []Operation) (*Registry, error) {
 	return r, nil
 }
 
+// Keep resolved validators within one catalog build. Equal declaration bytes
+// can share a validator, including across input and output positions.
+type schemaCache map[string]*jsonschema.Resolved
+
 func resolve(fields map[string]any) (*jsonschema.Resolved, error) {
+	return schemaCache(nil).resolve(fields)
+}
+
+func (cache schemaCache) resolve(fields map[string]any) (*jsonschema.Resolved, error) {
 	if fields["type"] != "object" {
 		return nil, errors.New("expected object schema")
 	}
@@ -68,11 +77,18 @@ func resolve(fields map[string]any) (*jsonschema.Resolved, error) {
 	if err != nil {
 		return nil, err
 	}
+	if resolved := cache[string(b)]; resolved != nil {
+		return resolved, nil
+	}
 	var schema jsonschema.Schema
 	if err := json.Unmarshal(b, &schema); err != nil {
 		return nil, err
 	}
-	return schema.Resolve(nil)
+	resolved, err := schema.Resolve(nil)
+	if err == nil && cache != nil {
+		cache[string(b)] = resolved
+	}
+	return resolved, err
 }
 
 // Operations returns this entry point's descriptors in registration order.
