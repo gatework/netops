@@ -1,0 +1,203 @@
+package collection_test
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/collection"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/store/snapshot"
+)
+
+type dialer struct {
+	session  ops.Session
+	opens    int
+	closeErr error
+}
+
+func (*dialer) CanConnect(context.Context, device.Device) bool {
+	panic("credential checks must be deferred to Open")
+}
+
+func (d *dialer) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	d.opens++
+	return fn(ctx, d.session), d.closeErr
+}
+
+type configSession struct {
+	ops.Session
+	raw capture.Capture
+	err error
+}
+
+func (s *configSession) ConfigCapture(context.Context) (string, capture.Capture, error) {
+	return "verified", s.raw, s.err
+}
+
+func openSource(t *testing.T, dialer ops.Dialer) (*collection.Configurations, device.Device, string) {
+	t.Helper()
+	root := t.TempDir()
+	profile := bootstrap.Environment{
+		Inventory: "testdata/devices.yml",
+		CacheDir:  filepath.Join(root, "cache"),
+		ConfigTTL: time.Hour,
+	}
+	c, err := collection.OpenConfigurations(t.Context(), bootstrap.Env{Home: root}, profile, dialer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c, c.Inventory().All()[0], profile.CacheDir
+}
+
+func TestReadDefersDialUntilRefresh(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &configSession{}
+	port := &dialer{session: s}
+	c, d, root := openSource(t, port)
+	wrong := d.Clone()
+	wrong.Labels["view"] = "elsewhere"
+	if _, err := c.Read(ctx, wrong, cache.ModeLive); failure.Primary(err) != failure.CodeInvalid {
+		t.Fatalf("wrong view: %v", err)
+	}
+	if _, err := c.Read(ctx, d, cache.ModeOffline); !errors.Is(err, archive.ErrNotFound) {
+		t.Fatalf("missing offline observation: %v", err)
+	}
+	if _, err := os.Stat(root); !errors.Is(err, os.ErrNotExist) || port.opens != 0 {
+		t.Fatalf("unexpected cache or device access: stat=%v opens=%d", err, port.opens)
+	}
+	at := time.Now().UTC().Add(-time.Minute)
+	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", RecordedAt: at}}}
+	for _, want := range []cache.Source{cache.SourceCollected, cache.SourceReused} {
+		obs, err := c.Read(ctx, d, cache.ModeAuto)
+		if err != nil || obs.Text != "verified" || !obs.RecordedAt.Equal(at) || obs.Receipt == nil || obs.Receipt.Source != want || port.opens != 1 {
+			t.Fatalf("expected %s with one session, opens=%d receipt=%+v err=%v", want, port.opens, obs.Receipt, err)
+		}
+	}
+}
+
+func TestReadRequiresConfigCapturer(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		port ops.Dialer
+		want failure.Code
+	}{
+		{"no dialer", nil, failure.CodeInvalid},
+		{"no capture capability", &dialer{session: struct{ ops.Session }{}}, failure.CodeUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			c, d, _ := openSource(t, tc.port)
+			obs, err := c.Read(t.Context(), d, cache.ModeLive)
+			if failure.Primary(err) != tc.want || obs.Text != "" || obs.Receipt == nil || obs.Receipt.Stored {
+				t.Fatalf("unverified configuration: receipt=%+v err=%v", obs.Receipt, err)
+			}
+		})
+	}
+}
+
+func TestReadAnnotatedSeparatesCloseAndReadErrors(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &configSession{}
+	closeErr := failure.New(failure.CodeClosed, "close")
+	port := &dialer{session: s, closeErr: closeErr}
+	c, d, _ := openSource(t, port)
+	obs, err := c.ReadAnnotated(ctx, d, func(_ context.Context, session ops.Session, text string) (string, error) {
+		if session != s {
+			t.Fatal("annotation used a different session")
+		}
+		return text + " and annotated", nil
+	})
+	if !errors.Is(err, closeErr) || obs.Text != "verified and annotated" || obs.Receipt == nil || obs.Receipt.CloseFailure != failure.CodeClosed || !obs.Receipt.Stored {
+		t.Fatalf("close failure lost the observation: receipt=%+v err=%v", obs.Receipt, err)
+	}
+	port.closeErr = nil
+	annotateErr := failure.New(failure.CodeRejected, "annotation")
+	bad, err := c.ReadAnnotated(ctx, d, func(context.Context, ops.Session, string) (string, error) {
+		return "unusable", annotateErr
+	})
+	if !errors.Is(err, annotateErr) || bad.Text != "" {
+		t.Fatalf("annotation failure accepted: %v", err)
+	}
+	offline, err := c.Read(ctx, d, cache.ModeOffline)
+	if err != nil || obs.Digest != offline.Digest || port.opens != 2 {
+		t.Fatalf("previous annotation lost: opens=%d err=%v", port.opens, err)
+	}
+}
+
+func TestCollectKeepsVerifiedEvidenceWhenProbeFails(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &configSession{}
+	port := &dialer{session: s}
+	c, d, root := openSource(t, port)
+	at := time.Now().UTC().Add(-time.Minute)
+	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", Raw: "response", RecordedAt: at}}}
+	probeErr := failure.New(failure.CodeRejected, "probe")
+	out, err := c.Collect(ctx, d, func(_ context.Context, session ops.Session, text string) (capture.Capture, error) {
+		if session != s || text != "verified" {
+			t.Fatal("probe did not receive the verified configuration on the same session")
+		}
+		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "runtime", RecordedAt: time.Now().UTC(), Failure: failure.CodeRejected}}}, probeErr
+	})
+	if !errors.Is(err, probeErr) || len(out.Outputs) != 2 || out.Outputs[1].Failure != failure.CodeRejected {
+		t.Fatalf("partial runtime observation: outputs=%d err=%v", len(out.Outputs), err)
+	}
+	s.err = failure.New(failure.CodeIncomplete, "config")
+	s.raw.Outputs = []capture.Output{{Command: "config", Failure: failure.CodeIncomplete, RecordedAt: time.Now().UTC()}}
+	if _, err := c.Collect(ctx, d, func(context.Context, ops.Session, string) (capture.Capture, error) {
+		t.Fatal("probe followed a failed configuration read")
+		return capture.Capture{}, nil
+	}); !errors.Is(err, s.err) {
+		t.Fatalf("configuration failure lost: %v", err)
+	}
+	raw, found, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt)
+	config, ok := raw.Answer("config")
+	probe, seen := raw.Output("runtime")
+	if err != nil || !found || !ok || config.Raw != "response" || !seen || probe.Failure != failure.CodeRejected {
+		t.Fatalf("missing stored evidence: config=%t probe=%t err=%v", ok, seen, err)
+	}
+	obs, err := c.Read(ctx, d, cache.ModeOffline)
+	if err != nil || obs.Text != "verified" || !obs.RecordedAt.Equal(at) || port.opens != 2 {
+		t.Fatalf("expected prior verified configuration: opens=%d err=%v", port.opens, err)
+	}
+}
+
+func TestCollectRejectsConflictingEvidenceIdentity(t *testing.T) {
+	t.Parallel()
+	s := &configSession{}
+	c, d, root := openSource(t, &dialer{session: s})
+	ctx := t.Context()
+	s.raw = capture.Capture{Host: netip.MustParseAddr("192.0.2.2"), Outputs: []capture.Output{{Command: "config", RecordedAt: time.Now().UTC()}}}
+	out, err := c.Collect(ctx, d, nil)
+	if failure.Primary(err) != failure.CodeProtocol || !out.Empty() {
+		t.Fatalf("accepted a configuration from another host: %v", err)
+	}
+	if _, err := c.Read(ctx, d, cache.ModeOffline); !errors.Is(err, archive.ErrNotFound) {
+		t.Fatalf("foreign configuration archived: %v", err)
+	}
+	s.raw.Host = d.Mgmt
+	out, err = c.Collect(ctx, d, func(context.Context, ops.Session, string) (capture.Capture, error) {
+		return capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, "other"), Outputs: []capture.Output{{Command: "runtime", RecordedAt: time.Now().UTC()}}}, nil
+	})
+	if failure.Primary(err) != failure.CodeProtocol || len(out.Outputs) != 1 || out.Outputs[0].Command != "config" {
+		t.Fatalf("mixed evidence from different views: outputs=%d err=%v", len(out.Outputs), err)
+	}
+	stored, ok, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt)
+	if err != nil || !ok || len(stored.Outputs) != 1 || stored.Outputs[0].Command != "config" {
+		t.Fatalf("unexpected command evidence on disk: outputs=%d err=%v", len(stored.Outputs), err)
+	}
+}

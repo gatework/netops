@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+## [0.25.0] - 2026-12-25
+
+- 新增 `collection.OpenConfigurations`、`ops.ConfigCapturer` 和 `ops.CaptureConfig`，通过已有会话端口读取并归档带证据的配置。缓存命中和离线读取无需加载设备凭据。
+- `apply.Run` 在现场基线检查通过后调用可选的 `WritePreparer`。部署可通过 `ops.Preflighter` 在检查点和首条写入意图之前拒绝整批命令。原 `ops.Session` 与 `ops.Dialer` 保持不变。
+
 ## [0.24.0] - 2026-12-04
 
 - 操作声明可按本次调用的授权范围生成目录，也可将采集限定到已获准的物理管理地址。

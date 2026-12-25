@@ -45,6 +45,7 @@ declared:
   - ./cli/cachecmd
   - ./term
   - ./ops
+  - ./collection
   - ./event
   - ./notify
   - ./job
@@ -185,7 +186,7 @@ rules:
 
   - name: stores persist domain values only
     packages: [./store, ./store/...]
-    deny: [./inventory, ./credential, ./bootstrap, ./term, ./ops]
+    deny: [./inventory, ./credential, ./bootstrap, ./term, ./ops, ./collection]
 
   - name: credentials know devices and secrets only
     packages: [./credential]
@@ -201,4 +202,9 @@ rules:
 
   - name: ops uses ports, never adapters
     packages: [./ops]
-    deny: [./store, ./store/..., ./inventory, ./credential, ./bootstrap, ./term]
+    deny: [./store, ./store/..., ./inventory, ./credential, ./bootstrap, ./term, ./collection]
+
+  - name: collection joins inventory and evidence stores through ops ports
+    packages: [./collection]
+    only_local: [./bootstrap, ./cache, ./capture, ./device, ./failure, ./inventory, ./ops,
+                 ./store/archive, ./store/environment, ./store/snapshot]
