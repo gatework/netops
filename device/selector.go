@@ -7,7 +7,7 @@ import (
 	"slices"
 	"strings"
 
-	"go4.org/netipx"
+	"github.com/gatework/netops/set/ipset"
 )
 
 // Selector picks devices matching an inclusion clause and no exclusion clause.
@@ -27,7 +27,7 @@ type clause []term
 
 type term struct {
 	key, value string
-	address    netipx.IPRange
+	address    ipset.Range
 }
 
 var attributeKeys = []string{"id", "hostname", "role", "site", "platform", "vendor", "model"}

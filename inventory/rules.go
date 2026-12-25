@@ -8,9 +8,9 @@ import (
 	"unicode"
 
 	"github.com/gobwas/glob"
-	"go4.org/netipx"
 
 	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/set/ipset"
 )
 
 // Classifier maps an inventory identity to a platform key. It is the port
@@ -61,7 +61,7 @@ const (
 // override, device rule (vendor + optional OS and model prefix), vendor
 // override, then the Classifier.
 type rules struct {
-	includeHosts, excludeHosts *netipx.IPSet
+	includeHosts, excludeHosts ipset.Set
 	names                      textRules
 	includePlatforms           []string
 	excludePlatforms           []string
@@ -128,20 +128,10 @@ func newRules(c NetdiscoConfig, cl Classifier) (*rules, error) {
 	return r, nil
 }
 
-// addressSet parses addresses, prefixes and ranges ("a-b", or "a-n" for
-// the last IPv4 octet).
-func addressSet(values []string) (*netipx.IPSet, error) {
-	var b netipx.IPSetBuilder
-	for _, v := range values {
-		span, err := device.ParseAddressRange(v)
-		if err != nil {
-			return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
-		}
-		b.AddRange(span)
-	}
-	s, err := b.IPSet()
+func addressSet(values []string) (ipset.Set, error) {
+	s, err := device.ParseAddressSet(values)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return ipset.Set{}, fmt.Errorf("%w: %w", ErrInvalid, err)
 	}
 	return s, nil
 }
@@ -236,7 +226,7 @@ func (r *rules) device(row Row) (device.Device, string) {
 	p := r.platform(row, addr)
 	switch {
 	case r.excludeHosts.Contains(addr),
-		len(r.includeHosts.Prefixes()) > 0 && !r.includeHosts.Contains(addr),
+		!r.includeHosts.IsEmpty() && !r.includeHosts.Contains(addr),
 		!r.names.selects(name),
 		p != "" && slices.Contains(r.excludePlatforms, p),
 		p != "" && len(r.includePlatforms) > 0 && !slices.Contains(r.includePlatforms, p):

@@ -21,9 +21,14 @@ netops 是 fabric、wireless 等运维工具共用的领域内核，替代已冻
 - 事件发布失败不改变操作结果（经 `Notify.OnError` 报告）；只有授权与租约会主动拒绝操作。租约冲突报告持有者，从不抢占未过期的租约。
 - `batch.Retry` 只用于只读任务；写操作（apply）从不重试或重放。
 
+## 集合
+
+`set` 与 `set/ipset` 属于本模块，生产和测试代码都只依赖集合包与标准库。调整区间存储前阅读 `set/doc.go` 和 `set/ipset/doc.go`。已发布的底层数组只读，算法变更必须通过两个包的独立逐点模型。
+
 ## 构建与检查
 
 ```sh
+make fuzz-set  # 修改集合算法、区间存储或文本解析时运行
 make check   # 提交前必须通过
 make fuzz    # 修改 parse、config、diff、device 选择器、change 编解码或 assess 策略时运行
 ```
