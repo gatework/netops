@@ -7,14 +7,15 @@ import (
 )
 
 func Example() {
-	var ports set.Set[uint16]
-	ports.Add(80, 80)
-	ports.Add(443, 443)
-	ports.Add(8080, 8082)
-	ports.Add(8083, 8085)
+	var b set.Builder[uint16]
+	b.Add(80, 80)
+	b.Add(443, 443)
+	b.Add(8080, 8082)
+	b.Add(8083, 8085)
 
+	ports := b.Build()
 	allowed := set.New(set.Range[uint16]{Min: 440, Max: 450})
-	fmt.Println(&ports)
+	fmt.Println(ports)
 	fmt.Println(ports.Contains(443))
 	fmt.Println(ports.Intersection(allowed))
 	fmt.Println(ports.Len())
@@ -28,7 +29,7 @@ func Example() {
 func ExampleSet_All() {
 	numbers := set.New(set.Range[int]{Min: -2, Max: 0}, set.Range[int]{Min: 4, Max: 5})
 	snapshot := numbers.All()
-	numbers.Add(1, 3)
+	numbers = numbers.Union(set.New(set.Range[int]{Min: 1, Max: 3}))
 	for r := range snapshot {
 		fmt.Println(r.Min, r.Max)
 	}
@@ -39,12 +40,11 @@ func ExampleSet_All() {
 	// {[-2,5]}
 }
 
-func ExampleSet_Clone() {
+func ExampleSet_Union() {
 	original := set.New(set.Range[int]{Min: 1, Max: 4})
-	cloned := original.Clone()
-	cloned.Merge(set.New(set.Range[int]{Min: 5, Max: 8}))
+	combined := original.Union(set.New(set.Range[int]{Min: 5, Max: 8}))
 	fmt.Println(original)
-	fmt.Println(cloned)
+	fmt.Println(combined)
 	// Output:
 	// {[1,4]}
 	// {[1,8]}

@@ -1,16 +1,26 @@
 # Shared gates come from the published go-standards; see standard.mk.
 include standard.mk
 
-CHECK_EXTRA := modverify
+CHECK_EXTRA := modverify set-stdlib
 
-.PHONY: modverify fuzz
+.PHONY: modverify fuzz fuzz-set set-stdlib
 modverify:
 	$(GO) mod verify
 
 FUZZTIME ?= 30s
 
-fuzz:
+# Both library and test imports in this subtree must stay self-contained.
+set-stdlib:
+	@deps=$$($(GO) list -deps -test -f '{{if not .Standard}}{{or .ForTest .ImportPath}}{{end}}' ./set/...) || exit 1; \
+	if echo "$$deps" | grep -Ev '^github.com/gatework/netops/set(/|[.]test$$|$$)'; then echo "unexpected set dependency"; exit 1; fi
+
+fuzz-set:
 	$(GO) test -run '^$$' -fuzz '^FuzzSet$$' -fuzztime $(FUZZTIME) ./set
+	$(GO) test -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME) ./set
+	$(GO) test -run '^$$' -fuzz '^FuzzSet$$' -fuzztime $(FUZZTIME) ./set/ipset
+	$(GO) test -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME) ./set/ipset
+
+fuzz: fuzz-set
 	$(GO) test -run '^$$' -fuzz FuzzNew -fuzztime $(FUZZTIME) ./parse
 	$(GO) test -run '^$$' -fuzz FuzzParse -fuzztime $(FUZZTIME) ./config
 	$(GO) test -run '^$$' -fuzz FuzzLines -fuzztime $(FUZZTIME) ./diff

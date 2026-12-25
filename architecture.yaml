@@ -7,6 +7,8 @@ declared:
   - ./operator
   - .
   - ./set
+  - ./set/internal/interval
+  - ./set/ipset
   - ./secret
   - ./failure
   - ./evidence
@@ -58,10 +60,22 @@ declared:
   - ./internal/fake
 
 rules:
-  - name: integer range sets depend only on the standard library
-    packages: [./set]
-    deny: [./..., github.com/..., golang.org/..., go4.org/..., go.yaml.in/..., gopkg.in/...]
+  - name: set packages have no third-party dependencies
+    packages: [./set/...]
+    deny: [github.com/..., golang.org/..., go4.org/..., go.yaml.in/..., gopkg.in/...]
     transitive: true
+
+  - name: interval storage has no local dependencies
+    packages: [./set/internal/interval]
+    deny: [./...]
+
+  - name: integer sets depend only on interval storage
+    packages: [./set]
+    only_local: [./set/internal/interval]
+
+  - name: IP sets share storage and the set relation
+    packages: [./set/ipset]
+    only_local: [./set, ./set/internal/interval]
 
   - name: netops never imports a consumer, a transport or a retired kernel
     packages: [./...]
@@ -84,9 +98,13 @@ rules:
     packages: [./secret, ./failure]
     deny: [./...]
 
-  - name: evidence and device are the base of the model
-    packages: [./evidence, ./device]
+  - name: evidence has no local dependencies
+    packages: [./evidence]
     deny: [./...]
+
+  - name: management selectors use only IP sets
+    packages: [./device]
+    only_local: [./set/ipset]
 
   - name: iface is a leaf
     packages: [./iface]
@@ -194,7 +212,7 @@ rules:
 
   - name: inventory loads devices
     packages: [./inventory]
-    only_local: [./device, ./secret, ./store/disk]
+    only_local: [./device, ./secret, ./store/disk, ./set/ipset]
 
   - name: bootstrap and term are generic tool plumbing
     packages: [./bootstrap, ./term]

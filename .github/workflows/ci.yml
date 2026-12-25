@@ -32,3 +32,5 @@ jobs:
           cache: false
       - name: Check (STANDARD.md MOD-5)
         run: make check
+      - name: Fuzz integer and IP sets
+        run: make fuzz-set

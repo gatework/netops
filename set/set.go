@@ -5,9 +5,10 @@ import (
 	"fmt"
 	"iter"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/gatework/netops/set/internal/interval"
 )
 
 // Integer permits every built-in integer type and types derived from them.
@@ -17,217 +18,205 @@ type Integer interface {
 }
 
 // Range describes the closed interval [Min, Max]. New normalizes reversed
-// endpoints. The zero value is the singleton containing zero, not an empty range.
+// endpoints. The zero value is the singleton containing zero.
 type Range[T Integer] struct {
 	Min T
 	Max T
 }
 
-// Relation describes set inclusion, not a total ordering of sets.
-type Relation uint8
-
-const (
-	// RelationUnknown is the zero value; Compare never returns it.
-	RelationUnknown Relation = iota
-	// RelationEqual means both sets contain exactly the same integers.
-	RelationEqual
-	// RelationSuperset means the receiver strictly contains the other set.
-	RelationSuperset
-	// RelationSubset means the receiver is a strict subset of the other set.
-	RelationSubset
-	// RelationOther means neither set contains the other, whether they overlap or not.
-	RelationOther
-)
-
-// Set stores integers as sorted, disjoint, non-adjacent closed ranges.
-// Its zero value is an empty set ready for use. Value copies are independent;
-// pointer copies refer to the same mutable object. See the package documentation
-// for the concurrency and snapshot contracts.
+// Set is an immutable set of integers. Its zero value is empty.
 type Set[T Integer] struct {
-	// A nil slice represents the zero-value empty set. Once published to a
-	// caller, a backing array is read-only; mutators build a replacement slice.
-	ranges []Range[T]
+	ranges []interval.Span[T]
 }
 
-var _ fmt.Stringer = (*Set[int])(nil)
+var _ fmt.Stringer = Set[int]{}
 
 // New copies and normalizes ranges, merging overlaps and adjacent intervals.
-// Endpoints may be reversed, and ranges may be provided in any order.
-// With no arguments it returns an empty set. It takes O(n log n) time.
-func New[T Integer](ranges ...Range[T]) *Set[T] {
-	owned := slices.Clone(ranges)
-	for i, r := range owned {
+// Endpoints may be reversed. It takes O(n log n) time and O(n) space.
+func New[T Integer](ranges ...Range[T]) Set[T] {
+	owned := make([]interval.Span[T], len(ranges))
+	for i, r := range ranges {
 		owned[i] = orderedRange(r.Min, r.Max)
 	}
-	slices.SortFunc(owned, func(a, b Range[T]) int {
-		if order := cmp.Compare(a.Min, b.Min); order != 0 {
-			return order
-		}
-		return cmp.Compare(a.Max, b.Max)
-	})
-
-	normalized := owned[:0]
-	for _, r := range owned {
-		normalized = appendRange(normalized, r)
-	}
-	return &Set[T]{ranges: normalized}
+	return Set[T]{ranges: normalize(owned)}
 }
 
-// Add includes the closed interval [lo, hi], swapping reversed endpoints.
-// It merges overlapping and adjacent ranges and takes O(n) time and space.
-func (s *Set[T]) Add(lo, hi T) {
-	s.ranges = unionRanges(s.ranges, []Range[T]{orderedRange(lo, hi)})
-}
-
-// Merge includes every integer in other, leaving other unchanged unless it is
-// the receiver itself. Merging a set with itself is safe and idempotent.
-// It takes O(n+m) time and space.
-func (s *Set[T]) Merge(other *Set[T]) {
-	s.ranges = unionRanges(s.ranges, other.ranges)
-}
-
-// Clone returns a set with its own copy of the stored ranges.
-func (s *Set[T]) Clone() *Set[T] {
-	return &Set[T]{ranges: slices.Clone(s.ranges)}
-}
-
-// Union returns an independent set containing every integer in either input.
-// Neither input is modified. It takes O(n+m) time and space.
-func (s *Set[T]) Union(other *Set[T]) *Set[T] {
-	return &Set[T]{ranges: unionRanges(s.ranges, other.ranges)}
-}
-
-// Intersection returns an independent set containing only integers present in
-// both inputs. Neither input is modified. It takes O(n+m) time and O(k) space,
-// where k is the number of output ranges.
-func (s *Set[T]) Intersection(other *Set[T]) *Set[T] {
-	result := &Set[T]{}
-	i, j := 0, 0
-	for i < len(s.ranges) && j < len(other.ranges) {
-		left, right := s.ranges[i], other.ranges[j]
-		if r, ok := intersectRange(left, right); ok {
-			result.ranges = appendRange(result.ranges, r)
-		}
-		if left.Max <= right.Max {
-			i++
-		}
-		if right.Max <= left.Max {
-			j++
+// Contains reports whether value belongs to s in O(log n) time.
+func (s Set[T]) Contains(value T) bool {
+	lo, hi := 0, len(s.ranges)
+	for lo < hi {
+		mid := lo + ((hi - lo) >> 1)
+		r := s.ranges[mid]
+		switch {
+		case value > r.Max:
+			lo = mid + 1
+		case value < r.Min:
+			hi = mid
+		default:
+			return true
 		}
 	}
-	return result
-}
-
-// Contains reports whether value belongs to s, using O(log n) time.
-func (s *Set[T]) Contains(value T) bool {
-	i := sort.Search(len(s.ranges), func(i int) bool {
-		return s.ranges[i].Max >= value
-	})
-	return i < len(s.ranges) && s.ranges[i].Min <= value
+	return false
 }
 
 // Equal reports whether both sets contain exactly the same integers.
-func (s *Set[T]) Equal(other *Set[T]) bool {
+func (s Set[T]) Equal(other Set[T]) bool {
 	return slices.Equal(s.ranges, other.ranges)
 }
 
-// IsSubset reports whether every integer in s also belongs to other.
-// Equality counts as inclusion; the empty set is a subset of every set.
-// It takes O(n+m) time without allocating.
-func (s *Set[T]) IsSubset(other *Set[T]) bool {
+// IsSubset reports whether every member of s is also in other, including equality.
+func (s Set[T]) IsSubset(other Set[T]) bool {
 	return other.IsSuperset(s)
 }
 
-// IsSuperset reports whether every integer in other also belongs to s.
-// Equality counts as inclusion; every set contains the empty set.
-// It takes O(n+m) time without allocating.
-func (s *Set[T]) IsSuperset(other *Set[T]) bool {
+// IsSuperset reports whether s includes every member of other, including equality.
+func (s Set[T]) IsSuperset(other Set[T]) bool {
+	a, b := s.ranges, other.ranges
+	if len(b) == 0 {
+		return true
+	}
+	if len(a) == 1 {
+		return a[0].Min <= b[0].Min && a[0].Max >= b[len(b)-1].Max
+	}
+	if len(a) == 0 || a[0].Min > b[0].Min || a[len(a)-1].Max < b[len(b)-1].Max {
+		return false
+	}
+	// A contiguous request cannot cross a gap in the covering set.
 	i := 0
-	for _, want := range other.ranges {
-		for i < len(s.ranges) && s.ranges[i].Max < want.Min {
-			i++
+	for _, want := range b {
+		for a[i].Max < want.Min {
+			i++ // The bounds check above guarantees a candidate.
 		}
-		if i == len(s.ranges) {
-			return false
-		}
-		have := s.ranges[i]
-		if have.Min > want.Min || have.Max < want.Max {
+		if a[i].Min > want.Min || a[i].Max < want.Max {
 			return false
 		}
 	}
 	return true
 }
 
-// IsProperSubset reports whether s is a subset of other and is not equal to it.
-func (s *Set[T]) IsProperSubset(other *Set[T]) bool {
+// IsProperSubset reports whether s is a strict subset of other.
+func (s Set[T]) IsProperSubset(other Set[T]) bool {
 	return !s.Equal(other) && s.IsSubset(other)
 }
 
-// IsProperSuperset reports whether s contains other and is not equal to it.
-func (s *Set[T]) IsProperSuperset(other *Set[T]) bool {
+// IsProperSuperset reports whether s strictly contains other.
+func (s Set[T]) IsProperSuperset(other Set[T]) bool {
 	return !s.Equal(other) && s.IsSuperset(other)
 }
 
-// Compare classifies s relative to other as equal, a strict superset, a strict
-// subset, or neither. RelationOther includes both disjoint and overlapping sets.
-func (s *Set[T]) Compare(other *Set[T]) Relation {
-	switch {
-	case s.Equal(other):
+// Overlaps reports whether s and other share at least one integer.
+func (s Set[T]) Overlaps(other Set[T]) bool {
+	a, b := s.ranges, other.ranges
+	if separated(a, b) {
+		return false
+	}
+	for len(a) > 0 && len(b) > 0 {
+		switch {
+		case a[0].Max < b[0].Min:
+			a = a[1:]
+		case b[0].Max < a[0].Min:
+			b = b[1:]
+		default:
+			return true
+		}
+	}
+	return false
+}
+
+// Compare classifies s relative to other. Inclusion takes precedence over
+// disjointness, so the empty set is a strict subset of any non-empty set.
+func (s Set[T]) Compare(other Set[T]) Relation {
+	if s.Equal(other) {
 		return RelationEqual
+	}
+	a, b := s.ranges, other.ranges
+	if len(a) > 0 && len(b) > 0 {
+		if a[len(a)-1].Max < b[0].Min || b[len(b)-1].Max < a[0].Min {
+			return RelationDisjoint
+		}
+		// Crossing first spans prove both intersection and a gap in each
+		// direction. Later spans cannot change that evidence.
+		x, y := a[0], b[0]
+		if x.Min < y.Min && y.Min <= x.Max && x.Max < y.Max ||
+			y.Min < x.Min && x.Min <= y.Max && y.Max < x.Max {
+			return RelationOverlap
+		}
+	}
+	switch {
 	case s.IsSuperset(other):
 		return RelationSuperset
 	case s.IsSubset(other):
 		return RelationSubset
+	case s.Overlaps(other):
+		return RelationOverlap
 	default:
-		return RelationOther
+		return RelationDisjoint
 	}
 }
 
-// Len returns the number of normalized ranges, not the number of integers.
-func (s *Set[T]) Len() int {
-	return len(s.ranges)
+// Size returns the number of integers in s, or (0, false) if it exceeds uint64.
+func (s Set[T]) Size() (uint64, bool) {
+	var total uint64
+	for _, r := range s.ranges {
+		// Modular subtraction gives the width even across signed zero.
+		width := uint64(r.Max) - uint64(r.Min)
+		if width >= ^uint64(0)-total {
+			return 0, false
+		}
+		total += width + 1
+	}
+	return total, true
 }
+
+// Len returns the number of normalized ranges, not the number of integers.
+func (s Set[T]) Len() int { return len(s.ranges) }
 
 // IsEmpty reports whether s contains no integers.
-func (s *Set[T]) IsEmpty() bool {
-	return len(s.ranges) == 0
-}
+func (s Set[T]) IsEmpty() bool { return len(s.ranges) == 0 }
 
-// Min returns the smallest integer and true, or the zero value and false if empty.
-func (s *Set[T]) Min() (T, bool) {
+// Min returns the smallest integer or (0, false) if empty.
+func (s Set[T]) Min() (T, bool) {
 	if s.IsEmpty() {
-		var zero T
-		return zero, false
+		return 0, false
 	}
 	return s.ranges[0].Min, true
 }
 
-// Max returns the largest integer and true, or the zero value and false if empty.
-func (s *Set[T]) Max() (T, bool) {
+// Max returns the largest integer or (0, false) if empty.
+func (s Set[T]) Max() (T, bool) {
 	if s.IsEmpty() {
-		var zero T
-		return zero, false
+		return 0, false
 	}
 	return s.ranges[len(s.ranges)-1].Max, true
 }
 
-// Ranges returns a copy of the normalized ranges, sorted by their lower bounds.
-// The result may be nil for an empty set. Editing it does not modify s.
-func (s *Set[T]) Ranges() []Range[T] {
-	return slices.Clone(s.ranges)
+// Ranges returns a copy of the canonical ranges in ascending order.
+func (s Set[T]) Ranges() []Range[T] {
+	if s.IsEmpty() {
+		return nil
+	}
+	out := make([]Range[T], s.Len())
+	for i, r := range s.ranges {
+		out[i] = Range[T](r)
+	}
+	return out
 }
 
-// All returns a reusable iterator over the ranges present when All is called.
-// Later mutations of s do not change this snapshot, including mutations during
-// iteration. The iterator stops as soon as yield returns false.
-func (s *Set[T]) All() iter.Seq[Range[T]] {
-	return slices.Values(s.ranges)
+// All returns a reusable snapshot iterator over the ranges in ascending order.
+func (s Set[T]) All() iter.Seq[Range[T]] {
+	return func(yield func(Range[T]) bool) {
+		for _, r := range s.ranges {
+			if !yield(Range[T](r)) {
+				return
+			}
+		}
+	}
 }
 
 // String formats s as ascending closed ranges, for example "{[1,4], [7,10]}".
 // The empty set is "{}". Endpoints use decimal notation, including for types
 // that define their own formatting methods.
-func (s *Set[T]) String() string {
+func (s Set[T]) String() string {
 	var b strings.Builder
 	// Writes to strings.Builder cannot fail.
 	_ = b.WriteByte('{')
@@ -245,61 +234,28 @@ func (s *Set[T]) String() string {
 	return b.String()
 }
 
-func orderedRange[T Integer](lo, hi T) Range[T] {
-	if lo > hi {
-		lo, hi = hi, lo
-	}
-	return Range[T]{Min: lo, Max: hi}
-}
-
-// appendRange merges next into an owned output slice. Its caller supplies
-// normalized ranges in nondecreasing order of their lower bounds.
-func appendRange[T Integer](ranges []Range[T], next Range[T]) []Range[T] {
-	if len(ranges) == 0 {
-		return append(ranges, next)
-	}
-	last := &ranges[len(ranges)-1]
-	// Subtract only after proving next.Min exceeds a representable integer,
-	// so this cannot underflow for signed or unsigned types.
-	if next.Min > last.Max && next.Min-1 > last.Max {
-		return append(ranges, next)
-	}
-	last.Max = max(last.Max, next.Max)
-	return ranges
-}
-
-func unionRanges[T Integer](left, right []Range[T]) []Range[T] {
-	result := make([]Range[T], 0, max(len(left), len(right)))
-	i, j := 0, 0
-	for i < len(left) && j < len(right) {
-		if left[i].Min <= right[j].Min {
-			result = appendRange(result, left[i])
-			i++
-			continue
-		}
-		result = appendRange(result, right[j])
-		j++
-	}
-	for _, r := range left[i:] {
-		result = appendRange(result, r)
-	}
-	for _, r := range right[j:] {
-		result = appendRange(result, r)
-	}
-	return result
-}
-
-func intersectRange[T Integer](left, right Range[T]) (Range[T], bool) {
-	lo, hi := max(left.Min, right.Min), min(left.Max, right.Max)
-	if lo > hi {
-		return Range[T]{}, false
-	}
-	return Range[T]{Min: lo, Max: hi}, true
-}
-
 func formatInteger[T Integer](value T) string {
 	if value < 0 {
 		return strconv.FormatInt(int64(value), 10)
 	}
 	return strconv.FormatUint(uint64(value), 10)
 }
+
+func orderedRange[T Integer](lo, hi T) interval.Span[T] {
+	return interval.Span[T]{Min: min(lo, hi), Max: max(lo, hi)}
+}
+
+func normalize[T Integer](rs []interval.Span[T]) []interval.Span[T] {
+	// Already canonical input needs neither a sort nor a second copy.
+	for i := 1; i < len(rs); i++ {
+		if rs[i-1].Max >= rs[i].Min || rs[i-1].Max == rs[i].Min-1 {
+			return interval.Normalize(rs, integerOrder[T]{})
+		}
+	}
+	return rs
+}
+
+type integerOrder[T Integer] struct{}
+
+func (integerOrder[T]) Compare(a, b T) int { return cmp.Compare(a, b) }
+func (integerOrder[T]) Prev(v T) T         { return v - 1 }

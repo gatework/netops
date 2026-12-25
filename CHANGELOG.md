@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-25
+
+### Changed
+
+- **破坏性变更**。`netops/set` 改用不可变集合值，批量构造使用 `Builder`。`RelationOther` 拆为部分重叠与相离，旧编号 4 不再有效。参见[迁移指南](set/MIGRATION.md)。
+- 新增 `netops/set/ipset`，支持 IPv4、IPv6、CIDR、地址区间、覆盖判断、并交差和精确前缀分解。文本列表最多 8 MiB、65,536 项。
+- `device.ParseAddressRange` 返回 `ipset.Range`。新增 `device.ParseAddressSet` 汇总管理地址，保留 IPv4 尾段缩写和映射规则。库存过滤按规范区间查询。模块移除 `go4.org/netipx`。
+
 ## [0.25.0] - 2026-12-25
 
 - 新增 `collection.OpenConfigurations`、`ops.ConfigCapturer` 和 `ops.CaptureConfig`，通过已有会话端口读取并归档带证据的配置。缓存命中和离线读取无需加载设备凭据。

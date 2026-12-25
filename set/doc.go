@@ -1,18 +1,17 @@
-// Package set provides mutable sets of integers stored as closed ranges.
+// Package set represents immutable integer sets using closed ranges.
+// For IPv4 and IPv6 addresses use github.com/gatework/netops/set/ipset.
 //
-// A Set keeps its ranges sorted, disjoint, and non-adjacent. Operations depend
-// on the number of ranges, not on the number of integers they cover: the entire
-// uint64 domain can be stored in one range. Signed and unsigned integer types,
-// including types defined with those underlying types, are supported.
+// A Set is a small value. The zero value is empty. Ranges are sorted,
+// disjoint, and non-adjacent. Costs depend on the number of ranges, even
+// when a single range covers the entire uint64 domain.
 //
-// The zero value of Set is an empty set. New and Add accept endpoints in either
-// order. Add and Merge update the receiver; Union, Intersection, Difference,
-// and Clone return independent sets. Parse and Compact read and write the
-// "1-4,7" range-list notation used for VLAN and port lists. Nil *Set receivers and arguments are not supported.
+// New and Builder.Add accept endpoints in either order. Parse and Compact
+// use decimal range lists such as "1-4,7" for VLANs and ports. Parse rejects
+// descending ranges. Len counts ranges and Size counts individual members.
 //
-// Stored range slices are never modified after publication. Copying a Set value
-// therefore gives an independent set, and All returns a reusable snapshot.
-// Copying a *Set pointer still refers to the same mutable object. Concurrent
-// reads are safe when no goroutine writes to that object; callers must
-// synchronize concurrent reads and writes to the same Set.
+// Stored arrays are immutable after publication. Assignment, operations
+// returning a Set, and All snapshots may share them. Ranges returns a copy.
+// Concurrent reads are safe. As with any variable, assignment and decoding
+// via UnmarshalText require exclusive access to the destination variable.
+// Builders are mutable and must not be shared without synchronization.
 package set
