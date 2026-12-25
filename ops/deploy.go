@@ -308,6 +308,28 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C]) Outcome
 	return o
 }
 
+func (r DeployRequest[C]) prepare(ctx context.Context, s Session, p *change.Plan[C], o *Outcome, commands []change.Command) error {
+	var name string
+	if r.Checkpoint {
+		if !s.CanCheckpoint() {
+			return failure.New(failure.CodeUnsupported, "checkpoint")
+		}
+		name = checkpointName(p.Meta().ID)
+	}
+	if pf, ok := s.(Preflighter); ok {
+		if err := pf.Preflight(ctx, commands, name, r.Save); err != nil {
+			return err
+		}
+	}
+	if name != "" {
+		if err := s.Checkpoint(ctx, name); err != nil {
+			return err
+		}
+		o.Checkpoint = name
+	}
+	return nil
+}
+
 func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan[C], journal apply.Journal, o *Outcome) error {
 	d := p.Target()
 	var before health.Snapshot
@@ -318,22 +340,12 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 			return err
 		}
 	}
-	execute := r.Mode == apply.ModeExecute
-	if execute && r.Checkpoint {
-		if !s.CanCheckpoint() {
-			o.Codes = append(o.Codes, failure.CodeUnsupported)
-			return failure.New(failure.CodeUnsupported, "checkpoint")
-		}
-		name := checkpointName(p.Meta().ID)
-		if err := s.Checkpoint(ctx, name); err != nil {
-			o.Codes = append(o.Codes, failure.Primary(err))
-			return err
-		}
-		o.Checkpoint = name
+	prepare := func(ctx context.Context, commands []change.Command) error {
+		return r.prepare(ctx, s, p, o, commands)
 	}
 	read := func(ctx context.Context) (C, error) { return r.Read(ctx, s, p) }
 	rec, err := apply.Run(ctx, apply.Request[C]{
-		Plan: p, Session: sessionApplier[C]{read: read, s: s}, Journal: journal,
+		Plan: p, Session: sessionApplier[C]{read: read, s: s, prepare: prepare}, Journal: journal,
 		Mode: r.Mode, Redact: r.Redact, Now: r.Now,
 	})
 	o.Record = rec
@@ -412,15 +424,32 @@ func checkpointName(planID string) string {
 	return "netops_" + name
 }
 
+// Preflighter is an optional capability for a group of Write calls.
+// Checkpoint and save are included in preflight before any changes.
+type Preflighter interface {
+	Preflight(ctx context.Context, commands []change.Command, checkpoint string, save bool) error
+}
+
 type sessionApplier[C any] struct {
-	read func(context.Context) (C, error)
-	s    Session
+	prepare func(context.Context, []change.Command) error
+	read    func(context.Context) (C, error)
+	s       Session
 }
 
 func (a sessionApplier[C]) Read(ctx context.Context) (C, error) { return a.read(ctx) }
 
 func (a sessionApplier[C]) Write(ctx context.Context, cmd change.Command) error {
 	return a.s.Write(ctx, cmd)
+}
+
+func (a sessionApplier[C]) PrepareWrites(ctx context.Context, commands []change.Command) error {
+	if a.prepare != nil {
+		return a.prepare(ctx, commands)
+	}
+	if pf, ok := a.s.(Preflighter); ok {
+		return pf.Preflight(ctx, commands, "", false)
+	}
+	return nil
 }
 
 // RollbackRequest undoes one executed plan with its inverse.

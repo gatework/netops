@@ -133,6 +133,13 @@ type Session[C any] interface {
 	Write(ctx context.Context, cmd change.Command) error
 }
 
+// WritePreparer optionally checks the complete reviewed batch. It runs
+// after a successful live precheck and before the first durable intent.
+// Implementations may reject a batch, but cannot change the approved plan.
+type WritePreparer interface {
+	PrepareWrites(ctx context.Context, commands []change.Command) error
+}
+
 // Journal persists execution records. Write must be durable when it
 // returns nil.
 type Journal interface {
@@ -174,10 +181,11 @@ func Run[C any](ctx context.Context, req Request[C]) (Record, error) {
 }
 
 type run[C any] struct {
-	req    Request[C]
-	rec    Record
-	stage  Stage
-	before C
+	commands []change.Command
+	req      Request[C]
+	rec      Record
+	stage    Stage
+	before   C
 }
 
 func newRun[C any](req Request[C]) (*run[C], error) {
@@ -202,7 +210,7 @@ func newRun[C any](req Request[C]) (*run[C], error) {
 	for i, c := range cmds {
 		texts[i] = req.Redact.Redact(c.Display())
 	}
-	return &run[C]{req: req, rec: Record{
+	return &run[C]{req: req, commands: cmds, rec: Record{
 		Schema: SchemaVersion,
 		Identity: Identity{
 			Device: req.Plan.Target(), PlanID: req.Plan.Meta().ID,
@@ -232,7 +240,13 @@ func (r *run[C]) execute(ctx context.Context) (Record, error) {
 	case r.req.Mode == ModeDryRun:
 		return r.finish(ctx, StatusDryRun)
 	}
-	for i, cmd := range r.req.Plan.Commands() {
+	commands := r.commands
+	if prep, ok := r.req.Session.(WritePreparer); ok {
+		if err := prep.PrepareWrites(ctx, slices.Clone(commands)); err != nil {
+			return r.fail(ctx, err)
+		}
+	}
+	for i, cmd := range commands {
 		if err := r.write(ctx, i, cmd); err != nil {
 			return r.fail(ctx, err)
 		}

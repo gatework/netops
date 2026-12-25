@@ -197,3 +197,38 @@ func TestExplicitModeAndCloseReceipt(t *testing.T) {
 		t.Fatalf("close and journal failure: %+v, %v", r, err)
 	}
 }
+
+type batchSession struct {
+	session
+	reviews int
+}
+
+func (s *batchSession) PrepareWrites(_ context.Context, commands []change.Command) error {
+	s.reviews++
+	commands[0].Text = "unexpected"
+	return nil
+}
+
+func TestRunFreezesCommandsAndSkipsUnneededReviews(t *testing.T) {
+	t.Parallel()
+	base := fake.Config{"hostname sw1"}
+	for _, tc := range []struct {
+		name string
+		mode apply.Mode
+		cfg  fake.Config
+		want []string
+	}{
+		{"execute", apply.ModeExecute, base, []string{"ntp 1"}},
+		{"dry run", apply.ModeDryRun, base, nil},
+		{"satisfied", apply.ModeExecute, fake.Config{"hostname sw1", "ntp 1"}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			s := &batchSession{session: session{cfg: slices.Clone(tc.cfg)}}
+			r, err := apply.Run(t.Context(), apply.Request[fake.Config]{Plan: newPlan(t, base, "ntp 1"), Mode: tc.mode, Session: s, Journal: &journal{}})
+			if err != nil || !r.Status.Success() || s.reviews != len(tc.want) || !slices.Equal(s.writes, tc.want) || !slices.Equal(r.Commands, []string{"ntp 1"}) {
+				t.Fatalf("reviews=%d writes=%v record=%+v err=%v", s.reviews, s.writes, r, err)
+			}
+		})
+	}
+}
