@@ -12,8 +12,10 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"time"
 
-	_ "modernc.org/sqlite" // register the SQLite driver
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 
 	"github.com/gatework/netops/store/disk"
 )
@@ -84,13 +86,38 @@ func openWriter(ctx context.Context, path, name string, adopt bool) (*DB, error)
 	// Keep the last committed generation available to read-only queries while a
 	// collector streams its transaction. Check identity before changing journal mode.
 	var mode string
-	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode); err != nil {
+	if err := retryBusy(ctx, func(ctx context.Context) error {
+		return db.QueryRowContext(ctx, "PRAGMA journal_mode=WAL").Scan(&mode)
+	}); err != nil {
 		return nil, errors.Join(fmt.Errorf("environment: enable WAL: %w", err), db.Close())
 	}
 	if mode != "wal" {
 		return nil, errors.Join(errors.New("environment: SQLite did not enable WAL"), db.Close())
 	}
 	return &DB{db}, nil
+}
+
+// Concurrent initializers can both hold read locks while switching to WAL.
+// SQLite skips its busy handler when waiting could deadlock. Retry only the
+// idempotent mode switch, never the initialization or collection transaction.
+func retryBusy(ctx context.Context, attempt func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	for delay := time.Millisecond; ; delay = min(delay*2, 100*time.Millisecond) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := attempt(ctx)
+		// Extended SQLite result codes carry their primary code in the low byte.
+		if e, ok := errors.AsType[*sqlite.Error](err); !ok || e.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+	}
 }
 
 func fileURI(path string) string {
