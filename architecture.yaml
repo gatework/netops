@@ -5,6 +5,8 @@
 # netops never imports a transport.
 declared:
   - ./operator
+  - ./operator/replay
+  - ./operator/replay/replaytest
   - .
   - ./set
   - ./set/internal/interval
@@ -84,6 +86,7 @@ rules:
     deny: [github.com/gatework/fabric/..., github.com/gatework/wireless/..., github.com/gatework/go-vxlan/...,
            github.com/gatework/baseline/..., github.com/gatework/swtele/..., github.com/gatework/bam-cli/...,
            github.com/gatework/motor/..., github.com/gatework/netops-cli/..., github.com/gatework/net-mcp/...,
+           github.com/gatework/expect/..., github.com/gatework/netparse/...,
            github.com/gatework/firemon/..., github.com/gatework/net-connector/..., github.com/gatework/go-expect/...,
            github.com/gatework/go-wireless/..., github.com/gatework/go-netops/..., github.com/gatework/parser/...]
     transitive: true
@@ -250,3 +253,11 @@ rules:
     packages: [./collection]
     only_local: [./bootstrap, ./cache, ./capture, ./device, ./failure, ./inventory, ./ops,
                  ./store/archive, ./store/environment, ./store/snapshot]
+
+  - name: replay delegates domain projections to consumer callbacks
+    packages: [./operator/replay]
+    only_local: [./bootstrap, ./operator, ./device, ./capture, ./cache, ./evidence, ./store/environment]
+
+  - name: production adapters do not depend on the replay test fixture
+    packages: [./operator, ./operator/replay]
+    deny: [./operator/replay/replaytest]

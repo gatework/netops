@@ -70,6 +70,10 @@ type DeployRequest[C any] struct {
 	// Authorize, when set, must allow every planned device before anything
 	// runs; one refusal refuses the whole change set.
 	Authorize func(device.Device) error
+	// Reauthorize is an optional live grant check. Pass Authorize here as
+	// well for revocable grants. Different targets may call it concurrently.
+	// A refusal stops this device and counts against the wave failure budget.
+	Reauthorize func(device.Device) error
 	// Leases, when set, leases each wave's devices (by lease.Key, the
 	// management address) before any session opens
 	// and releases them after the wave, so other tools cannot change them
@@ -409,7 +413,7 @@ func (r DeployRequest[C]) approve(set evidence.Digest) governance.Decision {
 // device persists the planned receipt before even opening the device.
 func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C], journal apply.Journal) Outcome {
 	var plan apply.Plan[C] = p
-	req := apply.Request[C]{Journal: journal, Mode: r.Mode, Redact: r.Redact, Now: r.Now}
+	req := apply.Request[C]{Journal: journal, Mode: r.Mode, Redact: r.Redact, Now: r.Now, Reauthorize: r.Reauthorize}
 	if r.rollback != nil {
 		plan = approvedRollback[C]{r.rollback}
 	}

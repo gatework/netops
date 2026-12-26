@@ -28,6 +28,12 @@ const (
 	SourceUnavailable Source = "unavailable"
 )
 
+// Available reports whether the source describes existing evidence.
+// Fallback evidence still carries a gap and is not a successful refresh.
+func (s Source) Available() bool {
+	return s == SourceCollected || s == SourceReused || s == SourceFallback || s == SourceStored
+}
+
 // CommandReceipt contains metadata only. Device responses stay in the private store.
 type CommandReceipt struct {
 	Digest     evidence.Digest `json:"sha256,omitempty"`
@@ -44,6 +50,17 @@ type DimensionReceipt struct {
 	Source     Source             `json:"source"`
 	ObservedAt time.Time          `json:"observed_at,omitzero"`
 	Commands   []CommandReceipt   `json:"commands,omitempty"`
+}
+
+// MatchesCommand checks the identity, source and timestamp of a single-command
+// dimension. A matched receipt can still describe failure or partial coverage.
+// The caller checks usability and verifies the bytes against the digest.
+func (d DimensionReceipt) MatchesCommand(command string) bool {
+	if command == "" || !d.Status.Valid() || !d.Source.Available() || d.ObservedAt.IsZero() || len(d.Commands) != 1 {
+		return false
+	}
+	c := d.Commands[0]
+	return c.Command == command && c.Digest.Valid() && c.Source == d.Source && c.ObservedAt.Equal(d.ObservedAt)
 }
 
 // Receipt reports the evidence and persistence outcome for one selected device.

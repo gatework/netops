@@ -88,9 +88,8 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 		if err := ctx.Err(); err != nil {
 			return all, errors.Join(append(errs, err)...)
 		}
-		part, err := s.Collect(ctx, commands)
-		part, err = BindCapture(d, part, err)
-		if failure.Primary(err) == failure.CodeProtocol {
+		part, err := collectCommands(ctx, s, d, commands)
+		if failure.Primary(err) == failure.CodeProtocol && part.Empty() {
 			return capture.Capture{}, err
 		}
 		if part.Prompt != "" {
@@ -105,6 +104,31 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 		}
 	}
 	return all, errors.Join(errs...)
+}
+
+// Freeze the request across the session boundary. A custom session must not
+// be able to expand its own authority by changing the slice it receives.
+func collectCommands(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
+	c, err := s.Collect(ctx, slices.Clone(commands))
+	c, err = BindCapture(d, c, err)
+	if c.Empty() {
+		return c, err
+	}
+	allowed := make(map[string]bool, len(commands))
+	for _, cmd := range commands {
+		allowed[cmd] = true
+	}
+	out := c
+	out.Outputs = make([]capture.Output, 0, len(c.Outputs))
+	for _, o := range c.Outputs {
+		if allowed[o.Command] {
+			out.Outputs = append(out.Outputs, o)
+		}
+	}
+	if len(out.Outputs) != len(c.Outputs) {
+		err = errors.Join(failure.New(failure.CodeProtocol, "collect").Because("unexpected_command"), err)
+	}
+	return out, err
 }
 
 func checkCommands(c capture.Capture, cmds []string) error {

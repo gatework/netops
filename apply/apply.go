@@ -174,6 +174,10 @@ const DefaultPersistTimeout = 10 * time.Second
 // Request is one execution.
 type Request[C any] struct {
 	Plan Plan[C]
+	// Reauthorize rechecks the captured target before live write preflight
+	// and after each durable intent, just before invoking the device. It
+	// does not replace initial authorization or run on read-only attempts.
+	Reauthorize func(device.Device) error
 	// Checkpoint is the name of the checkpoint to take after live preflight.
 	Checkpoint string
 	Journal    Journal

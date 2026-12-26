@@ -38,6 +38,9 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 		helpErr = usage.Execute(out, cmd)
 	})
 	cmd, err := root.ExecuteContextC(ctx)
+	if cmd != nil {
+		recordCommand(ctx, cmd.CommandPath())
+	}
 	if writeErr := out.Err(); writeErr != nil {
 		return cmd, fmt.Errorf("写入标准输出失败: %w", writeErr)
 	}

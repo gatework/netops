@@ -82,6 +82,24 @@ func TestRollbackRequiresIndependentReviewAndMatchingState(t *testing.T) {
 				t.Fatal(r, err)
 			}
 			dev.SetConfig("hostname sw", "ntp 1")
+			checks := 0
+			revoked := req
+			revoked.Reauthorize = func(device.Device) error {
+				checks++
+				if checks == 1 {
+					return nil
+				}
+				return ops.ErrUnauthorized
+			}
+			r, err = ops.Rollback(ctx, revoked)
+			stage := apply.StageWrite
+			if method == ops.RestoreCheckpoint {
+				stage = apply.StageRestore
+			}
+			if !errors.Is(err, ops.ErrUnauthorized) || r.Stage != stage || r.Sent() || r.Status != apply.StatusFailed ||
+				!slices.Equal(dev.Config(), []string{"hostname sw", "ntp 1"}) || len(dev.Writes()) != 1 {
+				t.Fatalf("authorization revoked after restore preflight: %+v %v", r, err)
+			}
 			r, err = ops.Rollback(ctx, req)
 			if err != nil || r.Status != apply.StatusVerified || r.Identity.PlanDigest != digest || r.Identity.Attempt == rec.Identity.Attempt || !slices.Equal(dev.Config(), []string{"hostname sw"}) {
 				t.Fatal(r, err)
@@ -93,7 +111,7 @@ func TestRollbackRequiresIndependentReviewAndMatchingState(t *testing.T) {
 				t.Fatal(r)
 			}
 			r, err = ops.Rollback(ctx, req)
-			if err != nil || r.Status != apply.StatusSatisfied || r.Sent() || st.releases != 3 {
+			if err != nil || r.Status != apply.StatusSatisfied || r.Sent() || st.releases != 4 {
 				t.Fatal(r, err)
 			}
 		})

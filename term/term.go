@@ -202,7 +202,9 @@ func RunQuiet(ctx context.Context, in *os.File, stderr io.Writer, run func(conte
 	defer func() {
 		if err := restore(); err != nil {
 			fmt.Fprintln(stderr, err)
-			code = 1
+			if code != ExitUndecided {
+				code = ExitError
+			}
 		}
 	}()
 	return run(ctx)

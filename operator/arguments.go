@@ -5,6 +5,9 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
+
+	"github.com/google/jsonschema-go/jsonschema"
 
 	"github.com/gatework/netops/term"
 )
@@ -120,4 +123,24 @@ func NextAction(op Operation, args map[string]any) (map[string]any, error) {
 	delete(httpArgs, "environment")
 	module, _, _ := strings.Cut(op.ID, ".")
 	return map[string]any{"operation": op.ID, "arguments": maps.Clone(args), "cli": argv, "http": map[string]any{"endpoint": "/mcp/" + module, "tool": strings.ReplaceAll(op.ID, ".", "_"), "arguments": httpArgs}}, nil
+}
+
+// InputValidator compiles an input contract once for native handlers also
+// called without a Registry. It does not confer any operation grants.
+func InputValidator(schema map[string]any) func(map[string]any) error {
+	schema = cloneJSONObject(schema)
+	compile := sync.OnceValues(func() (*jsonschema.Resolved, error) { return resolve(schema) })
+	return func(args map[string]any) error {
+		validator, err := compile()
+		if err != nil {
+			return err
+		}
+		if args == nil {
+			args = map[string]any{}
+		}
+		if !wireValid(validator, args) {
+			return invalidArguments(schema, args)
+		}
+		return nil
+	}
 }

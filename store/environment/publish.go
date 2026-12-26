@@ -126,35 +126,80 @@ func ReceiptMembers(receipts []cache.Receipt, captures []capture.Capture) ([]Mem
 // AttestedMember binds verified command bytes to the receipt's device and time.
 func AttestedMember(r cache.Receipt, c capture.Capture) (Member, error) {
 	m := Member{Device: r.Device, Receipt: r, Capture: capture.Capture{Host: r.Device.Mgmt, DeviceKey: r.DeviceKey(), Prompt: c.Prompt}}
-	if !c.Empty() && (c.Host != r.Device.Mgmt || c.DeviceKey != "" && c.DeviceKey != r.DeviceKey()) {
-		return Member{}, errors.New("environment: capture identity mismatch")
+	proofs, err := matchCommands(r, c)
+	if err != nil {
+		return Member{}, err
 	}
-	// A guarded procedure can repeat the same command at different times.
+	for i, p := range proofs {
+		if p.Digest != "" {
+			m.Capture.Outputs = append(m.Capture.Outputs, c.Outputs[i])
+		}
+	}
+	return m, nil
+}
+
+// ErrUnattestedCommand marks an output without a command-level witness.
+// Legacy imports may have only dimension summaries. Never infer the missing
+// proof from the body that is being verified.
+var ErrUnattestedCommand = errors.New("environment: unattested command")
+
+// MatchCommands returns one receipt per output, in capture order. Unlike
+// AttestedMember, it rejects any extra bytes not covered by the receipt.
+func MatchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
+	proofs, err := matchCommands(r, c)
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range proofs {
+		if p.Digest == "" {
+			return nil, ErrUnattestedCommand
+		}
+	}
+	return proofs, nil
+}
+
+// A probe shared by dimensions can have several references. Within one
+// procedure each repeated invocation consumes its own output, even when
+// the clock and bytes are identical.
+func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
+	if !c.Empty() && (c.Host != r.Device.Mgmt || c.DeviceKey != "" && c.DeviceKey != r.DeviceKey()) {
+		return nil, errors.New("environment: capture identity mismatch")
+	}
 	type identity struct {
 		command string
 		digest  evidence.Digest
 		at      time.Time
 		failure failure.Code
 	}
-	wanted := map[identity]bool{}
+	positions := make(map[identity][]int, len(c.Outputs))
+	for i, o := range c.Outputs {
+		key := identity{o.Command, o.Digest(), o.RecordedAt.UTC(), o.Failure}
+		positions[key] = append(positions[key], i)
+	}
+	out := make([]cache.CommandReceipt, len(c.Outputs))
 	for _, dim := range r.Dimensions {
+		used := map[identity]int{}
+		last := map[string]int{}
 		for _, cr := range dim.Commands {
-			if cr.Digest != "" {
-				wanted[identity{cr.Command, cr.Digest, cr.ObservedAt.UTC(), cr.Failure}] = true
+			if cr.Digest == "" {
+				continue
 			}
+			cr.ObservedAt = cr.ObservedAt.UTC()
+			key := identity{cr.Command, cr.Digest, cr.ObservedAt, cr.Failure}
+			n := used[key]
+			if n >= len(positions[key]) {
+				return nil, fmt.Errorf("environment: command receipt mismatch on %s", r.Device.ID)
+			}
+			i := positions[key][n]
+			if i < last[cr.Command] || out[i].Digest != "" && out[i] != cr {
+				return nil, errors.New("environment: conflicting command receipt")
+			}
+			last[cr.Command] = i + 1
+			used[key]++
+			out[i] = cr
 		}
 	}
-	for _, o := range c.Outputs {
-		id := identity{o.Command, o.Digest(), o.RecordedAt.UTC(), o.Failure}
-		if wanted[id] {
-			m.Capture.Outputs = append(m.Capture.Outputs, o)
-			delete(wanted, id)
-		}
-	}
-	if len(wanted) > 0 {
-		return Member{}, fmt.Errorf("environment: command receipt mismatch on %s", r.Device.ID)
-	}
-	return m, nil
+	return out, nil
 }
 
 // PublishBackup publishes a finished native-configuration batch and returns its immutable ID.

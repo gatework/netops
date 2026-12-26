@@ -68,6 +68,14 @@ type Probes interface {
 	ProbeCommands(d device.Device, dims []evidence.Dimension) []string
 }
 
+// OptionalProbes adds a separate best-effort read after the required probes.
+// Its output never satisfies a missing required command or changes the cache
+// dimensions. Only the probe definition can opt in, never the session.
+type OptionalProbes interface {
+	Probes
+	OptionalCommands(d device.Device) []string
+}
+
 // ProbeTable is a platform-independent Probes.
 type ProbeTable map[evidence.Dimension]string
 

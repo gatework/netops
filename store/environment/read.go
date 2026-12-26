@@ -23,6 +23,32 @@ type generation struct {
 	header []byte
 }
 
+type privateEnvironmentKey struct{}
+
+// WithPrivateEnvironment binds all nested environment reads in this request
+// to one private store. The guard is checked inside each stable read, even
+// when a domain reopens the file after a different domain inspected it.
+func WithPrivateEnvironment(ctx context.Context, name string) context.Context {
+	if prior, ok := ctx.Value(privateEnvironmentKey{}).(string); ok && prior != name {
+		name = ""
+	}
+	return context.WithValue(ctx, privateEnvironmentKey{}, name)
+}
+
+func checkPrivate(ctx context.Context, db *sql.DB, name string) error {
+	if !validName.MatchString(name) {
+		return ErrReplayUnavailable
+	}
+	var ok bool
+	if err := db.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM metadata)=1 AND EXISTS(SELECT 1 FROM metadata WHERE environment=? AND private=1)", name).Scan(&ok); err != nil {
+		return fmt.Errorf("environment: verify identity: %w", err)
+	}
+	if !ok {
+		return ErrReplayUnavailable
+	}
+	return nil
+}
+
 // Read uses a read-only SQLite VFS with the WAL index in memory. Neither a closed
 // WAL database nor an active WAL needs a writable -shm file. The VFS does not
 // lock a concurrent writer, so discard any result spanning a file-generation change.
@@ -30,6 +56,11 @@ func Read(ctx context.Context, path string, query func(*sql.DB) error) error {
 	return ReadSQLite(ctx, path, func(db *sql.DB) error {
 		if err := checkVersion(ctx, db); err != nil {
 			return err
+		}
+		if name, ok := ctx.Value(privateEnvironmentKey{}).(string); ok {
+			if err := checkPrivate(ctx, db, name); err != nil {
+				return err
+			}
 		}
 		return query(db)
 	})

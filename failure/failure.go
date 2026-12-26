@@ -179,6 +179,9 @@ func Cancelled(err error) bool {
 func direct(err error) Code {
 	if c, ok := err.(Coded); ok {
 		if code := c.FailureCode(); code != CodeUnset {
+			if !code.Valid() {
+				return CodeInternal
+			}
 			return code
 		}
 	}

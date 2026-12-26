@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -140,5 +141,94 @@ func TestCollectionHookCannotRewriteEvidence(t *testing.T) {
 	c, ok, err := st.Load(t.Context(), d.Mgmt)
 	if err != nil || !ok || len(c.Outputs) != 1 || c.Outputs[0].Raw != "original" || c.DeviceKey != cache.DeviceKey(d, "lab") || d.Labels["view"] != "lab" {
 		t.Fatal("hook changed persisted evidence", err)
+	}
+}
+
+func TestUnrequestedOutputNeverReachesSnapshot(t *testing.T) {
+	d := devices(1)[0]
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := attributedSession{capture.Capture{Outputs: []capture.Output{{Command: "show clients", Raw: "expected", RecordedAt: t0}, {Command: "unrequested", Raw: "private", RecordedAt: t0}}}}
+	seen := false
+	rep, err := ops.Collect(t.Context(), ops.CollectRequest{Devices: []device.Device{d}, Dimensions: []evidence.Dimension{"clients"}, Probes: probes, Dialer: s, Snapshots: st,
+		OnCapture: func(_ context.Context, _ device.Device, c capture.Capture) error {
+			seen = true
+			if len(c.Outputs) != 1 || c.Outputs[0].Command != "show clients" {
+				t.Error("unexpected response reached callback")
+			}
+			return nil
+		}})
+	if err != nil || !seen || !rep.Failed() {
+		t.Fatal("missing partial failure", err)
+	}
+	c, ok, err := st.Load(t.Context(), d.Mgmt)
+	if err != nil || !ok || len(c.Outputs) != 1 || c.Outputs[0].Raw != "expected" {
+		t.Fatal("unexpected response persisted")
+	}
+}
+
+type mutatingSession struct{}
+
+func (mutatingSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+	commands[0] = "injected"
+	return capture.Capture{Outputs: []capture.Output{{Command: "injected"}}}, context.Canceled
+}
+
+func TestProbeCommandOwnership(t *testing.T) {
+	c, err := ops.RunProbes(t.Context(), mutatingSession{}, devices(1)[0], []ops.ProbeStage{{Commands: []string{"show clients"}}})
+	if !c.Empty() || failure.Primary(err) != failure.CodeProtocol || !failure.Cancelled(err) {
+		t.Fatal("probe admitted an unrequested response or lost cancellation", err)
+	}
+}
+
+type optionalPlan struct{ ops.Probes }
+
+func (optionalPlan) OptionalCommands(device.Device) []string {
+	return []string{"", "show clients", "show peers", "show peers"}
+}
+
+type supplementalSession struct {
+	attributedSession
+	badHost bool
+}
+
+func (s supplementalSession) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
+	return fn(ctx, s), nil
+}
+
+func (s supplementalSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+	switch {
+	case slices.Equal(commands, []string{"show clients"}):
+		return capture.Capture{Outputs: []capture.Output{{Command: commands[0], RecordedAt: t0}}}, nil
+	case slices.Equal(commands, []string{"show peers"}):
+		c := capture.Capture{Outputs: []capture.Output{{Command: commands[0], Failure: failure.CodeRejected, RecordedAt: t0}}}
+		if s.badHost {
+			c.Host = netip.MustParseAddr("192.0.2.222")
+		}
+		return c, failure.New(failure.CodeRejected, "peer")
+	}
+	return capture.Capture{}, failure.New(failure.CodeProtocol, "wrong_request")
+}
+
+func TestOptionalCommandsAreSeparatelyBound(t *testing.T) {
+	for _, bad := range []bool{true, false} {
+		st, err := snapshot.Open(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		rep, err := ops.Collect(t.Context(), ops.CollectRequest{Devices: devices(1), Probes: optionalPlan{probes},
+			Dimensions: []evidence.Dimension{"clients"}, Snapshots: st, Dialer: supplementalSession{badHost: bad}})
+		if err != nil || rep.Failed() != bad || len(rep.Results) != 1 {
+			t.Fatal("unexpected outcome", bad, err)
+		}
+		out := rep.Results[0].Value
+		if _, ok := out.Output("show clients"); !ok {
+			t.Fatal("lost required evidence")
+		}
+		if o, ok := out.Output("show peers"); ok == bad || ok && o.Failure != failure.CodeRejected {
+			t.Fatal("unverified optional result")
+		}
 	}
 }

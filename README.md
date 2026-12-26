@@ -8,6 +8,8 @@ v1 沿用模块路径 `github.com/gatework/netops`。升级前请阅读[切换�
 
 开发网络运维命令行工具时，请遵循[运维 CLI 契约](docs/cli-contract.md)。
 
+接入固定批次、模型分页或只读刷新时，参见[公共回放契约与验收](docs/mcp-readiness.md)。
+
 ## 包
 
 | 能力 | 包 | 说明 |

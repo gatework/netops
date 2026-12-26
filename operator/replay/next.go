@@ -1,0 +1,45 @@
+package replay
+
+// Every suggested continuation is a read and carries its exact batch. A
+// projection can remove a link if a caller lacks the downstream permission.
+type link struct {
+	action string
+	args   object
+}
+type continuation interface{ links(q query) []link }
+
+func (b batches) links(q query) []link {
+	var next []link
+	if len(b.Collections) == 1 {
+		next = append(next, link{"members", object{"collection_id": b.Collections[0].ID}})
+	}
+	if b.NextBefore != "" {
+		next = append(next, link{"collections", object{"before": b.NextBefore, "limit": q.Limit}})
+	}
+	return next
+}
+
+func (m members) links(q query) []link {
+	var next []link
+	if len(m.Members) == 1 {
+		next = append(next, link{"model", object{"collection_id": m.CollectionID, "device_key": m.Members[0].Key}})
+	}
+	if m.NextOffset > 0 {
+		next = append(next, link{"members", object{"collection_id": m.CollectionID, "offset": m.NextOffset, "limit": q.Limit}})
+	}
+	return next
+}
+
+func (m modelResult[T]) links(query) []link {
+	if m.NextOffset == 0 {
+		return nil
+	}
+	return []link{{"model", object{"collection_id": m.CollectionID, "device_key": m.DeviceKey, "table": m.Table, "offset": m.NextOffset, "limit": m.Limit}}}
+}
+
+func (p publication) links(query) []link {
+	if p.CollectionID == "" {
+		return nil
+	}
+	return []link{{"members", object{"collection_id": p.CollectionID}}}
+}

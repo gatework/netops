@@ -185,8 +185,22 @@ func (e *execution[C]) execute(ctx context.Context, s Session[C]) error {
 	return nil
 }
 
-func (e *execution[C]) send(ctx context.Context, s Session[C]) error {
+func (e *execution[C]) reauthorize(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if check := e.req.Reauthorize; check != nil {
+		if err := check(e.rec.Identity.Device.Clone()); err != nil {
+			return failure.Wrap(failure.CodeRejected, "apply: reauthorize", err)
+		}
+		// A call into the policy may have outlived the session or lease.
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (e *execution[C]) send(ctx context.Context, s Session[C]) error {
+	if err := e.reauthorize(ctx); err != nil {
 		return e.fail(StagePrecheck, err)
 	}
 	if name := e.restore; name != "" {
@@ -231,7 +245,7 @@ func (e *execution[C]) write(ctx context.Context, s Session[C], i int, c change.
 		e.rec.Pending = nil
 		return e.fail(StageJournal, err)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := e.reauthorize(ctx); err != nil {
 		e.rec.Pending = nil
 		return e.fail(StageWrite, err)
 	}
@@ -290,7 +304,7 @@ func (e *execution[C]) step(ctx context.Context, stage Stage, name string, fn fu
 		e.rec.Steps = e.rec.Steps[:index]
 		return e.fail(StageJournal, err)
 	}
-	if err := ctx.Err(); err != nil {
+	if err := e.reauthorize(ctx); err != nil {
 		e.rec.Steps = e.rec.Steps[:index]
 		return e.fail(stage, err)
 	}
