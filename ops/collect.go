@@ -63,6 +63,7 @@ func collectionTargets(input []device.Device) ([]device.Device, error) {
 		if err := devices[i].Validate(); err != nil {
 			return nil, fmt.Errorf("%w: %w", batch.ErrInvalid, err)
 		}
+		devices[i] = devices[i].Clone()
 		devices[i].Mgmt = devices[i].Mgmt.Unmap()
 	}
 	slices.SortFunc(devices, device.Compare)
@@ -93,7 +94,7 @@ func runCollection(ctx context.Context, r CollectRequest, now func() time.Time, 
 	receipts := map[string]cache.Receipt{}
 	var mu sync.Mutex
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[capture.Capture]{
-		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
+		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now, CloneValue: cloneCapture,
 		Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
 			c, receipt, err := task(ctx, d)
 			mu.Lock()
@@ -106,10 +107,12 @@ func runCollection(ctx context.Context, r CollectRequest, now func() time.Time, 
 		if r.OnReceipt != nil {
 			final, ok := receipts[res.Device.ID]
 			if ok {
-				if final.Failure == "" {
+				// A device deadline can expire in backoff after the last
+				// transient failure. The callback reports the terminal code.
+				if final.Failure == "" || errors.Is(res.Err, context.DeadlineExceeded) {
 					final.Failure = failure.Primary(res.Err)
 				}
-				r.OnReceipt(final)
+				r.OnReceipt(final.Clone())
 			} else {
 				r.OnReceipt(Receipt(res.Device, r.Probes, r.Dimensions, res.Value, cache.SourceUnavailable, errors.Join(res.Err, err)))
 			}
@@ -136,7 +139,7 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	if len(commands) == 0 {
 		opErr = failure.New(failure.CodeUnsupported, "collect")
 	} else {
-		opErr, closeErr = r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
+		opErr, closeErr = r.Dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
 			var err error
 			fresh, err = collectCommands(ctx, s, d, commands)
 			if err = errors.Join(err, checkCommands(fresh, commands)); err != nil {
@@ -166,7 +169,9 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	if fresh.Empty() {
 		source = cache.SourceUnavailable
 	}
-	err := errors.Join(opErr, closeErr, hookErr, storageError(saveErr))
+	// Prefer the operation or projection failure. Cleanup and persistence
+	// have their own fields as well as entries in the batch codes.
+	err := errors.Join(opErr, hookErr, closeErr, storageError(saveErr))
 	receipt := Receipt(d, r.Probes, r.Dimensions, fresh, source, err)
 	receipt.Stored = !fresh.Empty() && saveErr == nil
 	receipt.CloseFailure = failure.Primary(closeErr)
@@ -178,7 +183,8 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 			st = cache.Status{}
 		}
 		st = st.Attempted(started, err)
-		st.Receipt = &receipt
+		saved := receipt.Clone()
+		st.Receipt = &saved
 		statusErr = r.Snapshots.SetStatus(persistCtx, d.Mgmt, st)
 	}
 	receipt.StorageFailure = failure.Primary(storageError(errors.Join(saveErr, readErr, statusErr)))
@@ -216,7 +222,7 @@ func collectOptional(ctx context.Context, s Session, d device.Device, p Probes, 
 		return ctx.Err()
 	}
 	var commands []string
-	for _, cmd := range probes.OptionalCommands(d) {
+	for _, cmd := range probes.OptionalCommands(d.Clone()) {
 		if _, seen := fresh.Output(cmd); !seen && cmd != "" && !slices.Contains(commands, cmd) {
 			commands = append(commands, cmd)
 		}
@@ -227,8 +233,9 @@ func collectOptional(ctx context.Context, s Session, d device.Device, p Probes, 
 	part, err := collectCommands(ctx, s, d, commands)
 	fresh.Outputs = append(fresh.Outputs, part.Outputs...)
 	// Rejected or unavailable supplementary reads leave the required
-	// evidence usable. Identity, contract and cancellation errors are fatal.
-	if slices.Contains(failure.Classify(err), failure.CodeProtocol) || failure.Cancelled(err) {
+	// evidence usable. Identity, contract, budget and cancellation errors are fatal.
+	codes := failure.Classify(err)
+	if slices.Contains(codes, failure.CodeProtocol) || slices.Contains(codes, failure.CodeLimit) || failure.Cancelled(err) {
 		return err
 	}
 	return ctx.Err()

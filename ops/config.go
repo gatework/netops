@@ -52,12 +52,13 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 	}
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[config.Archived]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
+		CloneValue: func(a config.Archived) config.Archived { a.Previous = cloneVersion(a.Previous); return a },
 		Task: func(ctx context.Context, d device.Device) (config.Archived, error) {
 			text, at, err := runningConfig(ctx, r.Dialer, d)
 			if err != nil {
 				return config.Archived{}, err
 			}
-			doc, err := config.Parse(ctx, text, r.Dialect(d), parse.Limits{})
+			doc, err := config.Parse(ctx, text, r.Dialect(d.Clone()), parse.Limits{})
 			if err != nil {
 				return config.Archived{}, failure.Wrap(failure.CodeLimit, "ops: backup: parse", err)
 			}
@@ -77,11 +78,19 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 	return rep, nil
 }
 
+func cloneVersion(v *config.Version) *config.Version {
+	if v == nil {
+		return nil
+	}
+	cloned := *v
+	return &cloned
+}
+
 // runningConfig only accepts driver-verified evidence from the selected device.
 func runningConfig(ctx context.Context, dialer Dialer, d device.Device) (string, time.Time, error) {
 	var text string
 	var at time.Time
-	opErr, closeErr := dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
+	opErr, closeErr := dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
 		cfg, raw, err := CaptureConfig(ctx, s)
 		raw, err = BindCapture(d, raw, err)
 		if err != nil {

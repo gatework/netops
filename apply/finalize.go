@@ -22,7 +22,7 @@ func (a *Attempt[C]) Finalize(ctx context.Context, stage Stage, opErr, closeErr 
 	}
 	defer e.publish()
 	if e.finalized {
-		return e.rec.clone(), ErrProtocol
+		return e.rec.Clone(), ErrProtocol
 	}
 	e.finalized = true
 	if opErr == nil && !e.started && e.err == nil {
@@ -56,7 +56,7 @@ func (a *Attempt[C]) Finalize(ctx context.Context, stage Stage, opErr, closeErr 
 			_ = e.fail(StageJournal, retry)
 		}
 	}
-	return e.rec.clone(), e.err
+	return e.rec.Clone(), e.err
 }
 
 func (e *execution[C]) fail(stage Stage, cause error) error {

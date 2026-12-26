@@ -39,7 +39,8 @@ type Limits struct {
 	MaxLines int
 }
 
-func (l Limits) normalized() (Limits, error) {
+// Normalize applies the default limits and rejects negative bounds.
+func (l Limits) Normalize() (Limits, error) {
 	if l.MaxBytes < 0 || l.MaxLines < 0 {
 		return Limits{}, ErrInvalidLimits
 	}
@@ -88,7 +89,7 @@ type Content struct {
 // New indexes text under limits. It checks ctx between chunks so that a
 // huge source can be abandoned.
 func New(ctx context.Context, text string, limits Limits) (*Content, error) {
-	limits, err := limits.normalized()
+	limits, err := limits.Normalize()
 	if err != nil {
 		return nil, err
 	}

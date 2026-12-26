@@ -89,38 +89,36 @@ func (r *Receipt) Clone() Receipt {
 // DeviceKey returns the observation identity of the device named in this receipt.
 func (r *Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Labels["view"]) }
 
-// ApplyAttempt marks shared commands as collected even when a fresh dimension
-// reused one of them from a neighboring dimension's probe.
+// ApplyAttempt marks selected observations as collected when attested by
+// the same device's current attempt. Attempts can contain failed or newer
+// responses. Never replace the bytes, time or status of a selected answer.
 func (r *Receipt) ApplyAttempt(current Receipt) {
-	commands := map[string]CommandReceipt{}
+	if r.DeviceKey() != current.DeviceKey() || current.Source != SourceCollected {
+		return
+	}
+	collected := make(map[CommandReceipt]bool)
 	for _, dim := range current.Dimensions {
 		for _, cmd := range dim.Commands {
-			commands[cmd.Command] = cmd
-		}
-	}
-	for i, dim := range r.Dimensions {
-		seen := 0
-		for j, cmd := range dim.Commands {
-			if actual, ok := commands[cmd.Command]; ok {
-				dim.Commands[j] = actual
-				seen++
+			if cmd.Source == SourceCollected && cmd.Failure == "" && cmd.Digest.Valid() && !cmd.ObservedAt.IsZero() {
+				cmd.ObservedAt = cmd.ObservedAt.UTC()
+				collected[cmd] = true
 			}
 		}
-		if seen > 0 {
-			r.Dimensions[i].Source = current.Source
-		}
 	}
-	for _, dim := range current.Dimensions {
-		r.replace(dim)
-	}
-}
-
-// replace gives a current observation priority over the stored dimension.
-func (r *Receipt) replace(observed DimensionReceipt) {
+	// Callers commonly refine a shallow copy of a freshness receipt.
+	*r = r.Clone()
 	for i, dim := range r.Dimensions {
-		if dim.Dimension == observed.Dimension {
-			r.Dimensions[i] = observed
-			return
+		for j, cmd := range dim.Commands {
+			if !cmd.Source.Available() {
+				continue
+			}
+			cmd.Source = SourceCollected
+			cmd.ObservedAt = cmd.ObservedAt.UTC()
+			if collected[cmd] {
+				r.Dimensions[i].Commands[j].Source = SourceCollected
+				r.Dimensions[i].Source = SourceCollected
+				r.Source = SourceCollected
+			}
 		}
 	}
 }

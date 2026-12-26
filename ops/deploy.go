@@ -104,6 +104,19 @@ type Outcome struct {
 	Codes []failure.Code `json:"codes,omitempty"`
 }
 
+func cloneOutcome(o Outcome) Outcome {
+	o.Device = o.Device.Clone()
+	o.Record = o.Record.Clone()
+	o.Codes = slices.Clone(o.Codes)
+	if o.Health != nil {
+		h := *o.Health
+		h.Unverified = slices.Clone(h.Unverified)
+		h.Regressions = slices.Clone(h.Regressions)
+		o.Health = &h
+	}
+	return o
+}
+
 // Succeeded reports whether the device ended healthy in the intended
 // state (or, in a dry run, ready).
 func (o Outcome) Succeeded() bool {
@@ -295,7 +308,7 @@ func (r DeployRequest[C]) runTasks(ctx context.Context, w rollout.Wave, leased *
 		tasks[d.ID] = &waveTask[C]{plan: byID[d.ID]}
 	}
 	res, err := batch.Run(work, w.Devices, batch.Options[Outcome]{
-		Workers: len(w.Devices), Events: r.Events, Now: r.Now,
+		Workers: len(w.Devices), Events: r.Events, Now: r.Now, CloneValue: cloneOutcome,
 		Task: func(ctx context.Context, d device.Device) (Outcome, error) {
 			task := tasks[d.ID]
 			task.journal = r.Journal(task.plan)
@@ -437,7 +450,7 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C], journal
 	opErr := ctx.Err()
 	var closeErr error
 	if opErr == nil {
-		opErr, closeErr = r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
+		opErr, closeErr = r.Dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
 			var sessionErr error
 			stage, sessionErr = r.session(ctx, s, p, a, req, &o)
 			return sessionErr
@@ -462,7 +475,7 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 	var before health.Snapshot
 	if r.Health != nil {
 		var err error
-		before, err = r.Health(ctx, s, d)
+		before, err = r.Health(ctx, s, d.Clone())
 		if err != nil {
 			return apply.StageHealth, err
 		}
@@ -483,7 +496,7 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 		return rec.Stage, err
 	}
 	if r.Health != nil {
-		after, err := r.Health(ctx, s, d)
+		after, err := r.Health(ctx, s, d.Clone())
 		if err != nil {
 			return apply.StageHealth, err
 		}

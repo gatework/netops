@@ -118,7 +118,8 @@ type Record struct {
 // Sent reports whether any command or step may have reached the device.
 func (r Record) Sent() bool { return r.Pending != nil || r.Acked > 0 || len(r.Steps) != 0 }
 
-func (r Record) clone() Record {
+// Clone returns an independent copy of the record, including device labels and pending intent.
+func (r Record) Clone() Record {
 	r.Commands = slices.Clone(r.Commands)
 	r.Steps = slices.Clone(r.Steps)
 	r.Diagnostics = slices.Clone(r.Diagnostics)

@@ -102,7 +102,7 @@ func Begin[C any](ctx context.Context, req Request[C]) (*Attempt[C], error) {
 // Operations are single-owner. A reentrant callback or competing attempt
 // must fail immediately, never block the owner or observe a partial edit.
 func (e *execution[C]) publish() {
-	rec := e.rec.clone()
+	rec := e.rec.Clone()
 	e.last.Store(&rec)
 	e.busy.Store(false)
 }
@@ -113,7 +113,7 @@ func (a *Attempt[C]) Record() Record {
 	if a == nil || a.state == nil {
 		return Record{}
 	}
-	return a.state.last.Load().clone()
+	return a.state.last.Load().Clone()
 }
 
 // Execute reads the live model, applies the reviewed script at most once and
@@ -128,13 +128,13 @@ func (a *Attempt[C]) Execute(ctx context.Context, s Session[C]) (Record, error) 
 	}
 	defer e.publish()
 	if e.started || e.finalized || e.err != nil {
-		return e.rec.clone(), ErrProtocol
+		return e.rec.Clone(), ErrProtocol
 	}
 	e.started = true
 	if err := e.execute(ctx, s); err != nil {
-		return e.rec.clone(), err
+		return e.rec.Clone(), err
 	}
-	return e.rec.clone(), nil
+	return e.rec.Clone(), nil
 }
 
 func (e *execution[C]) execute(ctx context.Context, s Session[C]) error {
@@ -322,7 +322,7 @@ func (e *execution[C]) step(ctx context.Context, stage Stage, name string, fn fu
 }
 
 func (e *execution[C]) persist(ctx context.Context) error {
-	if err := e.req.Journal.Write(ctx, e.rec.clone()); err != nil {
+	if err := e.req.Journal.Write(ctx, e.rec.Clone()); err != nil {
 		return failure.Wrap(failure.CodeStorage, "apply: journal", err)
 	}
 	return nil

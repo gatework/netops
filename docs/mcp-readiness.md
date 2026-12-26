@@ -39,3 +39,17 @@ go test -race -shuffle=on ./operator/... ./cache ./evidence ./store/environment
 - 库函数向上返回带原因的错误。复合错误用 `errors.Join` 保留各分支，由 `failure.Classify` 给出公共类别，无效枚举归入 `internal`。不要把原始回显、路径、目标、身份、命令参数或错误文本放进可公开的结构化事件。
 - 前台 CLI 用 `cli.RunProcess` 统一信号和日志。在单次执行内使用 `cli.NewDelivery`，将 `Output` 交给命令，`defer delivery.Finish(&exitCode)` 包住包括 JSON 尾部在内的最后一次写入。已发送变更时用 `Sent` 标记本地执行 ID。读取输出丢失返回 1，已下发而回执丢失返回 4，先查执行记录。执行 ID 须由本地生成。
 - `bootstrap.OperationLogger` 只在进程边界构造。个人 CLI 和 stdio 默认静默，`GATEWORK_LOG_LEVEL` 接受 `off`、`debug`、`info`、`warn` 和 `error`。操作日志和业务输出分流。只有 HTTP 托管调用写持久授权审计。
+
+## 只读重建接口
+
+`replay.Reproject` 与 `replay.Model` 使用同一条固定批次读取、授权、校验及分页路径。前者额外要求非空解析版本和原命令回执。领域层负责纯解析、逐维度验证和公开行的选择。使用 `Request.Proofs()` 取得副本，使用 `Request.Reference(n)` 将从 1 起算的原命令位置转成公开观测 ID。失败或未验证的位置不能为事实作证。请勿从正文重新生成缺失的证明。
+
+公开结果应同时保留批次、设备键、解析版本、观测引用和缺口。原批次缺证明时只返回可解释的缺口。设备身份、序号、命令或正文摘要冲突时拒绝读取。只读重建不打开设备连接，不写领域投影，不改变最新批次。
+
+## 在宿主中启用限额
+
+- 每次顶层请求创建一个 `budget.New(budget.Limits{})`，通过 `budget.WithContext` 传给全部阶段。嵌套操作继承同一额度。默认每地址 128 MiB、整次采集 256 MiB、注册表编码结果累计 32 MiB。负数无效，未安装预算时保留原行为。
+- 设备适配器可实现 `ops.BoundedSession`，在读取前按余额缩小上限，完成后对实际接收的字节调用 `Charge`。并发请求可能在检查后消耗余额，必须检查扣减结果。旧 `ops.Session` 在返回后按顺序核算，无法限制驱动内部的峰值分配。
+- `operator.Registry.Call` 对编码后的结果计费。该限额控制注册表接受的结果，不限制序列化前的内存、文件传输或传输协议开销。已提交的批次独立有效。遇到超限先核查已发布引用，避免盲目重试。
+- `batch.Options.Timeout` 从提交设备任务起覆盖等待工作协程、分区、重试和退避。持久化收尾使用 `SinkTimeout`。对有可变字段的结果设置 `CloneValue`，避免观察者和持久化回调共享可修改状态。
+- 限额模式下后台监听在返回任务 ID 后保留调用时的截止时间和额度，客户端可显式取消。无预算的调用方继续使用原会话生命周期。设备驱动和回调必须响应上下文取消。

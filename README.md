@@ -71,7 +71,7 @@ return journal.SavePlan(ctx, envelope, actor)
 
 ## 文档
 
-[docs/design.md](docs/design.md) · [docs/adr/0001-netops-kernel.md](docs/adr/0001-netops-kernel.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGELOG.md](CHANGELOG.md)
+[固定批次、证据重建和调用限额](docs/mcp-readiness.md) · [docs/design.md](docs/design.md) · [docs/adr/0001-netops-kernel.md](docs/adr/0001-netops-kernel.md) · [GLOSSARY.md](GLOSSARY.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 多个工具共用设备环境
 

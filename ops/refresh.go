@@ -217,7 +217,7 @@ func (r RefreshRequest) plan(ctx context.Context, d device.Device, at time.Time)
 	entry := r.inspect(ctx, d, at)
 	dims := r.activeDimensions(d)
 	if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entry.Recorded, dims)) > 0 {
-		entry.CanConnect = r.Dialer.CanConnect(ctx, d)
+		entry.CanConnect = r.Dialer.CanConnect(ctx, d.Clone())
 	}
 	return entry, r.Policy.Decide(at, entry.Entry, dims)
 }
@@ -259,7 +259,7 @@ func (r RefreshRequest) refreshOne(ctx context.Context, request CollectRequest, 
 
 func validateDevice(st Snapshots, d device.Device) error {
 	if scoped, ok := st.(interface{ ValidateDevice(d device.Device) error }); ok {
-		if err := scoped.ValidateDevice(d); err != nil {
+		if err := scoped.ValidateDevice(d.Clone()); err != nil {
 			return failure.Wrap(failure.CodeInvalid, "snapshot inventory identity", err)
 		}
 	}

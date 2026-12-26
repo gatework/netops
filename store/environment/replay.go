@@ -77,7 +77,48 @@ func currentMemberRefs(ctx context.Context, db *sql.DB, module string, keys map[
 	return refs, errors.Join(rows.Err())
 }
 
+// Legacy imports may carry only dimension summaries. Preserve these for
+// callers reporting gaps, but never ignore a conflicting command witness.
 func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error) {
+	v, err := loadVerifiedMember(ctx, db, id, key)
+	if errors.Is(err, ErrUnattestedCommand) && !hasCommandReceipts(v.Receipt) {
+		return v.Member, nil
+	}
+	if err != nil {
+		return Member{}, err
+	}
+	return v.Member, nil
+}
+
+func hasCommandReceipts(r cache.Receipt) bool {
+	for _, dim := range r.Dimensions {
+		if len(dim.Commands) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Verify identities and proofs on every replay path, in the same SQLite
+// generation as the raw bytes. Never derive a receipt from those bytes.
+func loadVerifiedMember(ctx context.Context, db *sql.DB, id, key string) (VerifiedMember, error) {
+	var v VerifiedMember
+	m, err := readMember(ctx, db, id, key)
+	if err != nil {
+		return v, err
+	}
+	v.Member = m
+	if m.Receipt.DeviceKey() != key {
+		if m.Receipt.Device.ID == "" && !m.Receipt.Device.Mgmt.IsValid() && !hasCommandReceipts(m.Receipt) {
+			return v, ErrUnattestedCommand
+		}
+		return VerifiedMember{}, integrityError("receipt_identity_mismatch")
+	}
+	v.Proofs, err = MatchCommands(m.Receipt, m.Capture)
+	return v, err
+}
+
+func readMember(ctx context.Context, db *sql.DB, id, key string) (Member, error) {
 	var m Member
 	var device, receipt []byte
 	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt FROM private_members WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt); err != nil {
@@ -90,7 +131,7 @@ func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error)
 		return m, fmt.Errorf("environment: replay receipt: %w", err)
 	}
 	if cache.DeviceKey(m.Device, m.Device.Labels["view"]) != key {
-		return m, errors.New("environment: replay identity mismatch")
+		return m, integrityError("replay_identity_mismatch")
 	}
 	m.Capture.Host, m.Capture.DeviceKey = m.Device.Mgmt, key
 	rows, err := db.QueryContext(ctx, `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body FROM observations o LEFT JOIN private_outputs p USING(observation_id) LEFT JOIN bodies b ON b.digest=p.digest WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`, id, key)
@@ -121,7 +162,7 @@ func loadOutput(rows *sql.Rows, id, key string, pos int) (capture.Output, error)
 		expected = "failed"
 	}
 	if observation != ObservationID(id, key, pos) || status != expected || n != pos || size != len(o.Raw) || string(o.Digest()) != digest || string(evidence.DigestString(o.Command)) != cmdDigest || (before == nil) != (after == nil) {
-		return o, errors.New("environment: observation integrity mismatch")
+		return o, integrityError("observation_integrity_mismatch")
 	}
 	if before != nil {
 		o.RecordedPrompts = &capture.Prompts{Before: *before, After: *after}
