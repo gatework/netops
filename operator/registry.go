@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/gatework/netops/budget"
 )
 
 var operationID = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$`)
@@ -152,7 +154,7 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err != nil {
 		return nil, err
 	}
-	if err := r.ValidateResult(id, result); err != nil {
+	if err := r.validateResult(id, result, budget.FromContext(ctx)); err != nil {
 		return nil, err
 	}
 	return result, nil
@@ -160,11 +162,24 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 
 // ValidateResult checks the document after a transport prepares a scoped projection.
 func (r *Registry) ValidateResult(id string, doc map[string]any) error {
+	return r.validateResult(id, doc, nil)
+}
+
+func (r *Registry) validateResult(id string, doc map[string]any, b *budget.Budget) error {
 	schema, ok := r.output[id]
 	if !ok {
 		return ErrNotFound
 	}
-	if doc == nil || !wireValid(schema, doc) {
+	body, err := json.Marshal(doc)
+	if err != nil || doc == nil {
+		return ErrResult
+	}
+	if b != nil {
+		if err := b.ChargeResult(int64(len(body))); err != nil {
+			return err
+		}
+	}
+	if !validJSON(schema, body) {
 		return ErrResult
 	}
 	return nil
@@ -185,6 +200,10 @@ func wireValid(schema *jsonschema.Resolved, value map[string]any) bool {
 	if err != nil {
 		return false
 	}
+	return validJSON(schema, b)
+}
+
+func validJSON(schema *jsonschema.Resolved, b []byte) bool {
 	var document map[string]any
 	return json.Unmarshal(b, &document) == nil && document != nil && schema.Validate(document) == nil
 }

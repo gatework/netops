@@ -45,6 +45,22 @@ func TestNew_lineEndings(t *testing.T) {
 	}
 }
 
+func TestLimitsNormalize(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct{ in, want parse.Limits }{
+		{parse.Limits{}, parse.Limits{MaxBytes: parse.DefaultMaxBytes, MaxLines: parse.DefaultMaxLines}},
+		{parse.Limits{MaxLines: 1}, parse.Limits{MaxBytes: parse.DefaultMaxBytes, MaxLines: 1}},
+		{parse.Limits{MaxBytes: 1}, parse.Limits{MaxBytes: 1, MaxLines: parse.DefaultMaxLines}},
+	} {
+		if got, err := tc.in.Normalize(); err != nil || got != tc.want {
+			t.Errorf("%+v: %+v %v", tc.in, got, err)
+		}
+	}
+	if _, err := (parse.Limits{MaxLines: -1}).Normalize(); !errors.Is(err, parse.ErrInvalidLimits) {
+		t.Fatal(err)
+	}
+}
+
 func TestNew_limits(t *testing.T) {
 	t.Parallel()
 	_, err := parse.New(t.Context(), "a\nb\nc", parse.Limits{MaxLines: 2})

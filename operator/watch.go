@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gatework/netops/budget"
 	"github.com/gatework/netops/job"
 )
 
@@ -66,6 +67,16 @@ type watchRun struct {
 	Last      *job.Run  `json:"last_round,omitempty"`
 }
 
+// The ticket outlives the request that created it. A service allowance,
+// including its deadline, covers the whole watch, not each round.
+func watchContext(caller context.Context) (context.Context, context.CancelFunc) {
+	ctx := context.WithoutCancel(caller)
+	if d, ok := caller.Deadline(); ok && budget.FromContext(caller) != nil {
+		return context.WithDeadline(ctx, d)
+	}
+	return context.WithCancel(ctx)
+}
+
 func (w *watches) start(caller context.Context, op string, input map[string]any, run func(context.Context, map[string]any) (map[string]any, error)) (map[string]any, error) {
 	if err := caller.Err(); err != nil {
 		return nil, err
@@ -81,7 +92,7 @@ func (w *watches) start(caller context.Context, op string, input map[string]any,
 	id := hex.EncodeToString(b[:])
 	// Foreground invocation ends after the ticket is returned. The session
 	// and the explicit cancellation operation now own the watcher.
-	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
+	ctx, cancel := watchContext(caller)
 	r := &watchRun{cancel: cancel, ID: id, Operation: op, State: "running", Started: time.Now().UTC()}
 	w.runs[id] = r
 	ctx = job.Observe(ctx, func(round job.Run) {
@@ -92,8 +103,15 @@ func (w *watches) start(caller context.Context, op string, input map[string]any,
 	})
 	w.wg.Go(func() {
 		defer cancel()
-		out, err := run(ctx, args)
-		w.finish(ctx, r, out, err)
+		// A detached provider is outside the foreground panic boundary.
+		// Neither a panic nor Goexit may leave a permanent running ticket.
+		var out map[string]any
+		var err error
+		defer func() {
+			_ = recover()
+			w.finish(ctx, r, out, err)
+		}()
+		out, err = run(ctx, args)
 	})
 	return watchResult(op, r), nil
 }

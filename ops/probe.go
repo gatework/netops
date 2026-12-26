@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/budget"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/device"
@@ -42,7 +43,7 @@ func firstCommand(cmds []string) (string, bool) {
 }
 
 func dimensionCommands(p Probes, d device.Device, dim evidence.Dimension) []string {
-	return p.ProbeCommands(d, []evidence.Dimension{dim})
+	return Commands(p, d, []evidence.Dimension{dim})
 }
 
 // ProbeCommands lists the commands required by the selected dimensions.
@@ -73,7 +74,7 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 	all := capture.Capture{Host: d.Mgmt.Unmap(), DeviceKey: cache.DeviceKey(d, d.Labels["view"])}
 	var errs []error
 	for _, stage := range plan {
-		if stage.When != nil && !stage.When(all) {
+		if stage.When != nil && !stage.When(cloneCapture(all)) {
 			continue
 		}
 		var commands []string
@@ -106,10 +107,31 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 	return all, errors.Join(errs...)
 }
 
+func readCommands(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
+	b := budget.FromContext(ctx)
+	if b == nil {
+		return s.Collect(ctx, commands)
+	}
+	if bounded, ok := s.(BoundedSession); ok {
+		return bounded.CollectBounded(ctx, commands, b)
+	}
+	// A legacy Session may forward to a budget-aware connector.
+	// Track charges on this call only, including nested collectors.
+	scoped, charge := budget.Track(ctx, d.Mgmt)
+	c, err := s.Collect(scoped, commands)
+	for i, o := range c.Outputs {
+		if limit := charge(int64(len(o.Raw))); limit != nil {
+			c.Outputs = slices.Clone(c.Outputs[:i])
+			return c, errors.Join(limit, err)
+		}
+	}
+	return c, err
+}
+
 // Freeze the request across the session boundary. A custom session must not
 // be able to expand its own authority by changing the slice it receives.
 func collectCommands(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
-	c, err := s.Collect(ctx, slices.Clone(commands))
+	c, err := readCommands(ctx, s, d, slices.Clone(commands))
 	c, err = BindCapture(d, c, err)
 	if c.Empty() {
 		return c, err
@@ -150,7 +172,7 @@ type CollectionReceipt = cache.Receipt
 // Receipt derives payload-free command and dimension coverage. Callers set
 // Stored only after the observed evidence has been persisted.
 func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Capture, source cache.Source, err error) cache.Receipt {
-	r := cache.Receipt{Device: d, Source: source, Failure: failure.Primary(err)}
+	r := cache.Receipt{Device: d.Clone(), Source: source, Failure: failure.Primary(err)}
 	outputs := commandOutputs(c)
 	digests := make(map[string]evidence.Digest)
 	for _, dim := range dims {

@@ -31,10 +31,18 @@ func (m members) links(q query) []link {
 }
 
 func (m modelResult[T]) links(query) []link {
+	return m.continueWith("model")
+}
+
+func (m rebuilt[T]) links(query) []link {
+	return m.continueWith("reproject")
+}
+
+func (m modelResult[T]) continueWith(action string) []link {
 	if m.NextOffset == 0 {
 		return nil
 	}
-	return []link{{"model", object{"collection_id": m.CollectionID, "device_key": m.DeviceKey, "table": m.Table, "offset": m.NextOffset, "limit": m.Limit}}}
+	return []link{{action, object{"collection_id": m.CollectionID, "device_key": m.DeviceKey, "table": m.Table, "offset": m.NextOffset, "limit": m.Limit}}}
 }
 
 func (p publication) links(query) []link {

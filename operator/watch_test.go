@@ -3,6 +3,7 @@ package operator
 import (
 	"context"
 	"reflect"
+	"runtime"
 	"testing"
 	"time"
 
@@ -130,5 +131,24 @@ func TestWatchSnapshotsArgumentsAndProgress(t *testing.T) {
 			t.Errorf("last round changed: %+v", last)
 		}
 		last.Status, last.Codes[0] = job.StatusSucceeded, failure.CodeClosed
+	}
+}
+
+func TestWatchProviderExit(t *testing.T) {
+	for _, exit := range []func(){runtime.Goexit, func() { panic("private provider data") }} {
+		w := &watches{runs: map[string]*watchRun{}}
+		doc, err := w.start(t.Context(), "fixture.watch", nil, func(context.Context, map[string]any) (map[string]any, error) {
+			exit()
+			return nil, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.wg.Wait()
+		id := doc["result"].(watchRun).ID
+		if w.runs[id].State != "failed" {
+			t.Fatalf("status = %s", w.runs[id].State)
+		}
+		w.close()
 	}
 }

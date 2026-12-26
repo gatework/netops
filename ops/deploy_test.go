@@ -283,3 +283,23 @@ func TestDeployRevokedBeforeSaveAndCloseFailure(t *testing.T) {
 		t.Fatalf("unexpected write, save or final outcome: %+v", o)
 	}
 }
+
+func TestDeployObserversCannotRewriteOutcome(t *testing.T) {
+	t.Parallel()
+	dial, devs := lab(1, "hostname sw")
+	ps := plans(t, 1, "ntp 1", devs)
+	j := &journals{}
+	req := ops.DeployRequest[fake.Config]{
+		Mode: apply.ModeExecute, Plans: ps, Dialer: dial, Read: fake.Read, Journal: j.For,
+		Events: batch.Events[ops.Outcome]{Finished: func(r batch.Result[ops.Outcome]) {
+			r.Value.Record.Commands[0] = "changed"
+		}},
+	}
+	rep, err := ops.Deploy(t.Context(), req)
+	if err != nil || !rep.Succeeded() {
+		t.Fatal(err)
+	}
+	if rep.Waves[0].Outcomes[0].Record.Commands[0] == "changed" {
+		t.Fatal("event callback changed reviewed command")
+	}
+}

@@ -125,7 +125,7 @@ func ReceiptMembers(receipts []cache.Receipt, captures []capture.Capture) ([]Mem
 
 // AttestedMember binds verified command bytes to the receipt's device and time.
 func AttestedMember(r cache.Receipt, c capture.Capture) (Member, error) {
-	m := Member{Device: r.Device, Receipt: r, Capture: capture.Capture{Host: r.Device.Mgmt, DeviceKey: r.DeviceKey(), Prompt: c.Prompt}}
+	m := Member{Device: r.Device.Clone(), Receipt: r.Clone(), Capture: capture.Capture{Host: r.Device.Mgmt, DeviceKey: r.DeviceKey(), Prompt: c.Prompt}}
 	proofs, err := matchCommands(r, c)
 	if err != nil {
 		return Member{}, err
@@ -136,6 +136,12 @@ func AttestedMember(r cache.Receipt, c capture.Capture) (Member, error) {
 		}
 	}
 	return m, nil
+}
+
+// Keep the reason stable. Neither device labels nor command text belong in
+// errors returned to an operator or an audit consumer.
+func integrityError(reason string) error {
+	return failure.New(failure.CodeStorage, "environment").Because(reason)
 }
 
 // ErrUnattestedCommand marks an output without a command-level witness.
@@ -163,7 +169,7 @@ func MatchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, 
 // the clock and bytes are identical.
 func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
 	if !c.Empty() && (c.Host != r.Device.Mgmt || c.DeviceKey != "" && c.DeviceKey != r.DeviceKey()) {
-		return nil, errors.New("environment: capture identity mismatch")
+		return nil, integrityError("capture_identity_mismatch")
 	}
 	type identity struct {
 		command string
@@ -188,11 +194,20 @@ func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, 
 			key := identity{cr.Command, cr.Digest, cr.ObservedAt, cr.Failure}
 			n := used[key]
 			if n >= len(positions[key]) {
-				return nil, fmt.Errorf("environment: command receipt mismatch on %s", r.Device.ID)
+				return nil, integrityError("command_receipt_mismatch")
 			}
 			i := positions[key][n]
-			if i < last[cr.Command] || out[i].Digest != "" && out[i] != cr {
-				return nil, errors.New("environment: conflicting command receipt")
+			if i < last[cr.Command] {
+				return nil, integrityError("conflicting_command_receipt")
+			}
+			if prior := out[i]; prior.Digest != "" && prior != cr {
+				// The same historical bytes can be within one dimension's
+				// TTL and overdue in another. Keep the stricter source on the
+				// shared proof without rewriting either dimension receipt.
+				if !sharedHistory(prior.Source, cr.Source) {
+					return nil, integrityError("conflicting_command_receipt")
+				}
+				cr.Source = cache.SourceFallback
 			}
 			last[cr.Command] = i + 1
 			used[key]++
@@ -200,6 +215,10 @@ func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, 
 		}
 	}
 	return out, nil
+}
+
+func sharedHistory(a, b cache.Source) bool {
+	return a == cache.SourceReused && b == cache.SourceFallback || a == cache.SourceFallback && b == cache.SourceReused
 }
 
 // PublishBackup publishes a finished native-configuration batch and returns its immutable ID.

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -17,6 +16,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/gatework/netops/budget"
+	"github.com/gatework/netops/failure"
 	"github.com/gatework/netops/term"
 )
 
@@ -387,11 +388,16 @@ func result(id, status string, value, evidence, issues, next any) map[string]any
 	return map[string]any{"schema": id + ".v1", "status": status, "result": value, "evidence": evidence, "issues": issues, "next_actions": next}
 }
 
-type limitedBuffer struct{ data bytes.Buffer }
+type limitedBuffer struct {
+	data  bytes.Buffer
+	limit int64
+	err   error
+}
 
 func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if len(p) > 32<<20-b.data.Len() {
-		return 0, errors.New("operation result exceeds 32 MiB")
+	if b.err != nil || int64(len(p)) > b.limit-int64(b.data.Len()) {
+		b.err = failure.New(failure.CodeLimit, "operator").Because("result_budget")
+		return 0, b.err
 	}
 	return b.data.Write(p)
 }
@@ -400,8 +406,14 @@ func execute(ctx context.Context, run Runner, id string, args []string) (map[str
 	if run == nil {
 		return nil, fmt.Errorf("%s has no runner", id)
 	}
-	var out limitedBuffer
+	out := limitedBuffer{limit: 32 << 20}
+	if b := budget.FromContext(ctx); b != nil {
+		out.limit = min(out.limit, b.ResultRemaining())
+	}
 	code := run(ctx, args, &out, io.Discard)
+	if out.err != nil {
+		return nil, out.err
+	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

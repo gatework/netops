@@ -102,22 +102,13 @@ func LoadHandoff(ctx context.Context, path string, ref CollectionRef, key string
 			return fmt.Errorf("environment: projection: %w", err)
 		}
 		if string(projectionDigest(ref, key, receipt, payload)) != digest {
-			return errors.New("environment: projection integrity mismatch")
+			return integrityError("projection_integrity_mismatch")
 		}
-		m, err = loadMember(ctx, db, ref.ID, key)
+		v, err := loadVerifiedMember(ctx, db, ref.ID, key)
 		if err != nil {
 			return err
 		}
-		if m.Receipt.DeviceKey() != key {
-			return errors.New("environment: inconsistent projection receipt")
-		}
-		attested, err := AttestedMember(m.Receipt, m.Capture)
-		if err != nil {
-			return err
-		}
-		if len(attested.Capture.Outputs) != len(m.Capture.Outputs) {
-			return errors.New("environment: projection contains unattested command")
-		}
+		m = v.Member
 		m.Projection = payload
 		return nil
 	})

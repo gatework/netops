@@ -3,8 +3,10 @@ package ops
 import (
 	"context"
 	"net/netip"
+	"slices"
 	"time"
 
+	"github.com/gatework/netops/budget"
 	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/change"
@@ -18,6 +20,13 @@ type Session interface {
 	// Collect runs read commands; a rejected command is a failed output, not
 	// an error.
 	Collect(ctx context.Context, commands []string) (capture.Capture, error)
+}
+
+// BoundedSession charges each command response against the request budget
+// before retaining it. Implementations return earlier completed outputs if a
+// later command exceeds the budget.
+type BoundedSession interface {
+	CollectBounded(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error)
 }
 
 // Writer issues reviewed configuration commands.
@@ -84,6 +93,9 @@ func (t ProbeTable) ProbeCommands(_ device.Device, dims []evidence.Dimension) []
 	var out []string
 	for _, dim := range dims {
 		if c := t[dim]; c != "" {
+			if out == nil {
+				out = make([]string, 0, len(dims))
+			}
 			out = append(out, c)
 		}
 	}
@@ -92,6 +104,13 @@ func (t ProbeTable) ProbeCommands(_ device.Device, dims []evidence.Dimension) []
 
 // Commands returns the distinct commands of dims for d, in dims order.
 func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
+	// The built-in tables only read the dimensions. Other providers can
+	// retain both slices and labels, so isolate those callbacks.
+	switch p.(type) {
+	case ProbeTable, CommandSet:
+	default:
+		d, dims = d.Clone(), slices.Clone(dims)
+	}
 	commands := p.ProbeCommands(d, dims)
 	if len(commands) == 0 {
 		return nil

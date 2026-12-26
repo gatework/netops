@@ -13,6 +13,7 @@ declared:
   - ./set/ipset
   - ./secret
   - ./failure
+  - ./budget
   - ./evidence
   - ./device
   - ./iface
@@ -96,7 +97,7 @@ rules:
     deny: [./...]
 
   - name: domain packages stay free of I/O and transport
-    packages: [./secret, ./failure, ./evidence, ./device, ./iface, ./neighbor, ./facts, ./describe, ./parse, ./capture,
+    packages: [./secret, ./failure, ./budget, ./evidence, ./device, ./iface, ./neighbor, ./facts, ./describe, ./parse, ./capture,
                ./config, ./diff, ./drift, ./assess, ./baseline, ./health, ./change, ./governance, ./rollout,
                ./apply, ./batch, ./cache, ./ops, ./event, ./job, ./lease, ./lifecycle, ./authz, ./report]
     deny: [os, os/exec, io/fs, net, net/http, database/sql, path/filepath, syscall]
@@ -210,7 +211,7 @@ rules:
     only_local: [./report, ./term, ./assess, ./evidence]
 
   - name: adapters are never dependencies of domain models or use cases
-    packages: [./secret, ./failure, ./evidence, ./device, ./iface, ./neighbor, ./facts, ./describe, ./parse, ./capture,
+    packages: [./secret, ./failure, ./budget, ./evidence, ./device, ./iface, ./neighbor, ./facts, ./describe, ./parse, ./capture,
                ./config, ./diff, ./drift, ./assess, ./baseline, ./health, ./change, ./governance, ./rollout,
                ./apply, ./batch, ./cache, ./ops, ./event, ./job, ./lease, ./lifecycle, ./authz, ./report]
     deny: [./report/render, ./operator, ./cli, ./cli/..., ./term, ./bootstrap, ./notify, ./collection,

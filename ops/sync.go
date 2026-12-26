@@ -71,7 +71,8 @@ func CheckSync(ctx context.Context, r CheckSyncRequest) (batch.Report[Synced], e
 	now := clock(r.Now)
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[Synced]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
-		Task: func(ctx context.Context, d device.Device) (Synced, error) { return r.one(ctx, d) },
+		CloneValue: func(s Synced) Synced { s.Latest = cloneVersion(s.Latest); return s },
+		Task:       func(ctx context.Context, d device.Device) (Synced, error) { return r.one(ctx, d) },
 	}))
 	for _, res := range rep.Results {
 		if res.State == batch.StateSucceeded && res.Value.Status == SyncOutOfSync {
@@ -92,7 +93,7 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device) (Synced, err
 	if err != nil {
 		return Synced{}, err
 	}
-	dialect := r.Dialect(d)
+	dialect := r.Dialect(d.Clone())
 	doc, err := config.Parse(ctx, text, dialect, parse.Limits{})
 	if err != nil {
 		return Synced{}, failure.Wrap(failure.CodeLimit, "ops: check sync: parse", err)

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"maps"
+	"os"
 	"strings"
 	"testing"
 
@@ -140,5 +141,54 @@ func Isolation(t *testing.T, r *operator.Registry, req replay.Request) {
 		if err != nil || doc["status"] != "partial" {
 			t.Fatalf("expected missing %s gap: %v", key, err)
 		}
+	}
+}
+
+// Reproject checks the read-only contract against a real private collection.
+func Reproject(t *testing.T, req replay.Request, ops []operator.Operation, private string) {
+	t.Helper()
+	root := Publish(t, req)
+	path, err := environment.Path(root, req.Ref.Environment)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := operator.NewRegistry(ops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := req.Ref.Module + ".reproject"
+	op, ok := r.Lookup(id)
+	permission, scope := op.ManagedAccess()
+	if !ok || op.Effect != "read" || permission != "read" || scope != "environment" {
+		t.Fatalf("invalid permissions %s", id)
+	}
+	args := map[string]any{"collection_id": req.Ref.ID, "device_key": req.DeviceKey, "limit": 1}
+	doc, err := r.Call(t.Context(), id, args, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(doc)
+	if err != nil || !bytes.Contains(body, []byte(`"parser_version":`)) || !bytes.Contains(body, []byte(`"observation_id":`)) || !bytes.Contains(body, []byte(`"rows":[{`)) || bytes.Contains(body, []byte(private)) {
+		t.Fatalf("missing facts or leaked private fields: %s (%v)", body, err)
+	}
+	if bytes.Contains(body, []byte(`"next_offset":`)) && !bytes.Contains(body, []byte(`"operation":"`+id+`"`)) {
+		t.Fatalf("wrong continuation: %s", body)
+	}
+	args["environment"] = "other"
+	if _, err := r.Call(t.Context(), id, args, nil); !errors.Is(err, operator.ErrArguments) {
+		t.Fatalf("scope override: %v", err)
+	}
+	delete(args, "environment")
+	delete(args, "collection_id")
+	if _, err := r.Call(t.Context(), id, args, nil); !errors.Is(err, operator.ErrArguments) {
+		t.Fatalf("unbound query: %v", err)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatal("changed source collection")
 	}
 }

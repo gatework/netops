@@ -72,11 +72,17 @@ type Options[T any] struct {
 	Task func(ctx context.Context, d device.Device) (T, error)
 	// Workers bounds concurrency: 0 means 8, at most MaxWorkers.
 	Workers int
-	// Timeout bounds each device; zero means no per-device bound.
+	// Timeout bounds one device from worker admission through partition
+	// waiting, all attempts and backoff. Zero means no device deadline.
+	// The sink has a separate deadline so it can record a timed-out read.
 	Timeout time.Duration
 	// Sink persists each finished result; it is called serially. A Sink
 	// error cancels the devices not yet started.
 	Sink func(ctx context.Context, r Result[T]) error
+	// CloneValue isolates mutable task data for Sink and Events.Finished.
+	// Without it, callbacks must treat Value as read-only. Device labels
+	// and failure codes are always copied.
+	CloneValue func(T) T
 	// SinkTimeout bounds each Sink call. Zero uses DefaultSinkTimeout.
 	SinkTimeout time.Duration
 	// Classify maps task errors to codes; nil uses failure.Classify.
@@ -115,13 +121,7 @@ func Run[T any](ctx context.Context, devices []device.Device, o Options[T]) (Rep
 	defer cancel()
 	r := &runner[T]{o: o, cancel: cancel}
 	if o.PartitionLimit > 0 {
-		r.slots = map[string]chan struct{}{}
-		for _, d := range ordered {
-			if k := o.Partition(d); r.slots[k] == nil {
-				r.slots[k] = make(chan struct{}, o.PartitionLimit)
-			}
-		}
-		ordered = interleave(ordered, o.Partition)
+		ordered = r.partitions(ordered)
 	}
 	rep := Report[T]{Results: make([]Result[T], len(ordered))}
 	var g errgroup.Group
@@ -133,17 +133,17 @@ func Run[T any](ctx context.Context, devices []device.Device, o Options[T]) (Rep
 		if runCtx.Err() != nil {
 			continue
 		}
+		// Start the device deadline at submission. SetLimit can block
+		// the submitting goroutine before this worker gets a turn.
+		var deadline time.Time
+		if o.Timeout > 0 {
+			deadline = time.Now().Add(o.Timeout)
+		}
 		g.Go(func() error {
 			// A device whose turn comes after cancellation stays skipped.
-			if runCtx.Err() != nil {
-				return nil
+			if runCtx.Err() == nil {
+				rep.Results[i] = r.device(runCtx, d, deadline)
 			}
-			release, ok := r.acquire(runCtx, d)
-			if !ok {
-				return nil
-			}
-			defer release()
-			rep.Results[i] = r.device(runCtx, d)
 			return nil
 		})
 	}
@@ -260,17 +260,54 @@ type runner[T any] struct {
 	mu      sync.Mutex // serializes Sink and Events, guards sinkErr
 	sinkErr error
 
-	slots map[string]chan struct{} // per-partition semaphores, fixed after construction
+	slots map[string]chan struct{} // device ID to its partition semaphore
 }
 
-func (r *runner[T]) device(ctx context.Context, d device.Device) Result[T] {
+// Freeze the grouping once before workers start. Partition receives a copy
+// and cannot change another callback's labels or the admission key.
+func (r *runner[T]) partitions(ordered []device.Device) []device.Device {
+	byName := make(map[string]chan struct{})
+	keys := make(map[string]string, len(ordered))
+	r.slots = make(map[string]chan struct{}, len(ordered))
+	for _, d := range ordered {
+		key := r.o.Partition(d.Clone())
+		if byName[key] == nil {
+			byName[key] = make(chan struct{}, r.o.PartitionLimit)
+		}
+		keys[d.ID], r.slots[d.ID] = key, byName[key]
+	}
+	return interleave(ordered, func(d device.Device) string { return keys[d.ID] })
+}
+
+func (r *runner[T]) callbackResult(res Result[T]) Result[T] {
+	res.Device = res.Device.Clone()
+	res.Codes = slices.Clone(res.Codes)
+	if r.o.CloneValue != nil {
+		res.Value = r.o.CloneValue(res.Value)
+	}
+	return res
+}
+
+func (r *runner[T]) device(ctx context.Context, d device.Device, deadline time.Time) Result[T] {
 	res := Result[T]{Device: d.Clone(), Started: r.o.Now().UTC()}
+	work := ctx
+	if !deadline.IsZero() {
+		var cancel context.CancelFunc
+		work, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
+	release, acquired := r.acquire(work, d)
+	if acquired {
+		defer release()
+	} else if ctx.Err() != nil {
+		return Result[T]{Device: d.Clone(), State: StateSkipped}
+	}
 	r.mu.Lock()
 	if r.o.Events.Started != nil {
 		r.o.Events.Started(d.Clone())
 	}
 	r.mu.Unlock()
-	res.Value, res.Attempts, res.Err = r.attempts(ctx, d)
+	res.Value, res.Attempts, res.Err = r.attempts(work, d)
 	res.Duration = r.o.Now().Sub(res.Started)
 	res.State = StateSucceeded
 	switch {
@@ -283,7 +320,7 @@ func (r *runner[T]) device(ctx context.Context, d device.Device) Result[T] {
 	defer r.mu.Unlock()
 	if r.o.Sink != nil {
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.o.SinkTimeout)
-		err := r.o.Sink(persist, res)
+		err := r.o.Sink(persist, r.callbackResult(res))
 		cancel()
 		if err != nil {
 			if r.sinkErr == nil {
@@ -295,7 +332,7 @@ func (r *runner[T]) device(ctx context.Context, d device.Device) Result[T] {
 		}
 	}
 	if r.o.Events.Finished != nil {
-		r.o.Events.Finished(res)
+		r.o.Events.Finished(r.callbackResult(res))
 	}
 	return res
 }
@@ -321,7 +358,7 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return v, n, errors.Join(err, ctx.Err())
+				return v, n, errors.Join(ctx.Err(), err)
 			case <-t.C:
 			}
 			if backoff <= (1<<63-1)/2 {
@@ -329,27 +366,21 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 			}
 		}
 		if ctx.Err() != nil {
-			if n == 0 {
+			if n == 0 && errors.Is(ctx.Err(), context.Canceled) {
 				return v, n, ErrSkipped
 			}
-			return v, n, errors.Join(err, ctx.Err())
+			return v, n, errors.Join(ctx.Err(), err)
 		}
 		n++
-		v, err = r.once(ctx, d)
+		v, err = r.o.Task(ctx, d.Clone())
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
+			return v, n, errors.Join(ctx.Err(), err)
+		}
 		if err == nil || errors.Is(err, ErrSkipped) || ctx.Err() != nil || !retryable(r.o.Classify(err)) {
 			break
 		}
 	}
 	return v, n, err
-}
-
-func (r *runner[T]) once(ctx context.Context, d device.Device) (T, error) {
-	if r.o.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, r.o.Timeout)
-		defer cancel()
-	}
-	return r.o.Task(ctx, d.Clone())
 }
 
 // acquire takes the device's partition slot, or returns false when ctx
@@ -358,7 +389,7 @@ func (r *runner[T]) acquire(ctx context.Context, d device.Device) (release func(
 	if r.slots == nil {
 		return func() {}, true
 	}
-	slot := r.slots[r.o.Partition(d)]
+	slot := r.slots[d.ID]
 	select {
 	case slot <- struct{}{}:
 		return func() { <-slot }, true

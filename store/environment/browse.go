@@ -151,17 +151,10 @@ func PinnedMember(ctx context.Context, path string, ref CollectionRef, key strin
 			return err
 		}
 		var err error
-		m.Member, err = loadMember(ctx, db, ref.ID, key)
+		m, err = loadVerifiedMember(ctx, db, ref.ID, key)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrReplayUnavailable
 		}
-		if err != nil {
-			return err
-		}
-		if m.Receipt.DeviceKey() != key {
-			return errors.New("environment: receipt identity mismatch")
-		}
-		m.Proofs, err = MatchCommands(m.Receipt, m.Capture)
 		return err
 	})
 	if err != nil {
