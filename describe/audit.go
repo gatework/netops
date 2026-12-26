@@ -60,18 +60,18 @@ type Fields struct {
 }
 
 // Describe returns the description of a port facing n.
-func (p Policy) Describe(n neighbor.Neighbor) (string, error) {
+func (p Policy) Describe(n neighbor.Neighbor, names iface.Names) (string, error) {
 	t, err := p.template()
 	if err != nil {
 		return "", err
 	}
-	return p.describe(t, n)
+	return p.describe(t, n, names)
 }
 
 // Equivalent reports whether two descriptions say the same thing: equal
 // ignoring case, or equal up to the spelling of a trailing interface name
 // ("To_sw1_GE1/0/1" and "to_sw1_Gi1/0/1").
-func Equivalent(current, expected string) bool {
+func Equivalent(current, expected string, names iface.Names) bool {
 	if strings.EqualFold(current, expected) {
 		return true
 	}
@@ -80,7 +80,7 @@ func Equivalent(current, expected string) bool {
 		return false
 	}
 	a, b := current[i+1:], expected[j+1:]
-	return iface.Known(a) && iface.Known(b) && iface.Equal(a, b)
+	return names.Known(a) && names.Known(b) && names.Equal(a, b)
 }
 
 // Status is the verdict on one port.
@@ -116,6 +116,8 @@ type Comparison struct {
 type Audit struct {
 	Platform    string       `json:"platform"`
 	Comparisons []Comparison `json:"comparisons"`
+	names       iface.Names
+	syntax      Syntax
 }
 
 // Audit compares m's descriptions with those its neighbors imply. Ports
@@ -128,13 +130,13 @@ func (p Policy) Audit(m Model) (Audit, error) {
 	}
 	equivalent := p.Equivalent
 	if equivalent == nil {
-		equivalent = Equivalent
+		equivalent = func(current, expected string) bool { return Equivalent(current, expected, m.Names) }
 	}
-	groups := neighbor.ByLocalPort(m.Neighbors)
-	a := Audit{Platform: m.Platform}
+	groups := neighbor.ByLocalPort(m.Neighbors, m.Names)
+	a := Audit{Platform: m.Platform, names: m.Names, syntax: m.Syntax}
 	seen := map[string]bool{}
 	for _, n := range m.Neighbors {
-		k := iface.Key(n.LocalPort)
+		k := m.Names.Key(n.LocalPort)
 		if seen[k] {
 			continue
 		}
@@ -153,8 +155,8 @@ func (p Policy) Audit(m Model) (Audit, error) {
 			c.Reason = ReasonNoPort
 		}
 		if c.Reason == "" {
-			want, err := p.describe(t, n)
-			if err != nil || !iface.Safe(port.Name) {
+			want, err := p.describe(t, n, m.Names)
+			if err != nil || !iface.Safe(port.Name) || !m.Names.Equal(port.Name, n.LocalPort) || port.Description != "" && !ValidDescription(port.Description) {
 				c.Reason = ReasonUnsafe
 			} else {
 				c.Expected = want
@@ -185,10 +187,10 @@ func (p Policy) template() (*template.Template, error) {
 	return t, nil
 }
 
-func (p Policy) describe(t *template.Template, n neighbor.Neighbor) (string, error) {
+func (p Policy) describe(t *template.Template, n neighbor.Neighbor, names iface.Names) (string, error) {
 	port := n.Port
 	if !p.FullNames {
-		port = iface.Short(port)
+		port = names.Short(port)
 	}
 	if p.Lowercase {
 		port = strings.ToLower(port)
@@ -200,7 +202,7 @@ func (p Policy) describe(t *template.Template, n neighbor.Neighbor) (string, err
 		return "", fmt.Errorf("%w: template: %w", ErrInvalid, err)
 	}
 	if !ValidDescription(b.String()) {
-		return "", fmt.Errorf("%w: description %q", ErrInvalid, b.String())
+		return "", fmt.Errorf("%w: unsafe description", ErrInvalid)
 	}
 	return b.String(), nil
 }
@@ -219,7 +221,7 @@ func (a Audit) Unverified() []Comparison {
 // Change returns the change that corrects every verified mismatch, or false
 // when there is nothing to correct.
 func (a Audit) Change() (Change, bool) {
-	ch := Change{Platform: a.Platform}
+	ch := Change{Platform: a.Platform, names: a.names, syntax: a.syntax}
 	for _, c := range a.Comparisons {
 		if c.Status == StatusMissing || c.Status == StatusMismatch {
 			ch.Items = append(ch.Items, Item{Interface: c.Interface, Description: c.Expected})

@@ -155,9 +155,11 @@ func (c Capture) Empty() bool { return len(c.Outputs) == 0 }
 // command it keeps the most recent successful answer; a failure is kept
 // only when no successful answer exists, and then the most recent failure.
 // Command order follows first appearance, older capture first. The newer
-// prompt wins when set. Neither input is modified.
+// prompt wins when set. Conflicting addresses or device keys start a new
+// history. Scoped stores can omit an address already checked against the
+// enclosing manifest. Neither input is modified.
 func (c Capture) Merge(newer Capture) Capture {
-	if c.DeviceKey != newer.DeviceKey {
+	if c.DeviceKey != newer.DeviceKey || c.Host.IsValid() && newer.Host.IsValid() && c.Host.Unmap() != newer.Host.Unmap() {
 		newer.Outputs = slices.Clone(newer.Outputs)
 		return newer
 	}

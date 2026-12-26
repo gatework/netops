@@ -1,244 +1,190 @@
 package journal
 
 import (
+	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"path/filepath"
-	"slices"
-	"strings"
-	"sync"
 	"time"
 
-	"github.com/gatework/netops/store/disk"
-
-	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/governance"
 	"github.com/gatework/netops/store"
 )
-
-const lockWait = 30 * time.Second
 
 // ErrNotFound reports a missing plan, approval set or execution.
 var ErrNotFound = errors.New("journal: not found")
 
-// Event is one audit line.
+// Event is one audit entry.
 type Event struct {
-	At     time.Time       `json:"at"`
-	Kind   string          `json:"kind"` // "plan", "approve", "execute"
-	Plan   string          `json:"plan"`
-	Digest evidence.Digest `json:"digest,omitempty"`
-	Device string          `json:"device,omitempty"`
-	Actor  string          `json:"actor,omitempty"`
-	Status string          `json:"status,omitempty"`
-	Code   string          `json:"code,omitempty"`
+	At      time.Time       `json:"at"`
+	Kind    string          `json:"kind"`
+	Attempt string          `json:"attempt,omitempty"`
+	Plan    string          `json:"plan"`
+	Digest  evidence.Digest `json:"digest,omitempty"`
+	Device  string          `json:"device,omitempty"`
+	Actor   string          `json:"actor,omitempty"`
+	Status  string          `json:"status,omitempty"`
+	Code    string          `json:"code,omitempty"`
 }
 
-// Journal is a change journal root. It is safe for concurrent use within a
-// process; plan and approval writers also lock across processes.
+// Journal holds a standalone or per-attempt journal. It is safe for
+// concurrent use. Open and StartAttempt return writable journals.
 type Journal struct {
-	st  *store.Store
-	now func() time.Time
-
-	mu sync.Mutex // serializes audit appends
+	db      *sql.DB
+	now     func() time.Time
+	attempt string
 }
 
-// Open opens or creates a journal root. now may be nil for time.Now.
-func Open(root string, now func() time.Time) (*Journal, error) {
-	st, err := store.Open(root)
-	if err != nil {
-		return nil, err
-	}
-	if now == nil {
-		now = time.Now
-	}
-	return &Journal{st: st, now: now}, nil
-}
-
-// SavePlan stores an envelope and audits it. A plan ID can be stored once;
-// saving the same envelope again is a no-op, a different one is an error.
+// SavePlan stores a plan and its audit entry atomically. An identical
+// envelope may be presented repeatedly. A different one is rejected.
 func (j *Journal) SavePlan(ctx context.Context, e change.Envelope, actor string) error {
-	rel := "plans/" + store.Name(e.Meta.ID) + ".json"
-	lock, err := j.st.Lock(ctx, rel, lockWait)
+	if err := e.CheckDigest(); err != nil {
+		return err
+	}
+	body, err := encode(e)
 	if err != nil {
 		return err
 	}
-	defer lock.Close()
-	var old change.Envelope
-	switch err := j.st.ReadJSON(ctx, rel, 0, &old); {
-	case err == nil && old.Digest == e.Digest:
-		return nil
-	case err == nil:
-		return fmt.Errorf("journal: plan %s already exists with another digest", e.Meta.ID)
-	case !errors.Is(err, store.ErrNotFound):
-		return err
-	}
-	if _, err := j.st.WriteJSON(ctx, rel, e); err != nil {
-		return err
-	}
-	return j.audit(Event{Kind: "plan", Plan: e.Meta.ID, Digest: e.Digest, Actor: actor})
-}
-
-// LoadPlan returns the stored envelope bytes of a plan, for Codec.Decode.
-func (j *Journal) LoadPlan(ctx context.Context, planID string) ([]byte, error) {
-	body, err := j.st.Read(ctx, "plans/"+store.Name(planID)+".json", 0)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("%w: plan %s", ErrNotFound, planID)
-	}
-	return body, err
-}
-
-// Plans returns the stored plan file names, sorted.
-func (j *Journal) Plans() ([]string, error) {
-	names, err := j.st.List("plans")
-	if err != nil {
-		return nil, err
-	}
-	out := names[:0]
-	for _, n := range names {
-		if base, ok := strings.CutSuffix(n, ".json"); ok {
-			out = append(out, base)
+	return j.transact(ctx, func(tx *sql.Tx) error {
+		old, _, err := j.plan(ctx, tx, e.Meta.ID)
+		switch {
+		case err == nil:
+			if !bytes.Equal(old, body) {
+				return errors.New("journal: conflicting plan identity")
+			}
+			return nil
+		case !errors.Is(err, ErrNotFound):
+			return err
 		}
-	}
-	return out, nil
-}
-
-// Approve records an approval of the plan. Approving the same plan twice by
-// the same approver keeps the first approval.
-func (j *Journal) Approve(ctx context.Context, planID string, a governance.Approval) error {
-	rel := "approvals/" + store.Name(planID) + ".json"
-	lock, err := j.st.Lock(ctx, rel, lockWait)
-	if err != nil {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO plans VALUES(?,?,?,?)", j.attempt, e.Meta.ID, e.Digest, body); err != nil {
+			return err
+		}
+		_, err = j.event(ctx, tx, Event{Kind: "plan", Plan: e.Meta.ID, Digest: e.Digest, Actor: actor}, string(e.Digest), true)
 		return err
-	}
-	defer lock.Close()
-	list, err := j.Approvals(ctx, planID)
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		return err
-	}
-	if slices.ContainsFunc(list, func(x governance.Approval) bool { return x.By == a.By && x.Plan == a.Plan }) {
-		return nil
-	}
-	list = append(list, a)
-	if _, err := j.st.WriteJSON(ctx, rel, list); err != nil {
-		return err
-	}
-	return j.audit(Event{Kind: "approve", Plan: planID, Digest: a.Plan, Actor: a.By})
-}
-
-// Approvals returns the approvals of a plan.
-func (j *Journal) Approvals(ctx context.Context, planID string) ([]governance.Approval, error) {
-	var list []governance.Approval
-	err := j.st.ReadJSON(ctx, "approvals/"+store.Name(planID)+".json", 0, &list)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, fmt.Errorf("%w: approvals of %s", ErrNotFound, planID)
-	}
-	return list, err
-}
-
-// Execution returns the apply.Journal of one plan on one device.
-func (j *Journal) Execution(planID, deviceID string) apply.Journal {
-	return execution{j: j, plan: planID, device: deviceID}
-}
-
-type execution struct {
-	j            *Journal
-	plan, device string
-}
-
-func (e execution) Write(ctx context.Context, r apply.Record) error {
-	if _, err := e.j.st.WriteJSON(ctx, executionPath(e.plan, e.device), r); err != nil {
-		return err
-	}
-	if !r.Status.Final() {
-		return nil
-	}
-	return e.j.audit(Event{
-		Kind: "execute", Plan: e.plan, Digest: r.Identity.PlanDigest, Device: e.device,
-		Status: string(r.Status), Code: string(r.Failure),
 	})
 }
 
-// Record returns the last persisted record of a plan on a device.
-func (j *Journal) Record(ctx context.Context, planID, deviceID string) (apply.Record, error) {
-	var r apply.Record
-	err := j.st.ReadJSON(ctx, executionPath(planID, deviceID), 0, &r)
-	if errors.Is(err, store.ErrNotFound) {
-		return r, fmt.Errorf("%w: execution of %s on %s", ErrNotFound, planID, deviceID)
-	}
-	return r, err
+// LoadPlan returns the private stored envelope for Codec.Decode. The plan
+// ID, indexed digest and recomputed digest must agree before it leaves storage.
+func (j *Journal) LoadPlan(ctx context.Context, planID string) ([]byte, error) {
+	body, _, err := j.plan(ctx, j.db, planID)
+	return body, err
 }
 
-// Records returns every device record of a plan.
-func (j *Journal) Records(ctx context.Context, planID string) ([]apply.Record, error) {
-	dir := "executions/" + store.Name(planID)
-	names, err := j.st.List(dir)
+// Plans returns the plan IDs in lexical order.
+func (j *Journal) Plans() ([]string, error) {
+	rows, err := j.db.QueryContext(context.Background(), "SELECT plan FROM plans WHERE attempt=? ORDER BY plan", j.attempt)
 	if err != nil {
 		return nil, err
 	}
-	var out []apply.Record
-	for _, n := range names {
-		if !strings.HasSuffix(n, ".json") {
-			continue
-		}
-		var r apply.Record
-		if err := j.st.ReadJSON(ctx, dir+"/"+n, 0, &r); err != nil {
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, id)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
-func executionPath(planID, deviceID string) string {
-	return "executions/" + store.Name(planID) + "/" + store.Name(deviceID) + ".json"
-}
-
-// Audit returns the audit events, oldest first, bounded to 64 MiB.
-func (j *Journal) Audit(ctx context.Context) ([]Event, error) {
-	body, err := j.st.Read(ctx, "audit.jsonl", 0)
-	if errors.Is(err, store.ErrNotFound) {
-		return nil, nil
-	}
+// ExecutionPlans lists plan IDs with recorded executions in lexical order.
+func (j *Journal) ExecutionPlans(ctx context.Context) ([]string, error) {
+	rows, err := j.db.QueryContext(ctx, "SELECT plan FROM executions WHERE attempt=?1 UNION SELECT plan FROM events WHERE attempt=?1 AND kind='execute' ORDER BY plan", j.attempt)
 	if err != nil {
 		return nil, err
 	}
-	var out []Event
-	for line := range strings.SplitSeq(strings.TrimSpace(string(body)), "\n") {
-		if line == "" {
-			continue
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
 		}
-		var e Event
-		if err := json.Unmarshal([]byte(line), &e); err != nil {
-			return out, fmt.Errorf("journal: audit line %d is corrupt", len(out)+1)
-		}
-		out = append(out, e)
+		out = append(out, id)
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
-// audit appends one event line and syncs it.
-func (j *Journal) audit(e Event) error {
-	e.At = j.now().UTC()
-	line, err := json.Marshal(e)
+// Audit returns the audit entries in commit order.
+func (j *Journal) Audit(ctx context.Context) ([]Event, error) {
+	rows, err := j.db.QueryContext(ctx, "SELECT audit FROM events WHERE attempt=? AND audit IS NOT NULL ORDER BY sequence", j.attempt)
 	if err != nil {
-		return fmt.Errorf("journal: encode audit: %w", err)
+		return nil, err
 	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	f, err := disk.OpenAppend(filepath.Join(j.st.Root(), "audit.jsonl"))
+	defer rows.Close()
+	return decodeRows[Event](rows)
+}
+
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func (j *Journal) plan(ctx context.Context, q rowQuerier, id string) ([]byte, change.Envelope, error) {
+	var body []byte
+	var digest evidence.Digest
+	var e change.Envelope
+	err := q.QueryRowContext(ctx, `SELECT digest,CASE WHEN length(body)<=? THEN body END
+ FROM plans WHERE attempt=? AND plan=?`, store.DefaultLimit, j.attempt, id).Scan(&digest, &body)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, e, ErrNotFound
+	}
 	if err != nil {
-		return fmt.Errorf("journal: open audit: %w", err)
+		return nil, e, err
 	}
-	if _, err := f.Write(append(line, '\n')); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("journal: append audit: %w", err)
+	if json.Unmarshal(body, &e) != nil || e.Meta.ID != id || e.Digest != digest || e.CheckDigest() != nil {
+		return nil, change.Envelope{}, errors.New("journal: invalid stored plan")
 	}
-	if err := errors.Join(f.Sync(), f.Close()); err != nil {
-		return fmt.Errorf("journal: sync audit: %w", err)
+	return body, e, nil
+}
+
+func (j *Journal) event(ctx context.Context, tx *sql.Tx, e Event, identity string, visible bool) (bool, error) {
+	var body []byte
+	if visible {
+		e.At = j.now().UTC()
+		var err error
+		body, err = encode(e)
+		if err != nil {
+			return false, err
+		}
 	}
-	return nil
+	res, err := tx.ExecContext(ctx, `INSERT INTO events(attempt,kind,plan,device,identity,run,audit) VALUES(?,?,?,?,?,?,?)
+        ON CONFLICT(attempt,kind,plan,device,identity) DO NOTHING`, j.attempt, e.Kind, e.Plan, e.Device, identity, e.Attempt, body)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n > 0, err
+}
+
+func encode(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	if err != nil || len(b) > store.DefaultLimit {
+		return nil, errors.New("journal: invalid or oversized record")
+	}
+	return b, nil
+}
+
+func decodeRows[T any](rows *sql.Rows) ([]T, error) {
+	var out []T
+	total := 0
+	for rows.Next() {
+		var body []byte
+		if err := rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		total += len(body)
+		var v T
+		if total > store.DefaultLimit || json.Unmarshal(body, &v) != nil {
+			return nil, errors.New("journal: invalid or oversized record set")
+		}
+		out = append(out, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }

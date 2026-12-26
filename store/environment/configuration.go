@@ -16,6 +16,7 @@ import (
 // Configuration returns a verified running configuration for this exact inventory
 // identity. Only the canonical text produced by a completed configuration backup
 // qualifies. Raw runtime commands cannot substitute for a guarded config read.
+// Equal observation times select the greatest collection ID.
 func Configuration(ctx context.Context, path string, d device.Device) (archive.Observation, error) {
 	key := cache.DeviceKey(d, d.Labels["view"])
 	var result archive.Observation
@@ -23,7 +24,7 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 		var id string
 		err := db.QueryRowContext(ctx, `SELECT o.collection_id FROM observations o JOIN private_outputs p USING(observation_id) JOIN coverage c USING(collection_id,device_key)
    WHERE o.device_key=? AND c.dimension='configuration' AND c.status='complete' AND o.status='complete' AND p.command='running-config' AND o.observed_at=c.observed_at
-   ORDER BY julianday(o.observed_at) DESC,o.observed_at DESC,o.collection_id DESC LIMIT 1`, key).Scan(&id)
+   ORDER BY o.observed_at DESC,o.collection_id DESC LIMIT 1`, key).Scan(&id)
 		if err != nil {
 			return fmt.Errorf("environment: configuration lookup: %w", err)
 		}

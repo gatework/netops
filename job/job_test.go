@@ -128,3 +128,50 @@ func ExampleParseSpec() {
 	fmt.Println(s.Next(time.Date(2026, 11, 21, 0, 0, 0, 0, time.UTC)).Format(time.DateTime))
 	// Output: 2026-11-23 02:30:00
 }
+
+func TestNextDSTAndLargeStep(t *testing.T) {
+	t.Parallel()
+	if _, err := job.ParseSpec(fmt.Sprintf("1/%d * * * *", int(^uint(0)>>1)), nil); err == nil {
+		t.Error("accepted unbounded step")
+	}
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		t.Fatal(err)
+	}
+	spec, err := job.ParseSpec("0 3 * * *", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after := time.Date(2026, 3, 8, 1, 0, 0, 0, loc)
+	if got := spec.Next(after); !got.Equal(after.Add(time.Hour)) {
+		t.Errorf("next %v", got)
+	}
+	spec, err = job.ParseSpec("0 1 * * *", loc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)
+	if got := spec.Next(first); !got.Equal(first.Add(time.Hour)) {
+		t.Errorf("fall back: %v", got)
+	}
+}
+
+func FuzzScheduleProgress(f *testing.F) {
+	f.Add("0 3 * * *")
+	f.Add("1/9223372036854775807 * * * *")
+	f.Add("@every 10s")
+	loc, err := time.LoadLocation("America/Los_Angeles")
+	if err != nil {
+		f.Fatal(err)
+	}
+	start := time.Date(2026, 3, 8, 1, 0, 0, 0, loc)
+	f.Fuzz(func(t *testing.T, s string) {
+		spec, err := job.ParseSpec(s, loc)
+		if err != nil {
+			return
+		}
+		if next := spec.Next(start); !next.IsZero() && !next.After(start) {
+			t.Fatal("schedule did not advance")
+		}
+	})
+}

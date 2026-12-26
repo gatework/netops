@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/apply"
 	"github.com/gatework/netops/authz"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
@@ -112,8 +113,7 @@ func TestCheckSyncAndBackupEvents(t *testing.T) {
 	notify, mem := notifier(t)
 	backup := ops.BackupRequest{
 		Devices: devices(2), Dialer: dialer, Archive: arch, Notify: notify,
-		Command: func(device.Device) string { return fake.ShowConfig },
-		Dialect: func(device.Device) config.Dialect { return config.Cisco() },
+		Dialect: func(device.Device) config.Dialect { return testDialect() },
 		Now:     func() time.Time { return t0 },
 	}
 	if _, err := ops.Backup(t.Context(), backup); err != nil {
@@ -121,7 +121,7 @@ func TestCheckSyncAndBackupEvents(t *testing.T) {
 	}
 	sync := ops.CheckSyncRequest{
 		Devices: devices(2), Dialer: dialer, Versions: arch, Notify: notify,
-		Command: backup.Command, Dialect: backup.Dialect, Now: func() time.Time { return t0.Add(time.Hour) },
+		Dialect: backup.Dialect, Now: func() time.Time { return t0.Add(time.Hour) },
 	}
 	devs["sw2"].SetConfig("hostname sw", "ntp server 192.0.2.9", "snmp-server community x RO")
 	rep, err := ops.CheckSync(t.Context(), sync)
@@ -134,7 +134,7 @@ func TestCheckSyncAndBackupEvents(t *testing.T) {
 	if s := rep.Results[1].Value; s.Status != ops.SyncOutOfSync || s.Added != 2 || s.Removed != 1 || s.Latest.Seq != 1 {
 		t.Errorf("sw2 %+v", s)
 	}
-	if v, _ := arch.Versions(t.Context(), "sw2"); len(v) != 1 {
+	if v, _ := arch.Versions(t.Context(), cache.DeviceKey(devices(2)[1], "")); len(v) != 1 {
 		t.Error("check sync wrote the archive")
 	}
 	backup.Now = func() time.Time { return t0.Add(2 * time.Hour) }

@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"runtime/debug"
+
 	"slices"
 	"sync"
 
@@ -83,7 +83,7 @@ type Options struct {
 	Verify VerifyCommands
 	// Workers bounds concurrent rule evaluation; 0 or 1 runs serially.
 	Workers int
-	// Logger receives rule failures with stacks; nil discards them.
+	// Logger receives safe rule failure codes; nil discards them.
 	Logger *slog.Logger
 	// Partial ignores policy entries for rules outside this catalog, for a
 	// policy shared by several engines and checked with Policy.Check.
@@ -122,8 +122,8 @@ func NewEngine[M any](catalog *Catalog[M], policy Policy, o Options) (*Engine[M]
 	if e.log == nil {
 		e.log = slog.New(slog.DiscardHandler)
 	}
-	for r := range catalog.Rules() {
-		meta := r.Meta()
+	for i, r := range catalog.rules {
+		meta := catalog.metas[i]
 		rp := policy.Rules[meta.ID]
 		params, err := effective(meta, rp.Params)
 		if err != nil {
@@ -192,11 +192,11 @@ func (e *Engine[M]) Run(ctx context.Context, model M, coverage evidence.Coverage
 func (e *Engine[M]) evaluate(ctx context.Context, c compiled[M], model M) (findings []Finding, out RuleOutcome) {
 	out = RuleOutcome{Rule: c.meta.ID}
 	defer func() {
-		if r := recover(); r != nil {
+		if recover() != nil {
 			// A defective rule must not take down the whole inspection; it is
-			// reported as failed and logged with its stack for the developer.
+			// reported without exposing device text through panic values.
 			e.log.ErrorContext(ctx, "assess rule panicked", slog.String("rule", string(c.meta.ID)),
-				slog.Any("panic", r), slog.String("stack", string(debug.Stack())))
+				slog.String("code", string(ReasonPanic)))
 			findings, out.State, out.Reason, out.Findings = nil, RuleFailed, ReasonPanic, 0
 		}
 	}()
@@ -205,11 +205,11 @@ func (e *Engine[M]) evaluate(ctx context.Context, c compiled[M], model M) (findi
 	switch {
 	case misuse != "":
 		e.log.ErrorContext(ctx, "assess rule read an undeclared parameter",
-			slog.String("rule", string(c.meta.ID)), slog.String("param", misuse))
+			slog.String("rule", string(c.meta.ID)), slog.String("code", string(ReasonUndeclaredParam)))
 		out.State, out.Reason = RuleFailed, ReasonUndeclaredParam
 		return nil, out
 	case err != nil:
-		e.log.WarnContext(ctx, "assess rule failed", slog.String("rule", string(c.meta.ID)), slog.Any("error", err))
+		e.log.WarnContext(ctx, "assess rule failed", slog.String("rule", string(c.meta.ID)), slog.String("code", string(ReasonError)))
 		out.State, out.Reason = RuleFailed, ReasonError
 		if ctx.Err() != nil {
 			out.State, out.Reason = RuleSkipped, ReasonCancelled

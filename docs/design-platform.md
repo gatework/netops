@@ -1,5 +1,7 @@
 # netops 平台能力设计（对标商用产品）
 
+本文记录平台能力引入前的差距分析。当前接口和运行规则见[设计](design.md)与 [v1 手册](v1.md)。
+
 ## 1. 目标
 
 netops 已经提供运维内核：设备与清单、采集与快照、配置解析与比对、规则引擎、变更计划与执行、治理与分波。fabric、wireless、firemon、net-connector 都依赖它。
@@ -86,20 +88,21 @@ type Scheduler // Run(ctx) 阻塞直到取消；同一作业不重叠（上次�
 ### 3.3 lease：跨工具设备租约
 
 ```go
-type Holder struct{ Tool, Actor, Purpose string }   // Purpose 如 plan ID
+type Holder struct{ Tool, Actor, Purpose string }   // Purpose 可用本次执行 ID
 type Lease  struct{ Device string; Holder Holder; Acquired, Expires time.Time; Token string }
 type Store interface{ // 原子的比较并交换
     Get(ctx, device) (Lease, bool, error)
-    Put(ctx, Lease, expectToken string) error          // 令牌不符返回 ErrConflict
-    Delete(ctx, device, token string) error
+    Update(ctx, device, func(Lease, bool) (Lease, bool, error)) error
 }
 type Manager // Acquire(ctx, devices, holder, ttl) 全部成功或全部回退；Renew；Release
 var ErrHeld  // 包含当前持有者，供 CLI 提示"被 fabric/alice 的 chg-12 占用至 …"
 ```
 
-- 租约针对设备，不针对会话：同一工具、同一 Purpose 重入时续期，不同持有者一律冲突。
+- 租约按归一化的设备管理地址互斥。`Acquire` 在工具、操作者及用途三者都相同时允许重入。`Renew` 只延长仍有效且令牌一致的租约。
+- `Acquire` 先校验全部设备名。中途失败时，只回收这次新增的租约，保留原先持有的租约。回收使用独立的 10 秒总时限，回收错误与获取错误一并返回。
 - `store/lease` 用文件锁保证比较并交换，一台设备一个 JSON 文件。
-- `ops.DeployRequest` 新增可选 `Leases`：先对一个波次的设备整体获取租约，波次结束后释放。
+- `ops.DeployRequest.Leases` 启用后，每波先整体获取租约，再开始设备操作。未指定 `Holder.Purpose` 时，用变更集摘要加随机值区分执行。指定时，请传入该次执行独有的标识。
+- 每波按剩余有效期的三分之一续租。续租失败或租约到期时，取消本波任务，等待其退出，停止后续波次，标记待复核的回执。释放租约使用独立的限时上下文。已发送命令不会自动重发。
 
 ### 3.4 lifecycle：软件生命周期合规
 

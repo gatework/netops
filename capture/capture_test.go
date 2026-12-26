@@ -67,3 +67,30 @@ func ExampleCapture_Merge() {
 	fmt.Println(o.Raw)
 	// Output: 3 clients
 }
+
+func TestMergeNeverRelabelsAnotherHost(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"", "same-key"} {
+		old := capture.Capture{Host: netip.MustParseAddr("192.0.2.1"), DeviceKey: key, Prompt: "old#", Outputs: []capture.Output{{Command: "a", Raw: "private"}}}
+		next := capture.Capture{Host: netip.MustParseAddr("192.0.2.2"), DeviceKey: key, Outputs: []capture.Output{{Command: "b"}}}
+		got := old.Merge(next)
+		if got.Host != next.Host || got.Prompt != "" || len(got.Outputs) != 1 || got.Outputs[0].Command != "b" {
+			t.Error("old evidence relabelled with the new address")
+		}
+		next.Host = netip.MustParseAddr("::ffff:192.0.2.1")
+		if got := old.Merge(next); len(got.Outputs) != 2 {
+			t.Error("IPv4 mapped form should refer to the same host")
+		}
+	}
+}
+
+func TestMergeKeepsVerifiedScopedCommand(t *testing.T) {
+	t.Parallel()
+	// A selective store validates the host when it reads the manifest and
+	// carries only the inventory key on the subset of old responses.
+	old := capture.Capture{DeviceKey: "bound", Outputs: []capture.Output{{Command: "show", Raw: "verified"}}}
+	next := capture.Capture{Host: netip.MustParseAddr("192.0.2.1"), DeviceKey: "bound", Outputs: []capture.Output{{Command: "show", Failure: failure.CodeTimeout}}}
+	if o, ok := old.Merge(next).Answer("show"); !ok || o.Raw != "verified" {
+		t.Error("failed refresh lost a scoped answer")
+	}
+}

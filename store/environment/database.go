@@ -8,7 +8,6 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
-	"io/fs"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -72,7 +71,7 @@ func openWriter(ctx context.Context, path, name string, adopt bool) (*DB, error)
 	if err := disk.PrepareDir(filepath.Dir(path)); err != nil {
 		return nil, err
 	}
-	if err := prepareDatabase(path); err != nil {
+	if err := disk.PrepareDatabase(path); err != nil {
 		return nil, err
 	}
 	db, err := sql.Open("sqlite", fileURI(path)+"?mode=rw&_txlock=immediate&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)")
@@ -99,29 +98,6 @@ func fileURI(path string) string {
 	return u.String()
 }
 
-func prepareDatabase(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
-	if err == nil {
-		return errors.Join(f.Close(), disk.SyncDir(filepath.Dir(path)))
-	}
-	if !errors.Is(err, fs.ErrExist) {
-		return fmt.Errorf("environment: create: %w", err)
-	}
-	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
-		info, err := os.Lstat(path + suffix)
-		if suffix != "" && errors.Is(err, fs.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("environment: stat: %w", err)
-		}
-		if !info.Mode().IsRegular() || info.Mode().Perm()&0o077 != 0 {
-			return fmt.Errorf("%w: %s", disk.ErrUnsafe, filepath.Base(path+suffix))
-		}
-	}
-	return nil
-}
-
 func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
@@ -132,18 +108,18 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
 	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
 		return fmt.Errorf("environment: inspect: %w", err)
 	}
-	var app int
-	if err = tx.QueryRowContext(ctx, "PRAGMA application_id").Scan(&app); err != nil {
+	var app, version int
+	if err = tx.QueryRowContext(ctx, versionQuery).Scan(&app, &version); err != nil {
 		return fmt.Errorf("environment: inspect application: %w", err)
 	}
-	if objects == 0 || adopt && app == 0 {
+	if app == 0 && (adopt || objects == 0 && version == 0) {
 		if _, err = tx.ExecContext(ctx, schema+transcriptSchema); err != nil {
 			return fmt.Errorf("environment: schema: %w", err)
 		}
 		if _, err = tx.ExecContext(ctx, "INSERT INTO metadata VALUES(?,1)", name); err != nil {
 			return fmt.Errorf("environment: initialize: %w", err)
 		}
-		if _, err = tx.ExecContext(ctx, "PRAGMA application_id=1196901718; PRAGMA user_version=1"); err != nil {
+		if _, err = tx.ExecContext(ctx, "PRAGMA application_id=1196901718; PRAGMA user_version=2"); err != nil {
 			return fmt.Errorf("environment: stamp: %w", err)
 		}
 	} else {
@@ -166,12 +142,14 @@ type querier interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+const versionQuery = "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version"
+
 func checkVersion(ctx context.Context, q querier) error {
 	var app, version int
-	if err := q.QueryRowContext(ctx, "SELECT application_id,user_version FROM pragma_application_id,pragma_user_version").Scan(&app, &version); err != nil {
+	if err := q.QueryRowContext(ctx, versionQuery).Scan(&app, &version); err != nil {
 		return fmt.Errorf("environment: read version: %w", err)
 	}
-	if app != 1196901718 || version != 1 {
+	if app != 1196901718 || version != 2 {
 		return errors.New("environment: unrecognized database format")
 	}
 	return nil

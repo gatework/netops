@@ -70,7 +70,7 @@ type ProbeStage struct {
 // RunProbes keeps successful and rejected outputs and stops issuing commands
 // on a session error. Rejected commands do not abort independent stages.
 func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStage) (capture.Capture, error) {
-	all := capture.Capture{Host: d.Mgmt}
+	all := capture.Capture{Host: d.Mgmt.Unmap(), DeviceKey: cache.DeviceKey(d, d.Labels["view"])}
 	var errs []error
 	for _, stage := range plan {
 		if stage.When != nil && !stage.When(all) {
@@ -89,6 +89,10 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 			return all, errors.Join(append(errs, err)...)
 		}
 		part, err := s.Collect(ctx, commands)
+		part, err = BindCapture(d, part, err)
+		if failure.Primary(err) == failure.CodeProtocol {
+			return capture.Capture{}, err
+		}
 		if part.Prompt != "" {
 			all.Prompt = part.Prompt
 		}
@@ -185,4 +189,19 @@ func summarizeCommands(dim *cache.DimensionReceipt) {
 	default:
 		dim.Status = evidence.StatusComplete
 	}
+}
+
+// BindCapture checks asserted identities before assigning missing fields.
+// A conflicting response is never retained, even on a partial read.
+func BindCapture(d device.Device, c capture.Capture, err error) (capture.Capture, error) {
+	key := cache.DeviceKey(d, d.Labels["view"])
+	if !d.Mgmt.IsValid() || c.Host.IsValid() && c.Host.Unmap() != d.Mgmt.Unmap() || c.DeviceKey != "" && c.DeviceKey != key {
+		mismatch := failure.New(failure.CodeProtocol, "collect").Because("capture_identity_mismatch")
+		return capture.Capture{}, errors.Join(mismatch, err)
+	}
+	if err == nil || !c.Empty() {
+		c.Host = d.Mgmt.Unmap()
+		c.DeviceKey = key
+	}
+	return c, err
 }

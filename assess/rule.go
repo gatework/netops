@@ -32,7 +32,20 @@ type Meta struct {
 	Params     []Param
 }
 
+func (m Meta) clone() Meta {
+	m.Requires = slices.Clone(m.Requires)
+	m.Verify = slices.Clone(m.Verify)
+	m.References = slices.Clone(m.References)
+	m.Params = slices.Clone(m.Params)
+	return m
+}
+
 func (m Meta) validate() error {
+	for _, d := range slices.Concat(m.Requires, m.Verify) {
+		if !d.Valid() {
+			return fmt.Errorf("%w: invalid rule dimension", ErrInvalid)
+		}
+	}
 	switch {
 	case !ruleIDPattern.MatchString(string(m.ID)):
 		return fmt.Errorf("%w: rule id %q", ErrInvalid, m.ID)
@@ -80,7 +93,7 @@ type funcRule[M any] struct {
 	eval func(context.Context, Input[M]) ([]Finding, error)
 }
 
-func (r funcRule[M]) Meta() Meta { return r.meta }
+func (r funcRule[M]) Meta() Meta { return r.meta.clone() }
 
 func (r funcRule[M]) Evaluate(ctx context.Context, in Input[M]) ([]Finding, error) {
 	return r.eval(ctx, in)
@@ -90,7 +103,7 @@ func (r funcRule[M]) Evaluate(ctx context.Context, in Input[M]) ([]Finding, erro
 //
 //nolint:iface // the interface is the extension point; funcRule is one of many implementations
 func NewRule[M any](meta Meta, eval func(context.Context, Input[M]) ([]Finding, error)) Rule[M] {
-	return funcRule[M]{meta: meta, eval: eval}
+	return funcRule[M]{meta: meta.clone(), eval: eval}
 }
 
 // Check returns a rule whose evaluation cannot fail.
@@ -102,6 +115,7 @@ func Check[M any](meta Meta, eval func(Input[M]) []Finding) Rule[M] {
 // immutable and safe for concurrent use.
 type Catalog[M any] struct {
 	rules []Rule[M]
+	metas []Meta
 	index map[RuleID]int
 }
 
@@ -120,7 +134,9 @@ func NewCatalog[M any](rules ...Rule[M]) (*Catalog[M], error) {
 			return nil, fmt.Errorf("%w: duplicate rule %s", ErrInvalid, meta.ID)
 		}
 		c.index[meta.ID] = len(c.rules)
+		// Keep the concrete rule for consumer-defined optional capabilities.
 		c.rules = append(c.rules, r)
+		c.metas = append(c.metas, meta.clone())
 	}
 	return c, nil
 }
@@ -131,8 +147,8 @@ func (c *Catalog[M]) Rules() iter.Seq[Rule[M]] { return slices.Values(c.rules) }
 // IDs returns the rule IDs in declaration order.
 func (c *Catalog[M]) IDs() []RuleID {
 	out := make([]RuleID, len(c.rules))
-	for i, r := range c.rules {
-		out[i] = r.Meta().ID
+	for i, m := range c.metas {
+		out[i] = m.ID
 	}
 	return out
 }
@@ -153,8 +169,8 @@ func (c *Catalog[M]) Len() int { return len(c.rules) }
 // policy templates.
 func (c *Catalog[M]) Metas() []Meta {
 	out := make([]Meta, len(c.rules))
-	for i, r := range c.rules {
-		out[i] = r.Meta()
+	for i, m := range c.metas {
+		out[i] = m.clone()
 	}
 	return out
 }

@@ -2,6 +2,7 @@ package diff
 
 import (
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 )
@@ -64,8 +65,8 @@ func (s Script) Stats() (inserted, deleted int) {
 	return inserted, deleted
 }
 
-// DefaultBudget is the largest gap, in compared line pairs, aligned
-// exactly by Lines.
+// DefaultBudget limits total lines scanned for anchors and line pairs
+// compared by exact gap alignment. Exhaustion yields a valid replacement.
 const DefaultBudget = 1 << 22
 
 // Options tunes Lines. The zero value uses DefaultBudget.
@@ -74,7 +75,7 @@ type Options struct {
 }
 
 // Lines returns the edit script from a to b. Its time is linear in the
-// input plus the aligned gaps, each bounded by the budget.
+// input plus work bounded by the shared budget.
 func Lines(a, b []string, o Options) Script {
 	if o.Budget <= 0 {
 		o.Budget = DefaultBudget
@@ -125,6 +126,13 @@ func (d *differ) diff(alo, ahi, blo, bhi int) {
 		}
 		return
 	}
+	// Charge every recursive scan, including ranges with just one anchor.
+	n, m := ahi-alo, bhi-blo
+	if n > d.budget || m > d.budget-n {
+		d.replace(alo, ahi, blo, bhi)
+		return
+	}
+	d.budget -= n + m
 	if anchors := d.anchors(alo, ahi, blo, bhi); len(anchors) > 0 {
 		i, j := alo, blo
 		for _, p := range anchors {
@@ -195,20 +203,25 @@ func longestIncreasing(pairs [][2]int) [][2]int {
 	return out
 }
 
+func (d *differ) replace(alo, ahi, blo, bhi int) {
+	d.exact = false
+	for i := alo; i < ahi; i++ {
+		d.del(i)
+	}
+	for j := blo; j < bhi; j++ {
+		d.ins(j)
+	}
+}
+
 // align diffs a gap without unique anchors exactly by longest common
 // subsequence when it fits the budget, and as a replacement otherwise.
 func (d *differ) align(alo, ahi, blo, bhi int) {
 	n, m := ahi-alo, bhi-blo
-	if n*m > d.budget || min(n, m) >= 1<<16 {
-		d.exact = false
-		for i := alo; i < ahi; i++ {
-			d.del(i)
-		}
-		for j := blo; j < bhi; j++ {
-			d.ins(j)
-		}
+	if min(n, m) >= 1<<16 || n > d.budget/m || n+1 > math.MaxInt/(m+1) {
+		d.replace(alo, ahi, blo, bhi)
 		return
 	}
+	d.budget -= n * m
 	// lcs[i][j] is the LCS length of a[alo+i:ahi] and b[blo+j:bhi]; it never
 	// exceeds min(n, m) < 1<<16.
 	w := m + 1
@@ -256,7 +269,7 @@ type Hunk struct {
 // Hunks groups the script into hunks with up to context equal lines around
 // each change.
 func (s Script) Hunks(context int) []Hunk {
-	context = max(context, 0)
+	context = min(len(s.Edits), max(context, 0))
 	edits := s.Edits
 	// before[k] counts the old and new lines preceding edit k.
 	before := make([][2]int, len(edits)+1)

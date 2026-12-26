@@ -140,7 +140,7 @@ func (s Scope) Status(cmd *cobra.Command) error {
 		if a != nil {
 			head, attempt, err := a.Status(cmd.Context(), store.DeviceKey(d, d.Labels["view"]))
 			if err == nil {
-				row.Configuration, row.ConfigurationAttempt = head, attempt
+				row.Configuration, row.ConfigurationAttempt = head, cache.StatusForReport(attempt)
 			} else if !errors.Is(err, archive.ErrNotFound) {
 				return err
 			}
@@ -155,7 +155,7 @@ func (s Scope) Status(cmd *cobra.Command) error {
 			return err
 		}
 		if ok {
-			row.Attempt = &st
+			row.Attempt = cache.StatusForReport(&st)
 		}
 		rows = append(rows, row)
 	}

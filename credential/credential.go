@@ -3,7 +3,7 @@ package credential
 import (
 	"context"
 	"errors"
-	"fmt"
+
 	"strings"
 
 	"github.com/gatework/netops/device"
@@ -113,7 +113,7 @@ func (c Chain) Lookup(ctx context.Context, d device.Device) (Credentials, error)
 			return creds, nil
 		}
 		if !errors.Is(err, ErrNotFound) {
-			return Credentials{}, fmt.Errorf("credential: %w", err)
+			return Credentials{}, failure.Wrap(failure.Primary(err), "credential", err)
 		}
 	}
 	return Credentials{}, ErrNotFound

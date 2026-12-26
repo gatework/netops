@@ -2,6 +2,7 @@ package lease
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"slices"
@@ -9,11 +10,13 @@ import (
 	"time"
 
 	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
 )
 
 // ErrHeld reports a device leased by another holder; it wraps *HeldError.
 var ErrHeld = errors.New("lease: device is held")
+
+// ErrCleanup reports a partial acquisition that could not be fully released.
+var ErrCleanup = errors.New("lease: acquisition cleanup failed")
 
 // ErrInvalid reports an invalid request.
 var ErrInvalid = errors.New("lease: invalid")
@@ -94,6 +97,8 @@ type Set struct {
 	Leases []Lease
 }
 
+const rollbackTimeout = 10 * time.Second
+
 // Devices returns the leased device IDs.
 func (s Set) Devices() []string {
 	out := make([]string, len(s.Leases))
@@ -103,22 +108,24 @@ func (s Set) Devices() []string {
 	return out
 }
 
-// Acquire leases every device for holder, in sorted order. A device already
-// held by the same holder is renewed; an expired lease is taken over. On a
-// conflict, the leases obtained so far are released and a *HeldError is
-// returned.
+// Acquire leases every device for holder in sorted order. It renews leases
+// held by the same holder and takes over expired leases. On failure it
+// releases only newly acquired leases within a shared cleanup deadline.
+// A conflict is reported with *HeldError.
 func (m *Manager) Acquire(ctx context.Context, devices []string, h Holder, ttl time.Duration) (Set, error) {
 	if h.Tool == "" || ttl <= 0 {
 		return Set{}, fmt.Errorf("%w: holder tool and positive ttl required", ErrInvalid)
+	}
+	if slices.ContainsFunc(devices, func(id string) bool { return strings.TrimSpace(id) == "" }) {
+		return Set{}, fmt.Errorf("%w: empty device", ErrInvalid)
 	}
 	ids := slices.Clone(devices)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
 	var set Set
+	set.Leases = slices.Grow(set.Leases, len(ids))
+	renewed := make(map[string]bool)
 	for _, id := range ids {
-		if strings.TrimSpace(id) == "" {
-			return set, errors.Join(fmt.Errorf("%w: empty device", ErrInvalid), m.Release(context.WithoutCancel(ctx), set))
-		}
 		var got Lease
 		err := m.store.Update(ctx, id, func(cur Lease, present bool) (Lease, bool, error) {
 			now := m.now().UTC()
@@ -128,37 +135,62 @@ func (m *Manager) Acquire(ctx context.Context, devices []string, h Holder, ttl t
 			got = Lease{Device: id, Holder: h, Acquired: now, Expires: now.Add(ttl)}
 			if present && cur.Holder == h && !cur.Expired(now) {
 				got.Acquired, got.Token = cur.Acquired, cur.Token
+				if got.Expires.Before(cur.Expires) {
+					got.Expires = cur.Expires
+				}
+				renewed[id] = true
 			} else {
-				got.Token = evidence.NewHasher("netops/lease/v1").String("device", id).
-					String("holder", h.String()).Int("at", now.UnixNano()).Sum().Short()
+				got.Token = rand.Text()
 			}
 			return got, true, nil
 		})
 		if err != nil {
-			return Set{}, errors.Join(err, m.Release(context.WithoutCancel(ctx), set))
+			set.Leases = slices.DeleteFunc(set.Leases, func(l Lease) bool { return renewed[l.Device] })
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackTimeout)
+			releaseErr := m.Release(cleanup, set)
+			cancel()
+			if releaseErr != nil {
+				return Set{}, errors.Join(err, ErrCleanup, releaseErr)
+			}
+			return Set{}, err
 		}
 		set.Leases = append(set.Leases, got)
 	}
 	return set, nil
 }
 
-// Renew extends every lease of the set by ttl from now. A lease lost to
-// another holder (after expiring) is reported with *HeldError.
+// Renew extends live leases by a positive ttl from now. An expired lease
+// must be acquired again. A new holder is reported with *HeldError.
+// Receipts advance only for updates confirmed by the store.
 func (m *Manager) Renew(ctx context.Context, set *Set, ttl time.Duration) error {
+	if set == nil || ttl <= 0 {
+		return fmt.Errorf("%w: lease set and positive ttl required", ErrInvalid)
+	}
 	var errs []error
 	for i, l := range set.Leases {
+		var renewed Lease
 		err := m.store.Update(ctx, l.Device, func(cur Lease, present bool) (Lease, bool, error) {
-			if !present || cur.Token != l.Token {
+			if !present || cur.Token != l.Token || cur.Holder != l.Holder {
 				if present {
 					return cur, true, &HeldError{Lease: cur}
 				}
 				return cur, false, fmt.Errorf("lease: %s was released", l.Device)
 			}
-			cur.Expires = m.now().UTC().Add(ttl)
-			set.Leases[i] = cur
+			now := m.now().UTC()
+			if cur.Expired(now) {
+				return cur, true, fmt.Errorf("lease: %s expired", l.Device)
+			}
+			if expires := now.Add(ttl); expires.After(cur.Expires) {
+				cur.Expires = expires
+			}
+			renewed = cur
 			return cur, true, nil
 		})
-		errs = append(errs, err)
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		set.Leases[i] = renewed
 	}
 	return errors.Join(errs...)
 }
@@ -169,7 +201,7 @@ func (m *Manager) Release(ctx context.Context, set Set) error {
 	var errs []error
 	for _, l := range set.Leases {
 		errs = append(errs, m.store.Update(ctx, l.Device, func(cur Lease, present bool) (Lease, bool, error) {
-			if !present || cur.Token != l.Token {
+			if !present || cur.Token != l.Token || cur.Holder != l.Holder {
 				return cur, present, nil
 			}
 			return Lease{}, false, nil

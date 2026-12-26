@@ -2,6 +2,7 @@ package ops
 
 import (
 	"context"
+	"strings"
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/failure"
@@ -15,11 +16,25 @@ type ConfigCapturer interface {
 }
 
 // CaptureConfig requires driver verification and raw responses. It never
-// substitutes an ordinary command or a text-only ConfigReader.
+// substitutes an ordinary command or a text-only configuration reader.
 func CaptureConfig(ctx context.Context, s Session) (string, capture.Capture, error) {
 	reader, ok := s.(ConfigCapturer)
 	if !ok {
 		return "", capture.Capture{}, failure.New(failure.CodeUnsupported, "read configuration").Because("config_capture_unavailable")
 	}
-	return reader.ConfigCapture(ctx)
+	text, raw, err := reader.ConfigCapture(ctx)
+	if err != nil {
+		return "", raw, err
+	}
+	hasResponse := false
+	for _, output := range raw.Outputs {
+		if !output.OK() || output.RecordedAt.IsZero() || strings.TrimSpace(output.Command) == "" {
+			return "", raw, failure.New(failure.CodeIncomplete, "read configuration").Because("invalid_config_evidence")
+		}
+		hasResponse = hasResponse || strings.TrimSpace(output.Raw) != ""
+	}
+	if strings.TrimSpace(text) == "" || !hasResponse {
+		return "", raw, failure.New(failure.CodeIncomplete, "read configuration").Because("missing_config_evidence")
+	}
+	return text, raw, nil
 }

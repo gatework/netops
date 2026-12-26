@@ -377,6 +377,9 @@ func (d *Directory) addRecord(r Record) {
 }
 
 func (e Entry) matchesCompanion(member device.Device) bool {
+	if member.Mgmt.Unmap() != e.Host {
+		return false
+	}
 	if e.identity == nil {
 		return (e.Name == "" || e.Name == member.Name) && (e.Vendor == "" || strings.EqualFold(e.Vendor, cmp.Or(member.Vendor, member.Platform)))
 	}

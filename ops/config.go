@@ -10,6 +10,7 @@ import (
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/baseline"
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/diff"
@@ -22,9 +23,6 @@ import (
 // BackupRequest backs up running configurations into the archive.
 type BackupRequest struct {
 	Devices []device.Device
-	// Command returns the command that prints the running configuration,
-	// for sessions that do not implement ConfigReader.
-	Command func(device.Device) string
 	// Dialect returns the configuration dialect used for normalization.
 	Dialect func(device.Device) config.Dialect
 	Dialer  Dialer
@@ -55,7 +53,7 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[config.Archived]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
 		Task: func(ctx context.Context, d device.Device) (config.Archived, error) {
-			text, at, err := runningConfig(ctx, r.Dialer, d, r.Command, now)
+			text, at, err := runningConfig(ctx, r.Dialer, d)
 			if err != nil {
 				return config.Archived{}, err
 			}
@@ -63,7 +61,7 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 			if err != nil {
 				return config.Archived{}, failure.Wrap(failure.CodeLimit, "ops: backup: parse", err)
 			}
-			return r.Archive.Put(ctx, config.Backup{Device: d.ID, Text: text, Normalized: doc.Digest(), At: at, Source: source})
+			return r.Archive.Put(ctx, config.Backup{Device: cache.DeviceKey(d, d.Labels["view"]), Text: text, Normalized: doc.Digest(), At: at, Source: source})
 		},
 	}))
 	for _, res := range rep.Results {
@@ -79,47 +77,24 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 	return rep, nil
 }
 
-// runningConfig returns the configuration body, without echo and prompt.
-func runningConfig(ctx context.Context, dialer Dialer, d device.Device, commandOf func(device.Device) string, now func() time.Time) (string, time.Time, error) {
+// runningConfig only accepts driver-verified evidence from the selected device.
+func runningConfig(ctx context.Context, dialer Dialer, d device.Device) (string, time.Time, error) {
 	var text string
-	at := now().UTC()
+	var at time.Time
 	opErr, closeErr := dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
-		if cr, ok := s.(ConfigReader); ok {
-			cfg, err := cr.Config(ctx)
-			if err != nil {
-				return err
-			}
-			text, at = strings.TrimRight(cfg, "\n")+"\n", now().UTC()
-			return nil
-		}
-		if commandOf == nil {
-			return failure.New(failure.CodeUnsupported, "ops: running configuration")
-		}
-		command := commandOf(d)
-		if strings.TrimSpace(command) == "" {
-			return failure.New(failure.CodeUnsupported, "ops: running configuration")
-		}
-		c, err := s.Collect(ctx, []string{command})
+		cfg, raw, err := CaptureConfig(ctx, s)
+		raw, err = BindCapture(d, raw, err)
 		if err != nil {
 			return err
 		}
-		o, ok := c.Answer(command)
-		if !ok {
-			return failure.New(failure.CodeRejected, "ops: running configuration")
-		}
-		lines, err := o.Body(ctx, nil)
-		if err != nil {
-			return failure.Wrap(failure.CodeLimit, "ops: running configuration", err)
-		}
-		texts := make([]string, len(lines))
-		for i, l := range lines {
-			texts[i] = l.Text
-		}
-		text, at = strings.Join(texts, "\n")+"\n", o.RecordedAt
+		text, at = strings.TrimRight(cfg, "\n")+"\n", raw.RecordedAt()
 		return nil
 	})
 	if err := errors.Join(opErr, closeErr); err != nil {
 		return "", at, err
+	}
+	if at.IsZero() {
+		return "", at, failure.New(failure.CodeIncomplete, "missing configuration")
 	}
 	return text, at, nil
 }
@@ -152,6 +127,9 @@ func Compare(ctx context.Context, a, b string, labelA, labelB string, d config.D
 	added, removed := script.Stats()
 	changes := diff.Tree(da, db, diff.TreeOptions{})
 	for i := range changes {
+		for j, l := range changes[i].Path {
+			changes[i].Path[j] = d.Mask(l)
+		}
 		changes[i].Line = d.Mask(changes[i].Line)
 		for j, l := range changes[i].Block {
 			changes[i].Block[j] = d.Mask(l)
@@ -170,9 +148,12 @@ func Compliance(ctx context.Context, d device.Device, text string, dialect confi
 	if err != nil {
 		return nil, fmt.Errorf("ops: compliance %s: %w", d.ID, err)
 	}
-	resolved := profile.Resolve(d)
+	resolved, err := profile.Resolve(d)
+	if err != nil {
+		return nil, err
+	}
 	severity := map[string]assess.Severity{}
-	for _, r := range resolved.Rules {
+	for _, r := range resolved.Rules() {
 		severity[r.ID] = assess.SeverityMedium
 		if s, err := assess.ParseSeverity(r.Severity); err == nil {
 			severity[r.ID] = s
@@ -187,7 +168,7 @@ func Compliance(ctx context.Context, d device.Device, text string, dialect confi
 		f := assess.Finding{
 			Rule: assess.RuleID("baseline." + ruleSlug(v.Rule)), Severity: severity[v.Rule],
 			Category: assess.CategoryCompliance, Subject: subject, Title: v.Title,
-			Expected: v.Pattern, Actual: v.Text,
+			Expected: dialect.Mask(v.Pattern), Actual: v.Text,
 			Fields: []evidence.Field{{Key: "kind", Value: string(v.Kind)}},
 		}
 		if v.Line > 0 {

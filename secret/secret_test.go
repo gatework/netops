@@ -49,3 +49,11 @@ func ExampleRedactor() {
 	fmt.Println(r.Redact("snmp-server community S3cret! RO"))
 	// Output: snmp-server community [REDACTED] RO
 }
+
+func TestRedactorFormatting(t *testing.T) {
+	t.Parallel()
+	r := secret.NewRedactor(1, secret.New("private-marker"))
+	if strings.Contains(fmt.Sprintf("%+v %#v %s", r, r, r), "private-marker") {
+		t.Fatal("formatted redactor disclosed a pattern")
+	}
+}

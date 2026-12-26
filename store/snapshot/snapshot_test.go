@@ -120,10 +120,10 @@ func TestLoadMissingDeviceAndMissingOutput(t *testing.T) {
 		t.Fatalf("missing device: found=%t err=%v", ok, err)
 	}
 	dir := filepath.Join(st.Root(), host.String())
-	if err := os.Mkdir(dir, 0o700); err != nil {
+	if err := st.Save(t.Context(), capture.Capture{Host: host, Outputs: []capture.Output{{Command: "clock", Raw: "1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "01-clock.json"), []byte(`{"command":"clock","success":true,"bytes":1}`), 0o600); err != nil {
+	if err := os.Remove(filepath.Join(dir, "01-clock.txt")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := st.LoadAll(t.Context()); !errors.Is(err, os.ErrNotExist) {

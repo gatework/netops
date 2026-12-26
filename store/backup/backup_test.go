@@ -66,12 +66,16 @@ func TestReuseBindsTheObservationToItsDevice(t *testing.T) {
 	if failed, err := backup.Save(ctx, st, target, []byte("new"), at, cache.SourceCollected); !errors.Is(err, context.Canceled) || failed.Durable {
 		t.Fatalf("interrupted save: %+v, %v", failed, err)
 	}
-	row.Identity = &changedID
-	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
-		t.Fatal(err)
-	}
-	if idx := openBackup(t, root); idx.Records()[0].Status != backup.StatusConflict {
-		t.Fatalf("contradictory receipt identity: %+v", idx.Records()[0])
+	changedHost := target
+	changedHost.Mgmt = netip.MustParseAddr("192.0.2.2")
+	for _, identity := range []*device.Device{&changedID, &changedHost} {
+		row.Identity = identity
+		if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {
+			t.Fatal(err)
+		}
+		if idx := openBackup(t, root); idx.Records()[0].Status != backup.StatusConflict {
+			t.Fatalf("contradictory receipt identity: %+v", idx.Records()[0])
+		}
 	}
 	row.Identity = nil
 	if err := backup.Finish(t.Context(), st, []backup.FileReceipt{row}); err != nil {

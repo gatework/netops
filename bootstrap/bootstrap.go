@@ -103,8 +103,18 @@ func (e Env) Discover() string {
 // ConfigDir returns GATEWORK_CONFIG_HOME or ~/.gatework without creating it.
 func (e Env) ConfigDir() string { return e.root("GATEWORK_CONFIG_HOME", ConfigHome) }
 
-// DataRoot returns GATEWORK_DATA_HOME or ~/.local/share/gatework without creating it.
-func (e Env) DataRoot() string { return e.root("GATEWORK_DATA_HOME", DataHome) }
+// DataRoot isolates all runtime data from the pre-v1 storage formats.
+// Configuration and credential paths are independent of this directory.
+func (e Env) DataRoot() string { return VersionedDir(e.root("GATEWORK_DATA_HOME", DataHome)) }
+
+// VersionedDir resolves a caller-supplied private data root for netops v1.
+// Pass the original setting, never the result of Env.DataRoot or Env.ToolDir.
+func VersionedDir(root string) string {
+	if root == "" {
+		return ""
+	}
+	return filepath.Join(root, "v1")
+}
 
 // ConfigPath returns the default tool settings file, whether or not it exists.
 func (e Env) ConfigPath() string {
@@ -142,7 +152,11 @@ func (e Env) CollectionDir() string {
 		return ""
 	}
 	if root := e.Environ["GATEWORK_COLLECTIONS_DIR"]; root != "" {
-		return filepath.Join(ResolvePath(root, ".", e.Home), e.App)
+		v := VersionedDir(ResolvePath(root, ".", e.Home))
+		if v == "" {
+			return ""
+		}
+		return filepath.Join(v, e.App)
 	}
 	return e.DataDir()
 }
@@ -164,7 +178,7 @@ func (e Env) SharedDir(name string) string {
 		return ""
 	}
 	if p := e.Environ["GATEWORK_"+strings.ToUpper(name)+"_DIR"]; p != "" {
-		return ResolvePath(p, ".", e.Home)
+		return VersionedDir(ResolvePath(p, ".", e.Home))
 	}
 	root := e.DataRoot()
 	if root == "" {

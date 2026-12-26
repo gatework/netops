@@ -73,9 +73,9 @@ func TestEnv_DataDir(t *testing.T) {
 		env  bootstrap.Env
 		want string
 	}{
-		{"home", bootstrap.Env{App: "tool", Home: "/home/ops"}, "/home/ops/.local/share/gatework/environments/default/tools/tool"},
+		{"home", bootstrap.Env{App: "tool", Home: "/home/ops"}, "/home/ops/.local/share/gatework/v1/environments/default/tools/tool"},
 		{"xdg ignored", bootstrap.Env{App: "tool", Home: "/home/ops", Environ: map[string]string{"XDG_DATA_HOME": "/data"}},
-			"/home/ops/.local/share/gatework/environments/default/tools/tool"},
+			"/home/ops/.local/share/gatework/v1/environments/default/tools/tool"},
 		{"no home", bootstrap.Env{App: "tool"}, ""},
 	}
 	for _, tt := range tests {
@@ -102,11 +102,11 @@ func ExampleResolvePath() {
 func TestCollectionDir(t *testing.T) {
 	t.Parallel()
 	env := bootstrap.Env{Home: "/home/ops", App: "tool"}
-	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/environments/default/tools/tool" {
+	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/v1/environments/default/tools/tool" {
 		t.Fatal(got)
 	}
 	env.Environ = map[string]string{"GATEWORK_COLLECTIONS_DIR": "~/captures"}
-	if got := env.CollectionDir(); got != "/home/ops/captures/tool" {
+	if got := env.CollectionDir(); got != "/home/ops/captures/v1/tool" {
 		t.Fatal(got)
 	}
 	if got := (bootstrap.Env{App: "tool"}).CollectionDir(); got != "" {
@@ -114,7 +114,7 @@ func TestCollectionDir(t *testing.T) {
 	}
 	env.Home = ""
 	env.Environ["GATEWORK_COLLECTIONS_DIR"] = "/srv/collections"
-	if got := env.CollectionDir(); got != "/srv/collections/tool" {
+	if got := env.CollectionDir(); got != "/srv/collections/v1/tool" {
 		t.Fatalf("explicit collection root without HOME = %q", got)
 	}
 	env.App = ""
@@ -130,6 +130,7 @@ func TestEnvironmentRoots(t *testing.T) {
 	e := bootstrap.Env{App: "tool", Environ: map[string]string{
 		"GATEWORK_CONFIG_HOME": conf, "GATEWORK_DATA_HOME": data, "GATEWORK_ENVIRONMENT": "east",
 	}}
+	data = filepath.Join(data, "v1")
 	east, west := filepath.Join(data, "environments", "east"), filepath.Join(data, "environments", "west")
 	for _, p := range [][2]string{
 		{e.ConfigDir(), conf}, {e.ConfigPath(), filepath.Join(conf, "tool.yml")}, {e.DataRoot(), data},
@@ -168,11 +169,11 @@ func TestEnvironmentRoots(t *testing.T) {
 func TestEnv_SharedDir(t *testing.T) {
 	t.Parallel()
 	e := bootstrap.Env{App: "fabric", Home: "/home/ops", Environ: map[string]string{}}
-	if got := e.SharedDir(bootstrap.LeaseArea); got != filepath.Join("/home/ops", ".local", "share", "gatework", "leases") {
+	if got := e.SharedDir(bootstrap.LeaseArea); got != filepath.Join("/home/ops", ".local", "share", "gatework", "v1", "leases") {
 		t.Errorf("SharedDir = %q", got)
 	}
 	e.Environ["GATEWORK_LEASES_DIR"] = "/srv/gatework/leases"
-	if got := e.SharedDir(bootstrap.LeaseArea); got != "/srv/gatework/leases" {
+	if got := e.SharedDir(bootstrap.LeaseArea); got != "/srv/gatework/leases/v1" {
 		t.Errorf("override = %q", got)
 	}
 }

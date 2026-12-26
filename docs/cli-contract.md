@@ -24,7 +24,7 @@
 
 每个环境使用数据根目录下的 `<环境>.sqlite` 存储带来源的采集与结构化投影。通过 `netops export -o FILE` 导出版本化 SQL 视图，通过 `netops export --private -o FILE` 备份完整数据库。设备原文文件使用 `.txt` 扩展名，单条导出需提供能核对字节和摘要的观测 ID。
 
-旧环境目录和仍使用原生文件的业务归档位于 `~/.local/share/gatework/environments/lab` 下。
+v1 的默认数据根为 `~/.local/share/gatework/v1`。文件归档位于其下的 `environments/lab` 目录。旧版私有数据仅供旧版工具查看。
 
 | 相对位置 | 用途 |
 |---|---|
@@ -32,7 +32,7 @@
 | `snapshots/<ID>/` | 固定证据、设备身份、观测时间及缺失记录 |
 | `tools/<工具>/` | 台账、历史、变更计划、批次和执行回执 |
 
-`GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 分别覆盖上述设置根和数据根。跨工具的设备变更租约位于数据根的 `leases/`，继续使用同一租约根协调在线写设备。清理缓存时只处理可重建资料，快照、数据库、录像和执行记录各自管理。设置导入支持预览。迁移副本通过根目录环境变量独立验证。
+`GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 分别覆盖设置根和数据根的父目录。`GATEWORK_DATA_HOME=/srv/gatework` 会使用 `/srv/gatework/v1`。跨工具的设备变更租约位于数据根的 `leases/`，继续使用同一租约根协调在线写设备。清理缓存时只处理可重建资料，快照、数据库、录像和执行记录各自管理。设置导入支持预览。升级时先停止旧版写入者，再用新版重新采集。
 
 ## 参数和默认值
 

@@ -66,6 +66,11 @@ func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope str
 		return Observation{}, fmt.Errorf("archive: invalid configuration observation request")
 	}
 	key := store.DeviceKey(d, scope)
+	// Persist only fields that participate in the archive key.
+	d = device.Device{ID: d.ID, Mgmt: d.Mgmt, Platform: d.Platform}
+	if scope != "" {
+		d.Labels = map[string]string{"view": scope}
+	}
 	if mode != cache.ModeLive {
 		obs, err := a.observation(ctx, key, d, mode == cache.ModeAuto)
 		if err != nil || mode == cache.ModeOffline {
@@ -126,7 +131,28 @@ func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch
 	receipt := configReceipt(d, source, obs.RecordedAt, err)
 	receipt.CloseFailure = failure.Primary(closeErr)
 	obs.Receipt = receipt
-	if opErr == nil {
+	// Even a cancelled fetch records its failed attempt. Pruning may have
+	// removed old versions while the session was open, so reload under lock.
+	persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), lockWait)
+	defer cancel()
+	publication, storeErr := a.st.LockShared(persist, archiveLock, lockWait)
+	if storeErr == nil {
+		defer publication.Close()
+		var current index
+		current, storeErr = a.index(persist, idx.Device)
+		if storeErr == nil || errors.Is(storeErr, ErrNotFound) {
+			return a.saveRefresh(ctx, persist, obs, current, at, err)
+		}
+	}
+	err = errors.Join(err, failure.Wrap(failure.CodeStorage, "archive refresh", storeErr))
+	receipt.Stored, receipt.StorageFailure, receipt.Failure = false, failure.CodeStorage, failure.Primary(err)
+	obs.Attempt = refreshStatus(idx, at, err, receipt)
+	return obs, err
+}
+
+func (a *Archive) saveRefresh(ctx, persist context.Context, obs Observation, idx index, at time.Time, err error) (Observation, error) {
+	receipt := obs.Receipt
+	if receipt.Source == cache.SourceCollected {
 		pending := idx
 		pending.Attempt = refreshStatus(idx, at, err, receipt)
 		b := config.Backup{Device: idx.Device, Text: obs.Text, Normalized: obs.Digest, At: obs.RecordedAt, Source: "live"}
@@ -141,7 +167,7 @@ func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch
 		receipt.Failure = failure.Primary(err)
 	}
 	idx.Attempt = refreshStatus(idx, at, err, receipt)
-	if writeErr := a.writeIndex(context.WithoutCancel(ctx), idx); writeErr != nil {
+	if writeErr := a.writeIndex(persist, idx); writeErr != nil {
 		err = errors.Join(err, failure.Wrap(failure.CodeStorage, "archive refresh receipt", writeErr))
 		receipt.StorageFailure = failure.CodeStorage
 	}
@@ -216,7 +242,7 @@ func configReceipt(d device.Device, source cache.Source, observed time.Time, err
 		completeness = evidence.StatusFailed
 	}
 	return &cache.Receipt{
-		Device: device.Device{ID: d.ID, Mgmt: d.Mgmt, Platform: d.Platform},
+		Device: d,
 		Source: source, Stored: !observed.IsZero(), Failure: failure.Primary(err),
 		Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: completeness, Source: source, ObservedAt: observed}},
 	}

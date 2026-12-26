@@ -21,7 +21,7 @@ var (
 
 func plan(t *testing.T, model fake.Config, line string) *change.Plan[fake.Config] {
 	t.Helper()
-	p, err := change.NewPlan(meta, sw1, model, change.Change[fake.Config](fake.AddLine{Line: line}), fake.Fingerprint)
+	p, err := fake.NewPlan(meta, sw1, model, fake.AddLine{Line: line})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,13 +31,13 @@ func plan(t *testing.T, model fake.Config, line string) *change.Plan[fake.Config
 func TestNewPlan(t *testing.T) {
 	t.Parallel()
 	base := fake.Config{"hostname sw1"}
-	if _, err := change.NewPlan(meta, sw1, base, change.Change[fake.Config](fake.AddLine{Line: "hostname sw1"}), fake.Fingerprint); !errors.Is(err, change.ErrSatisfied) {
+	if _, err := fake.NewPlan(meta, sw1, base, fake.AddLine{Line: "hostname sw1"}); !errors.Is(err, change.ErrSatisfied) {
 		t.Errorf("satisfied: %v", err)
 	}
-	if _, err := change.NewPlan(meta, sw1, base, change.Change[fake.Config](fake.AddLine{Line: "forbidden x"}), fake.Fingerprint); !errors.Is(err, change.ErrIneligible) {
+	if _, err := fake.NewPlan(meta, sw1, base, fake.AddLine{Line: "forbidden x"}); !errors.Is(err, change.ErrIneligible) {
 		t.Errorf("ineligible: %v", err)
 	}
-	if _, err := change.NewPlan(change.Meta{ID: "bad id"}, sw1, base, change.Change[fake.Config](fake.AddLine{Line: "x"}), fake.Fingerprint); !errors.Is(err, change.ErrInvalid) {
+	if _, err := fake.NewPlan(change.Meta{ID: "bad id"}, sw1, base, fake.AddLine{Line: "x"}); !errors.Is(err, change.ErrInvalid) {
 		t.Errorf("meta: %v", err)
 	}
 }
@@ -106,7 +106,7 @@ func TestCodec_roundTripAndTamper(t *testing.T) {
 }
 
 func FuzzDecode(f *testing.F) {
-	p, _ := change.NewPlan(meta, sw1, fake.Config{}, change.Change[fake.Config](fake.AddLine{Line: "x"}), fake.Fingerprint)
+	p, _ := fake.NewPlan(meta, sw1, fake.Config{}, fake.AddLine{Line: "x"})
 	e, _ := p.Envelope()
 	body, _ := json.Marshal(e)
 	f.Add(body)
@@ -122,9 +122,10 @@ func FuzzDecode(f *testing.F) {
 	})
 }
 
-func ExampleNewPlan() {
+func ExampleCodec_NewPlan() {
 	running := fake.Config{"hostname sw1"}
-	p, _ := change.NewPlan(meta, sw1, running, change.Change[fake.Config](fake.AddLine{Line: "ntp server 192.0.2.1"}), fake.Fingerprint)
+	codec, _ := change.NewCodec(fake.Fingerprint, change.DecodeAs[fake.Config, fake.AddLine]("fake.add"))
+	p, _ := codec.NewPlan(meta, sw1, running, fake.AddLine{Line: "ntp server 192.0.2.1"})
 	for _, c := range p.Script().Commands {
 		fmt.Println("+", c.Text)
 	}
@@ -134,4 +135,70 @@ func ExampleNewPlan() {
 	// Output:
 	// + ntp server 192.0.2.1
 	// rollback: no ntp server 192.0.2.1
+}
+
+func TestFrozenPlan(t *testing.T) {
+	t.Parallel()
+	intent := &fake.AddLine{Line: "a"}
+	codec, _ := change.NewCodec(fake.Fingerprint, change.DecodeAs[fake.Config, *fake.AddLine]("fake.add"))
+	p, err := codec.NewPlan(meta, sw1, fake.Config{}, intent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := p.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent.Line = "b"
+	if x, ok := p.Change().(*fake.AddLine); ok {
+		x.Line = "c"
+	}
+	after, err := p.Digest()
+	if err != nil || before != after {
+		t.Error("reviewed digest changed")
+	}
+	if ready, err := p.Precheck(fake.Config{"a"}); err != nil || ready != change.Satisfied {
+		t.Error("intent changed")
+	}
+	e, err := p.Envelope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(e)
+	if _, err := codec.Decode(append(b, []byte(" {}")...)); !errors.Is(err, change.ErrInvalid) {
+		t.Error("accepted trailing document")
+	}
+}
+
+func TestDecoderFailuresArePrivate(t *testing.T) {
+	t.Parallel()
+	const marker = "PRIVATE_MARKER"
+	intent := fake.AddLine{Line: marker}
+	var empty *fake.AddLine
+	cause := errors.New(marker)
+	for _, result := range []struct {
+		change change.Change[fake.Config]
+		err    error
+	}{{empty, nil}, {nil, cause}, {fake.AddLine{Line: "different"}, nil}} {
+		codec, err := change.NewCodec(fake.Fingerprint, change.Decoder[fake.Config]{
+			Kind: intent.Kind(), Decode: func([]byte) (change.Change[fake.Config], error) { return result.change, result.err },
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = codec.NewPlan(meta, sw1, fake.Config{}, intent)
+		if !errors.Is(err, change.ErrInvalid) || (result.err != nil && !errors.Is(err, cause)) || strings.Contains(fmt.Sprintf("%v %#v", err, err), marker) {
+			t.Fatal("invalid decoder result accepted or private cause exposed")
+		}
+	}
+	p := plan(t, nil, marker)
+	env, err := p.Envelope()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []any{p, env, change.Command{Text: marker, Sensitive: true}} {
+		if strings.Contains(fmt.Sprintf("%+v %#v", value, value), marker) {
+			t.Fatal("private intent exposed")
+		}
+	}
 }

@@ -35,7 +35,7 @@ func ErrorIssue(err error) term.Issue {
 
 // ValidateArguments checks an operation's input without grants, execution or side effects.
 func (r *Registry) ValidateArguments(id string, args map[string]any) error {
-	op, ok := r.Lookup(id)
+	op, ok := r.lookup(id)
 	if !ok {
 		return ErrNotFound
 	}

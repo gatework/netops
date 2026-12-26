@@ -85,7 +85,7 @@ func (c *Configurations) Collect(ctx context.Context, d device.Device, probe fun
 	_, out, err := c.read(ctx, d, cache.ModeLive, func(ctx context.Context, s ops.Session, text string) (string, error) {
 		if probe != nil {
 			rest, probeErr = probe(ctx, s, text)
-			rest, probeErr = bindCapture(d, rest, probeErr)
+			rest, probeErr = ops.BindCapture(d, rest, probeErr)
 		}
 		return text, nil
 	})
@@ -127,7 +127,7 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		opErr, closeErr := c.dialer.Open(ctx, member.Clone(), func(ctx context.Context, s ops.Session) error {
 			var readErr error
 			result.Text, raw, readErr = ops.CaptureConfig(ctx, s)
-			raw, readErr = bindCapture(member, raw, readErr)
+			raw, readErr = ops.BindCapture(member, raw, readErr)
 			if readErr != nil {
 				return readErr
 			}
@@ -141,20 +141,6 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		return result, opErr
 	})
 	return obs, raw, err
-}
-
-// bindCapture accepts legacy responses without a device key, but discards
-// evidence attributed to another device or view, including partial responses.
-func bindCapture(d device.Device, raw capture.Capture, err error) (capture.Capture, error) {
-	if (raw.Host.IsValid() && raw.Host.Unmap() != d.Mgmt.Unmap()) ||
-		(raw.DeviceKey != "" && raw.DeviceKey != cache.DeviceKey(d, d.Labels["view"])) {
-		mismatch := failure.New(failure.CodeProtocol, "read configuration evidence").Because("capture_identity_mismatch")
-		return capture.Capture{}, errors.Join(err, mismatch)
-	}
-	if err == nil || !raw.Empty() {
-		raw.Host = d.Mgmt.Unmap()
-	}
-	return raw, err
 }
 
 // Read both generations during transition. A newer legacy observation or attempt

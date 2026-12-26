@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/governance"
 	"github.com/gatework/netops/internal/fake"
+	"github.com/gatework/netops/ops"
 	"github.com/gatework/netops/store/journal"
 )
 
@@ -21,10 +22,11 @@ func TestJournal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = j.Close() })
 	ctx := t.Context()
-	p, _ := change.NewPlan(change.Meta{ID: "chg-1", Created: now},
+	p, _ := fake.NewPlan(change.Meta{ID: "chg-1", Created: now},
 		device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, fake.Config{},
-		change.Change[fake.Config](fake.AddLine{Line: "x"}), fake.Fingerprint)
+		fake.AddLine{Line: "x"})
 	e, _ := p.Envelope()
 	if err := j.SavePlan(ctx, e, "alice"); err != nil {
 		t.Fatal(err)
@@ -74,10 +76,12 @@ func TestAttemptsRetainIndependentExecutions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = first.Close() })
 	second, err := journal.StartAttempt(ctx, root, "digest")
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = second.Close() })
 	if first.ID == second.ID {
 		t.Fatal("attempt collision")
 	}
@@ -93,8 +97,67 @@ func TestAttemptsRetainIndependentExecutions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = opened.Close() })
 	rec, err := opened.Record(ctx, "plan", "device")
 	if err != nil || rec.Status != apply.StatusUncertain || opened.Plan != "digest" {
 		t.Fatalf("first attempt: %+v, %v", rec, err)
+	}
+}
+
+func TestChangeSetApprovals(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	j, err := journal.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.Close()
+	var plans []*change.Plan[fake.Config]
+	now := time.Now().UTC()
+	for i, id := range []string{"first", "second"} {
+		d := device.Device{ID: id, Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})}
+		p, err := fake.NewPlan(change.Meta{ID: id, Created: now, Author: "alice"}, d, fake.Config{}, fake.AddLine{Line: "ready"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := p.Envelope()
+		if err != nil {
+			t.Fatal(err)
+		}
+		bad := env
+		bad.Change = []byte("{}")
+		if err := j.SavePlan(ctx, bad, "alice"); !errors.Is(err, change.ErrInvalid) {
+			t.Fatal("accepted edited envelope")
+		}
+		if err := j.SavePlan(ctx, env, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		plans = append(plans, p)
+	}
+	identity, err := ops.ChangeSet(plans)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := governance.Approval{Plan: identity, By: "bob", At: now}
+	for _, ids := range [][]string{nil, {"first"}, {"first", "missing"}, {"first", "first", "second"}} {
+		if err := j.ApproveSet(ctx, ids, a); err == nil {
+			t.Fatal("approved mismatched membership")
+		}
+	}
+	for range 2 {
+		if err := j.ApproveSet(ctx, []string{"second", "first"}, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approvals, err := j.SetApprovals(ctx, identity)
+	if err != nil || len(approvals) != 1 || approvals[0] != a {
+		t.Fatal("approval changed", err)
+	}
+	class := governance.ClassNormal
+	gate := governance.Gate(governance.Policy{Approvals: map[governance.Class]int{class: 1}}, governance.Request{
+		Author: "alice", Class: class, Devices: len(plans), Plan: identity, Now: now, Approvals: approvals,
+	})
+	if !gate.Allowed {
+		t.Fatalf("deployment refused: %v", gate.Refusals)
 	}
 }

@@ -18,7 +18,9 @@ type AccessGroup struct {
 
 // DeclareAccess binds reviewed access requirements to this module's native routes.
 func DeclareAccess(ops []Operation, groups []AccessGroup) []Operation {
+	ops = slices.Clone(ops)
 	for i, op := range ops {
+		ops[i].managedPermission, ops[i].managedScope = "", ""
 		_, name, _ := strings.Cut(op.ID, ".")
 		for _, g := range groups {
 			if op.Effect == g.Effect && slices.Contains(strings.Fields(g.Names), name) {

@@ -1,0 +1,86 @@
+package environment_test
+
+import (
+	"database/sql"
+	"errors"
+	"net/netip"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/store/environment"
+)
+
+func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lab.sqlite")
+	db, err := environment.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	d := device.Device{ID: "sw", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	start := time.Date(2026, 12, 1, 0, 0, 0, 0, time.FixedZone("UTC+8", 8*3600))
+	save := func(id string, at time.Time) {
+		t.Helper()
+		o := capture.Output{Command: "running-config", Raw: id, RecordedAt: at}
+		m := environment.Member{Device: d, Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{o}},
+			Receipt: cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true, Dimensions: []cache.DimensionReceipt{{
+				Dimension: "configuration", Status: evidence.StatusComplete, ObservedAt: at,
+				Commands: []cache.CommandReceipt{{Command: o.Command, Digest: o.Digest(), ObservedAt: at}},
+			}}}}
+		if err := db.Save(ctx, environment.Collection{ID: id, Module: "backup", Started: at, Finished: at, Devices: []environment.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(id string) {
+		t.Helper()
+		cfg, err := environment.Configuration(ctx, path, d)
+		if err != nil || cfg.Text != id {
+			t.Fatalf("configuration %q, want %q, err %v", cfg.Text, id, err)
+		}
+		got, err := environment.CurrentMembers(ctx, path, "backup", nil)
+		if err != nil || len(got) != 1 || len(got[0].Capture.Outputs) != 1 || got[0].Capture.Outputs[0].Raw != id {
+			t.Fatalf("current = %+v, want %q, err %v", got, id, err)
+		}
+	}
+	save("z", start)
+	save("b", start.UTC().Add(time.Nanosecond))
+	check("b")
+	save("a", start.Add(time.Nanosecond))
+	check("b")
+	failed := environment.Member{Device: d, Receipt: cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeIncomplete}}
+	if err := db.Save(ctx, environment.Collection{ID: "0", Module: "backup", Started: start.Add(2 * time.Nanosecond), Devices: []environment.Member{failed}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := environment.CurrentMembers(ctx, path, "backup", nil); err != nil || len(got) != 1 || got[0].Receipt.Failure != failure.CodeIncomplete {
+		t.Fatalf("failure hidden by stale success: %+v, %v", got, err)
+	}
+}
+
+func TestLegacyEnvironmentRejectedWithoutMigration(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lab.sqlite")
+	db, err := environment.OpenDomainWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.ExecContext(ctx, "PRAGMA user_version=1")
+	if err := errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := environment.Read(ctx, path, func(*sql.DB) error { return nil }); err == nil {
+		t.Fatal("opened old timestamps for reading")
+	}
+	if writer, err := environment.OpenWriter(ctx, path, "lab"); err == nil {
+		_ = writer.Close()
+		t.Fatal("opened old timestamps for writing")
+	}
+}

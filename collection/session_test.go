@@ -78,7 +78,7 @@ func TestReadDefersDialUntilRefresh(t *testing.T) {
 		t.Fatalf("unexpected cache or device access: stat=%v opens=%d", err, port.opens)
 	}
 	at := time.Now().UTC().Add(-time.Minute)
-	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", RecordedAt: at}}}
+	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", Raw: "response", RecordedAt: at}}}
 	for _, want := range []cache.Source{cache.SourceCollected, cache.SourceReused} {
 		obs, err := c.Read(ctx, d, cache.ModeAuto)
 		if err != nil || obs.Text != "verified" || !obs.RecordedAt.Equal(at) || obs.Receipt == nil || obs.Receipt.Source != want || port.opens != 1 {
@@ -111,7 +111,7 @@ func TestReadRequiresConfigCapturer(t *testing.T) {
 func TestReadAnnotatedSeparatesCloseAndReadErrors(t *testing.T) {
 	t.Parallel()
 	ctx := t.Context()
-	s := &configSession{}
+	s := &configSession{raw: capture.Capture{Outputs: []capture.Output{{Command: "config", Raw: "response", RecordedAt: time.Now()}}}}
 	closeErr := failure.New(failure.CodeClosed, "close")
 	port := &dialer{session: s, closeErr: closeErr}
 	c, d, _ := openSource(t, port)
@@ -181,7 +181,7 @@ func TestCollectRejectsConflictingEvidenceIdentity(t *testing.T) {
 	s := &configSession{}
 	c, d, root := openSource(t, &dialer{session: s})
 	ctx := t.Context()
-	s.raw = capture.Capture{Host: netip.MustParseAddr("192.0.2.2"), Outputs: []capture.Output{{Command: "config", RecordedAt: time.Now().UTC()}}}
+	s.raw = capture.Capture{Host: netip.MustParseAddr("192.0.2.2"), Outputs: []capture.Output{{Command: "config", Raw: "response", RecordedAt: time.Now().UTC()}}}
 	out, err := c.Collect(ctx, d, nil)
 	if failure.Primary(err) != failure.CodeProtocol || !out.Empty() {
 		t.Fatalf("accepted a configuration from another host: %v", err)

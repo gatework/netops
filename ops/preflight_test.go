@@ -20,12 +20,22 @@ type reviewingDialer struct {
 
 func (d *reviewingDialer) Open(ctx context.Context, target device.Device, run func(context.Context, ops.Session) error) (error, error) {
 	return d.Dialer.Open(ctx, target, func(ctx context.Context, s ops.Session) error {
-		return run(ctx, reviewingSession{Session: s, d: d})
+		caps, ok := s.(writeSession)
+		if !ok {
+			return failure.New(failure.CodeUnsupported, "test session")
+		}
+		return run(ctx, reviewingSession{writeSession: caps, d: d})
 	})
 }
 
-type reviewingSession struct {
+type writeSession interface {
 	ops.Session
+	ops.Writer
+	ops.Saver
+	ops.Checkpointer
+}
+type reviewingSession struct {
+	writeSession
 	d *reviewingDialer
 }
 
@@ -35,7 +45,7 @@ func (s reviewingSession) Preflight(ctx context.Context, commands []change.Comma
 
 func (s reviewingSession) Checkpoint(ctx context.Context, name string) error {
 	s.d.checkpointed = true
-	return s.Session.Checkpoint(ctx, name)
+	return s.writeSession.Checkpoint(ctx, name)
 }
 
 func TestDeploymentReviewsBatchBeforeCheckpoint(t *testing.T) {

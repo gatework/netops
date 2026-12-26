@@ -23,7 +23,8 @@ func (bounce) Render(int) (change.Script, error) {
 func TestPlan_Verify_effect(t *testing.T) {
 	t.Parallel()
 	fp := func(int) evidence.Digest { return evidence.NewHasher("uptime").Sum() }
-	p, err := change.NewPlan(meta, sw1, 100, change.Change[int](bounce{}), fp)
+	codec, _ := change.NewCodec(fp, change.DecodeAs[int, bounce]("test.bounce"))
+	p, err := codec.NewPlan(meta, sw1, 100, bounce{})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
+	"strings"
 
 	"go.yaml.in/yaml/v3"
 
@@ -27,10 +29,14 @@ const (
 	PermAdmin    Permission = "admin"
 )
 
-var known = []Permission{PermView, PermCollect, PermBackup, PermPlan, PermApprove, PermDeploy, PermRollback, PermAdmin}
-
 // Valid reports whether p is known.
-func (p Permission) Valid() bool { return slices.Contains(known, p) }
+func (p Permission) Valid() bool {
+	switch p {
+	case PermView, PermCollect, PermBackup, PermPlan, PermApprove, PermDeploy, PermRollback, PermAdmin:
+		return true
+	}
+	return false
+}
 
 // ErrDenied reports a refused operation; *DeniedError wraps it.
 var ErrDenied = errors.New("authz: denied")
@@ -59,11 +65,9 @@ type Role struct {
 	Permissions []Permission `yaml:"permissions" json:"permissions"`
 	// Scope is device selector clauses; empty means every device.
 	Scope []string `yaml:"scope" json:"scope,omitempty"`
-
-	selector device.Selector
 }
 
-// Policy is the authorization policy. Build it with Decode or Compile.
+// Policy declares the roles and bindings passed to Compile.
 type Policy struct {
 	// AllowAll grants every permission to everyone; set it explicitly for
 	// single-operator use.
@@ -71,67 +75,77 @@ type Policy struct {
 	Roles    []Role `yaml:"roles" json:"roles"`
 	// Bindings maps an actor to role names.
 	Bindings map[string][]string `yaml:"bindings" json:"bindings"`
-
-	byName map[string]*Role
 }
 
-// Decode parses a YAML policy strictly and compiles it.
-func Decode(body []byte) (Policy, error) {
+// CompiledPolicy is an immutable set of grants. Its zero value denies access.
+type CompiledPolicy struct {
+	allowAll bool
+	grants   map[string][]grant
+}
+
+type grant struct {
+	permissions []Permission
+	selector    device.Selector
+}
+
+// Decode reads exactly one policy document.
+func Decode(body []byte) (CompiledPolicy, error) {
 	var p Policy
 	dec := yaml.NewDecoder(bytes.NewReader(body))
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil {
-		return Policy{}, fmt.Errorf("authz: decode: %w", err)
+		return CompiledPolicy{}, fmt.Errorf("authz: decode: %w", err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return CompiledPolicy{}, errors.New("authz: unexpected trailing document")
 	}
 	return Compile(p)
 }
 
-// Compile validates roles and bindings and returns the policy ready for
-// use; Decode calls it.
-func Compile(p Policy) (Policy, error) {
-	err := compile(&p)
-	return p, err
-}
-
-func compile(p *Policy) error {
-	p.byName = map[string]*Role{}
-	for i := range p.Roles {
-		r := &p.Roles[i]
-		if r.Name == "" || p.byName[r.Name] != nil {
-			return fmt.Errorf("authz: role %d: missing or duplicate name %q", i, r.Name)
+// Compile validates the policy and takes ownership of an independent snapshot.
+func Compile(p Policy) (CompiledPolicy, error) {
+	roles := make(map[string]grant, len(p.Roles))
+	for i, r := range p.Roles {
+		if _, dup := roles[r.Name]; dup || r.Name == "" || r.Name != strings.TrimSpace(r.Name) {
+			return CompiledPolicy{}, fmt.Errorf("authz: role %d: invalid or duplicate name", i)
 		}
 		for _, perm := range r.Permissions {
 			if !perm.Valid() {
-				return fmt.Errorf("authz: role %s: unknown permission %q", r.Name, perm)
+				return CompiledPolicy{}, fmt.Errorf("authz: role %s: unknown permission %q", r.Name, perm)
 			}
 		}
-		sel, err := device.ParseSelector(r.Scope...)
+		sel, err := device.ParseSelection(r.Scope, nil)
 		if err != nil {
-			return fmt.Errorf("authz: role %s: %w", r.Name, err)
+			return CompiledPolicy{}, fmt.Errorf("authz: role %s: %w", r.Name, err)
 		}
-		r.selector = sel
-		p.byName[r.Name] = r
+		roles[r.Name] = grant{slices.Clone(r.Permissions), sel}
 	}
+	out := CompiledPolicy{allowAll: p.AllowAll, grants: make(map[string][]grant, len(p.Bindings))}
 	for _, actor := range slices.Sorted(maps.Keys(p.Bindings)) {
+		if actor == "" || actor != strings.TrimSpace(actor) {
+			return CompiledPolicy{}, errors.New("authz: invalid actor")
+		}
 		for _, name := range p.Bindings[actor] {
-			if p.byName[name] == nil {
-				return fmt.Errorf("authz: actor %s is bound to unknown role %q", actor, name)
+			g, ok := roles[name]
+			if !ok {
+				return CompiledPolicy{}, fmt.Errorf("authz: actor %s is bound to unknown role %q", actor, name)
 			}
+			out.grants[actor] = append(out.grants[actor], g)
 		}
 	}
-	return nil
+	return out, nil
 }
 
-func (r *Role) grants(p Permission) bool {
-	return slices.Contains(r.Permissions, PermAdmin) || slices.Contains(r.Permissions, p)
+func (g grant) grants(p Permission) bool {
+	return p.Valid() && (slices.Contains(g.permissions, PermAdmin) || slices.Contains(g.permissions, p))
 }
 
 // Authorize allows actor to perform p on d, or returns a *DeniedError.
-func (p Policy) Authorize(actor string, perm Permission, d device.Device) error {
-	if p.AllowAll {
+func (p CompiledPolicy) Authorize(actor string, perm Permission, d device.Device) error {
+	if p.allowAll && perm.Valid() {
 		return nil
 	}
-	roles := p.roles(actor)
+	roles := p.grants[actor]
 	deny := func(reason string) error {
 		return &DeniedError{Actor: actor, Permission: perm, Device: d.ID, Reason: reason}
 	}
@@ -156,16 +170,16 @@ func (p Policy) Authorize(actor string, perm Permission, d device.Device) error 
 
 // Permits reports whether actor holds perm on at least some devices, for
 // fleet-wide operations such as viewing reports.
-func (p Policy) Permits(actor string, perm Permission) bool {
-	if p.AllowAll {
+func (p CompiledPolicy) Permits(actor string, perm Permission) bool {
+	if p.allowAll && perm.Valid() {
 		return true
 	}
-	return slices.ContainsFunc(p.roles(actor), func(r *Role) bool { return r.grants(perm) })
+	return slices.ContainsFunc(p.grants[actor], func(r grant) bool { return r.grants(perm) })
 }
 
 // Filter returns the devices actor may perform perm on, and the refused
 // ones.
-func (p Policy) Filter(actor string, perm Permission, devices []device.Device) (allowed []device.Device, denied []error) {
+func (p CompiledPolicy) Filter(actor string, perm Permission, devices []device.Device) (allowed []device.Device, denied []error) {
 	for _, d := range devices {
 		if err := p.Authorize(actor, perm, d); err != nil {
 			denied = append(denied, err)
@@ -174,15 +188,4 @@ func (p Policy) Filter(actor string, perm Permission, devices []device.Device) (
 		allowed = append(allowed, d)
 	}
 	return allowed, denied
-}
-
-// roles returns the compiled roles of actor.
-func (p Policy) roles(actor string) []*Role {
-	var out []*Role
-	for _, name := range p.Bindings[actor] {
-		if r := p.byName[name]; r != nil {
-			out = append(out, r)
-		}
-	}
-	return out
 }

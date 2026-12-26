@@ -3,7 +3,7 @@ include standard.mk
 
 CHECK_EXTRA := modverify set-stdlib
 
-.PHONY: modverify fuzz fuzz-set set-stdlib
+.PHONY: modverify fuzz fuzz-core fuzz-set set-stdlib
 modverify:
 	$(GO) mod verify
 
@@ -20,10 +20,17 @@ fuzz-set:
 	$(GO) test -run '^$$' -fuzz '^FuzzSet$$' -fuzztime $(FUZZTIME) ./set/ipset
 	$(GO) test -run '^$$' -fuzz '^FuzzParse$$' -fuzztime $(FUZZTIME) ./set/ipset
 
-fuzz: fuzz-set
+fuzz: fuzz-set fuzz-core
+
+fuzz-core:
 	$(GO) test -run '^$$' -fuzz FuzzNew -fuzztime $(FUZZTIME) ./parse
 	$(GO) test -run '^$$' -fuzz FuzzParse -fuzztime $(FUZZTIME) ./config
 	$(GO) test -run '^$$' -fuzz FuzzLines -fuzztime $(FUZZTIME) ./diff
 	$(GO) test -run '^$$' -fuzz FuzzParseSelector -fuzztime $(FUZZTIME) ./device
 	$(GO) test -run '^$$' -fuzz FuzzDecode -fuzztime $(FUZZTIME) ./change
 	$(GO) test -run '^$$' -fuzz FuzzDecodePolicy -fuzztime $(FUZZTIME) ./assess
+	$(GO) test -run '^$$' -fuzz FuzzScheduleProgress -fuzztime $(FUZZTIME) ./job
+
+.PHONY: check-consumers
+check-consumers:
+	./scripts/check-consumers.sh

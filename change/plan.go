@@ -1,6 +1,8 @@
 package change
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
 
 	"github.com/gatework/netops/device"
@@ -36,6 +38,8 @@ type Plan[M any] struct {
 	meta     Meta
 	target   device.Device
 	change   Change[M]
+	body     []byte
+	decode   func([]byte) (Change[M], error)
 	fp       Fingerprint[M]
 	baseline evidence.Digest
 	script   Script
@@ -46,8 +50,8 @@ type Plan[M any] struct {
 
 // NewPlan validates the change, refuses one that model already satisfies
 // (ErrSatisfied) or that is not eligible (ErrIneligible), and renders it.
-func NewPlan[M any](meta Meta, target device.Device, model M, c Change[M], fp Fingerprint[M]) (*Plan[M], error) {
-	if c == nil || fp == nil {
+func (codec *Codec[M]) NewPlan(meta Meta, target device.Device, model M, c Change[M]) (*Plan[M], error) {
+	if codec == nil || codec.fp == nil || nilChange(c) {
 		return nil, fmt.Errorf("%w: nil change or fingerprint", ErrInvalid)
 	}
 	if err := meta.validate(); err != nil {
@@ -55,29 +59,45 @@ func NewPlan[M any](meta Meta, target device.Device, model M, c Change[M], fp Fi
 	}
 	target = target.Normalize()
 	if err := target.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+		return nil, &planError{ErrInvalid, "target", err}
 	}
 	if !c.Kind().Valid() {
-		return nil, fmt.Errorf("%w: change kind %q", ErrInvalid, c.Kind())
+		return nil, fmt.Errorf("%w: change kind", ErrInvalid)
 	}
-	if err := c.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, &planError{ErrInvalid, "encode intent", err}
+	}
+	kind := c.Kind()
+	c, err = codec.intent(kind, body)
+	if err != nil {
+		return nil, err
+	}
+	fp := codec.fp(model)
+	if !fp.Valid() {
+		return nil, fmt.Errorf("%w: invalid baseline", ErrInvalid)
 	}
 	if c.Satisfied(model) {
 		return nil, ErrSatisfied
 	}
 	if err := c.Eligible(model); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrIneligible, err)
+		return nil, &planError{ErrIneligible, "eligibility", err}
 	}
 	script, err := c.Render(model)
 	if err != nil {
-		return nil, fmt.Errorf("%w: render: %w", ErrInvalid, err)
+		return nil, &planError{ErrInvalid, "render", err}
 	}
 	if err := script.validate(); err != nil {
 		return nil, err
 	}
-	return &Plan[M]{meta: meta, target: target, change: c, fp: fp, baseline: fp(model), script: script.clone()}, nil
+	return &Plan[M]{meta: meta, target: target, change: c, body: body, decode: codec.kinds[kind], fp: codec.fp, baseline: fp, script: script.clone()}, nil
 }
+
+// String omits device configuration and command text.
+func (p Plan[M]) String() string { return "plan " + p.meta.ID }
+
+// GoString omits private intent even during debug formatting.
+func (p Plan[M]) GoString() string { return p.String() }
 
 // Meta returns the audit metadata.
 func (p *Plan[M]) Meta() Meta { return p.meta }
@@ -85,8 +105,17 @@ func (p *Plan[M]) Meta() Meta { return p.meta }
 // Target returns the device.
 func (p *Plan[M]) Target() device.Device { return p.target.Clone() }
 
-// Change returns the change.
-func (p *Plan[M]) Change() Change[M] { return p.change }
+// Change returns an independent copy of the reviewed intent.
+func (p *Plan[M]) Change() Change[M] {
+	c, err := p.decode(bytes.Clone(p.body))
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
+// Fingerprint uses the same model identity as the reviewed plan.
+func (p *Plan[M]) Fingerprint(model M) evidence.Digest { return p.fp(model) }
 
 // Baseline returns the fingerprint of the model the plan was made against.
 func (p *Plan[M]) Baseline() evidence.Digest { return p.baseline }
@@ -104,10 +133,14 @@ func (p *Plan[M]) Commands() []Command { return p.script.clone().Commands }
 // when the model is unchanged since planning, Satisfied when the model
 // already realizes the change, and ErrDrifted otherwise.
 func (p *Plan[M]) Precheck(before M) (Readiness, error) {
-	if p.satisfied(before) {
+	fp := p.fp(before)
+	if !fp.Valid() {
+		return 0, ErrDrifted
+	}
+	if p.satisfied(before, fp) {
 		return Satisfied, nil
 	}
-	if p.fp(before) != p.baseline {
+	if fp != p.baseline {
 		return 0, ErrDrifted
 	}
 	return Ready, nil
@@ -117,7 +150,11 @@ func (p *Plan[M]) Precheck(before M) (Readiness, error) {
 // satisfied and, for a Preserving change, nothing else may have changed.
 // It returns the fingerprint of after.
 func (p *Plan[M]) Verify(before, after M) (evidence.Digest, error) {
-	done := p.satisfied(after)
+	fp := p.fp(after)
+	if !fp.Valid() {
+		return "", ErrUnverified
+	}
+	done := p.satisfied(after, fp)
 	if eff, ok := p.change.(Effect[M]); ok && p.restore == "" {
 		done = eff.Effective(before, after)
 	}
@@ -126,15 +163,15 @@ func (p *Plan[M]) Verify(before, after M) (evidence.Digest, error) {
 	}
 	if pres, ok := p.change.(Preserving[M]); ok && p.restore == "" {
 		if err := pres.Preserved(before, after); err != nil {
-			return "", fmt.Errorf("%w: collateral change: %w", ErrUnverified, err)
+			return "", &planError{ErrUnverified, "collateral change", err}
 		}
 	}
-	return p.fp(after), nil
+	return fp, nil
 }
 
-func (p *Plan[M]) satisfied(m M) bool {
+func (p *Plan[M]) satisfied(m M, fp evidence.Digest) bool {
 	if p.restore != "" {
-		return p.fp(m) == p.restore
+		return fp == p.restore
 	}
 	return p.change.Satisfied(m)
 }
@@ -154,7 +191,7 @@ func (p *Plan[M]) Inverse(meta Meta, observed evidence.Digest) (*Plan[M], error)
 		return nil, fmt.Errorf("%w: observed digest", ErrInvalid)
 	}
 	return &Plan[M]{
-		meta: meta, target: p.target, change: p.change, fp: p.fp, baseline: observed,
+		meta: meta, target: p.target, change: p.change, body: p.body, decode: p.decode, fp: p.fp, baseline: observed,
 		script:  Script{Commands: p.script.Rollback, Rollback: p.script.Commands},
 		restore: p.baseline,
 	}, nil

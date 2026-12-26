@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"maps"
 	"slices"
 	"sync"
 	"time"
@@ -14,7 +13,8 @@ import (
 )
 
 // WatchSession binds declared watch operations to the lifetime of a local
-// client connection. Closing it cancels and joins every owned worker.
+// client connection. A watch takes a snapshot of its JSON arguments before
+// returning a ticket. Closing the session cancels and joins every owned worker.
 func WatchSession(ops []Operation) ([]Operation, func()) {
 	w := &watches{runs: map[string]*watchRun{}}
 	ops = slices.Clone(ops)
@@ -70,6 +70,7 @@ func (w *watches) start(caller context.Context, op string, input map[string]any,
 	if err := caller.Err(); err != nil {
 		return nil, err
 	}
+	args := cloneJSONObject(input)
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.closed {
@@ -83,8 +84,12 @@ func (w *watches) start(caller context.Context, op string, input map[string]any,
 	ctx, cancel := context.WithCancel(context.WithoutCancel(caller))
 	r := &watchRun{cancel: cancel, ID: id, Operation: op, State: "running", Started: time.Now().UTC()}
 	w.runs[id] = r
-	ctx = job.Observe(ctx, func(round job.Run) { w.mu.Lock(); defer w.mu.Unlock(); r.Rounds++; r.Last = &round })
-	args := maps.Clone(input)
+	ctx = job.Observe(ctx, func(round job.Run) {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		r.Rounds++
+		r.Last = cloneRound(round)
+	})
 	w.wg.Go(func() {
 		defer cancel()
 		out, err := run(ctx, args)
@@ -127,8 +132,17 @@ func (w *watches) inspect(id, action string) (map[string]any, error) {
 	return watchResult("netops.watch."+action, r), nil
 }
 
+func cloneRound(round job.Run) *job.Run {
+	round.Codes = slices.Clone(round.Codes)
+	return &round
+}
+
 func watchResult(op string, r *watchRun) map[string]any {
-	return result(op, "ok", *r, []any{}, []any{}, []any{map[string]any{"operation": "netops.watch.status", "arguments": map[string]any{"id": r.ID}}})
+	view := *r
+	if r.Last != nil {
+		view.Last = cloneRound(*r.Last)
+	}
+	return result(op, "ok", view, []any{}, []any{}, []any{map[string]any{"operation": "netops.watch.status", "arguments": map[string]any{"id": r.ID}}})
 }
 
 func (w *watches) close() {

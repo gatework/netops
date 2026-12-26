@@ -1,15 +1,12 @@
-// Package journal is the durable record of change management: plans as
-// reviewed, approvals, execution records and an append-only audit trail.
+// Package journal keeps reviewed plans, approvals, device execution records
+// and audit events in a private journal.sqlite database. Each state change
+// commits with its event. Repeated records do not duplicate events or
+// overwrite newer states. Attempts isolate invocations of the same plan.
+// A disagreement between the receipt and its last event is a storage error.
+// Only ErrNotFound indicates that neither side exists for a device.
 //
-// Layout:
-//
-//	<root>/plans/<plan>.json                      the plan envelope as reviewed
-//	<root>/approvals/<plan>.json                  approvals of the plan
-//	<root>/executions/<plan>/<device>.json        the latest apply.Record per device
-//	<root>/audit.jsonl                            one line per event, append-only
-//
-// Execution records are replaced atomically on every state transition, so
-// after a crash the file shows the last persisted state, including a
-// pending command. The audit trail records who did what when, with codes
-// only, never device output.
+// Plan envelopes may include sensitive commands. Keep the database private.
+// Execution records and audit events must contain only redacted commands,
+// safe identifiers and failure codes. The caller owns each returned Journal
+// or Attempt and must close it after its last operation.
 package journal

@@ -68,6 +68,21 @@ type Status struct {
 	Failure     failure.Code `json:"failure,omitempty"`
 }
 
+// StatusForReport returns a copy without operator labels. Use it only for display,
+// since a private view label may participate in device identity.
+func StatusForReport(s *Status) *Status {
+	if s == nil {
+		return nil
+	}
+	out := *s
+	if s.Receipt != nil {
+		r := s.Receipt.Clone()
+		r.Device.Labels = nil
+		out.Receipt = &r
+	}
+	return &out
+}
+
 // Failed reports whether the last attempt failed.
 func (s Status) Failed() bool { return s.Failure != failure.CodeUnset }
 
@@ -124,7 +139,7 @@ func (p Policy) Decide(now time.Time, e Entry, wanted []evidence.Dimension) Deci
 		d.Skip = SkipOffline
 	case !e.CanConnect:
 		d.Skip = SkipNoCredentials
-	case p.Mode != ModeLive && e.Status.Failed() && now.Sub(e.Status.LastAttempt) < p.Backoff:
+	case p.Mode != ModeLive && e.Status.Failed() && !e.Status.LastAttempt.After(now) && now.Sub(e.Status.LastAttempt) < p.Backoff:
 		d.Skip = SkipBackoff
 	default:
 		d.Fetch = true

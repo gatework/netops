@@ -76,16 +76,25 @@ var created = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 
 func newPlan(t *testing.T, base fake.Config, line string) *change.Plan[fake.Config] {
 	t.Helper()
-	p, err := change.NewPlan(change.Meta{ID: "p1", Created: created},
+	p, err := fake.NewPlan(change.Meta{ID: "p1", Created: created},
 		device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, base,
-		change.Change[fake.Config](fake.AddLine{Line: line}), fake.Fingerprint)
+		fake.AddLine{Line: line})
 	if err != nil {
 		t.Fatal(err)
 	}
 	return p
 }
 
-func TestRun(t *testing.T) {
+func run(ctx context.Context, s apply.Session[fake.Config], req apply.Request[fake.Config]) (apply.Record, error) {
+	a, err := apply.Begin(ctx, req)
+	if err != nil {
+		return apply.Record{}, err
+	}
+	_, err = a.Execute(ctx, s)
+	return a.Finalize(ctx, apply.StageVerify, err, nil)
+}
+
+func TestAttempt(t *testing.T) {
 	t.Parallel()
 	base := fake.Config{"hostname sw1"}
 	tests := []struct {
@@ -114,10 +123,16 @@ func TestRun(t *testing.T) {
 			t.Parallel()
 			j := &journal{failAt: tc.failJrnl}
 			s := &session{cfg: tc.cfg, failRead: tc.failRead, failCmd: tc.failCmd}
-			rec, err := apply.Run(t.Context(), apply.Request[fake.Config]{
-				Plan: newPlan(t, base, "ntp 1"), Session: s, Journal: j, Mode: cmp.Or(tc.mode, apply.ModeExecute),
+			rec, err := run(t.Context(), s, apply.Request[fake.Config]{
+				Plan: newPlan(t, base, "ntp 1"), Journal: j, Mode: cmp.Or(tc.mode, apply.ModeExecute),
 				Now: func() time.Time { return created },
 			})
+			if tc.failJrnl == 1 {
+				if failure.Primary(err) != failure.CodeStorage || s.reads != 0 || len(s.writes) > 0 {
+					t.Fatal("failed begin reached session")
+				}
+				return
+			}
 			if rec.Status != tc.status || rec.Failure != tc.code || len(s.writes) != tc.writes {
 				t.Errorf("status %s code %s writes %d, err %v", rec.Status, rec.Failure, len(s.writes), err)
 			}
@@ -132,11 +147,11 @@ func TestRun(t *testing.T) {
 	}
 }
 
-func TestRun_journalsIntentBeforeWriting(t *testing.T) {
+func TestAttempt_journalsIntentBeforeWriting(t *testing.T) {
 	t.Parallel()
 	j := &journal{}
-	_, err := apply.Run(t.Context(), apply.Request[fake.Config]{
-		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "ntp 1"), Session: &session{}, Journal: j,
+	_, err := run(t.Context(), &session{}, apply.Request[fake.Config]{
+		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "ntp 1"), Journal: j,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -151,11 +166,11 @@ func TestRun_journalsIntentBeforeWriting(t *testing.T) {
 	}
 }
 
-func TestRun_redactsCommands(t *testing.T) {
+func TestAttempt_redactsCommands(t *testing.T) {
 	t.Parallel()
 	j := &journal{}
-	_, _ = apply.Run(t.Context(), apply.Request[fake.Config]{
-		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "snmp community s3cr3t-value"), Session: &session{}, Journal: j,
+	_, _ = run(t.Context(), &session{}, apply.Request[fake.Config]{
+		Mode: apply.ModeExecute, Plan: newPlan(t, fake.Config{}, "snmp community s3cr3t-value"), Journal: j,
 		Redact: secret.NewRedactor(0, secret.New("s3cr3t-value")),
 	})
 	for _, r := range j.records {
@@ -165,20 +180,41 @@ func TestRun_redactsCommands(t *testing.T) {
 	}
 }
 
-func TestSettle(t *testing.T) {
+func TestAttemptOnce(t *testing.T) {
 	t.Parallel()
-	rec := apply.Record{Status: apply.StatusVerified, Acked: 1}
-	got, changed := apply.Settle(rec, failure.New(failure.CodeClosed, "close"))
-	if !changed || got.Status != apply.StatusUncertain {
-		t.Errorf("close failure after writes: %+v", got)
+	j, s := &journal{}, &session{}
+	a, err := apply.Begin(t.Context(), apply.Request[fake.Config]{Plan: newPlan(t, nil, "ntp 1"), Mode: apply.ModeExecute, Journal: j})
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied := *a
+	if _, err := a.Execute(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := copied.Execute(t.Context(), s); !errors.Is(err, apply.ErrProtocol) || len(s.writes) != 1 {
+		t.Fatal("replay")
+	}
+	rec, err := a.Finalize(t.Context(), apply.StageVerify, nil, failure.New(failure.CodeClosed, "close"))
+	if err == nil || rec.Status != apply.StatusUncertain || !rec.Observed.Valid() {
+		t.Fatalf("close: %+v, %v", rec, err)
+	}
+	if _, err := a.Finalize(t.Context(), apply.StageVerify, nil, nil); !errors.Is(err, apply.ErrProtocol) {
+		t.Fatal("second finalization")
 	}
 }
 
-func ExampleRun() {
-	p, _ := change.NewPlan(change.Meta{ID: "p1", Created: created},
+func ExampleBegin() {
+	p, _ := fake.NewPlan(change.Meta{ID: "p1", Created: created},
 		device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1")}, fake.Config{},
-		change.Change[fake.Config](fake.AddLine{Line: "ntp server 192.0.2.1"}), fake.Fingerprint)
-	rec, err := apply.Run(context.Background(), apply.Request[fake.Config]{Mode: apply.ModeExecute, Plan: p, Session: &session{}, Journal: &journal{}})
+		fake.AddLine{Line: "ntp server 192.0.2.1"})
+	ctx := context.Background()
+	a, err := apply.Begin(ctx, apply.Request[fake.Config]{Mode: apply.ModeExecute, Plan: p, Journal: &journal{}})
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	_, err = a.Execute(ctx, &session{})
+	rec, err := a.Finalize(ctx, apply.StageVerify, err, nil)
 	fmt.Println(rec.Status, rec.Acked, err)
 	// Output: verified 1 <nil>
 }
@@ -187,13 +223,18 @@ func TestExplicitModeAndCloseReceipt(t *testing.T) {
 	j := &journal{}
 	s := &session{}
 	p := newPlan(t, fake.Config{}, "ntp 1")
-	_, err := apply.Run(t.Context(), apply.Request[fake.Config]{Plan: p, Session: s, Journal: j})
+	_, err := run(t.Context(), &session{}, apply.Request[fake.Config]{Plan: p, Journal: j})
 	if !errors.Is(err, apply.ErrProtocol) || len(s.writes) != 0 || len(j.records) != 0 {
 		t.Fatal("missing mode admitted")
 	}
-	j.failAt = 1
-	r, err := apply.Finalize(t.Context(), j, apply.Record{Status: apply.StatusVerified, Acked: 1}, context.Canceled)
-	if !errors.Is(err, context.Canceled) || r.Status != apply.StatusUncertain || !r.Unconfirmed {
+	a, err := apply.Begin(t.Context(), apply.Request[fake.Config]{Plan: p, Mode: apply.ModeExecute, Journal: j})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.Execute(t.Context(), s)
+	j.failAt = len(j.records) + 1
+	r, err := a.Finalize(t.Context(), apply.StageVerify, err, context.Canceled)
+	if !errors.Is(err, context.Canceled) || r.Status != apply.StatusUncertain || r.Unconfirmed || !slices.Contains(failure.Classify(err), failure.CodeStorage) {
 		t.Fatalf("close and journal failure: %+v, %v", r, err)
 	}
 }
@@ -209,7 +250,7 @@ func (s *batchSession) PrepareWrites(_ context.Context, commands []change.Comman
 	return nil
 }
 
-func TestRunFreezesCommandsAndSkipsUnneededReviews(t *testing.T) {
+func TestAttemptFreezesCommandsAndSkipsUnneededReviews(t *testing.T) {
 	t.Parallel()
 	base := fake.Config{"hostname sw1"}
 	for _, tc := range []struct {
@@ -225,10 +266,79 @@ func TestRunFreezesCommandsAndSkipsUnneededReviews(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			s := &batchSession{session: session{cfg: slices.Clone(tc.cfg)}}
-			r, err := apply.Run(t.Context(), apply.Request[fake.Config]{Plan: newPlan(t, base, "ntp 1"), Mode: tc.mode, Session: s, Journal: &journal{}})
+			r, err := run(t.Context(), s, apply.Request[fake.Config]{Plan: newPlan(t, base, "ntp 1"), Mode: tc.mode, Journal: &journal{}})
 			if err != nil || !r.Status.Success() || s.reviews != len(tc.want) || !slices.Equal(s.writes, tc.want) || !slices.Equal(r.Commands, []string{"ntp 1"}) {
 				t.Fatalf("reviews=%d writes=%v record=%+v err=%v", s.reviews, s.writes, r, err)
 			}
 		})
+	}
+}
+
+type cancelIntent struct {
+	journal
+	cancel context.CancelFunc
+}
+
+func (j *cancelIntent) Write(ctx context.Context, r apply.Record) error {
+	if r.Pending != nil || len(r.Steps) > 0 {
+		j.cancel()
+	}
+	return j.journal.Write(ctx, r)
+}
+
+func TestCancelAfterDurableIntent(t *testing.T) {
+	t.Parallel()
+	for _, checkpoint := range []bool{false, true} {
+		t.Run(fmt.Sprint(checkpoint), func(t *testing.T) {
+			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			j := &cancelIntent{cancel: cancel}
+			a, err := apply.Begin(ctx, apply.Request[fake.Config]{Plan: newPlan(t, nil, "ntp 1"), Journal: j, Mode: apply.ModeExecute})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &session{}
+			if checkpoint {
+				err = a.Checkpoint(ctx, "before", func(context.Context) error { t.Fatal("checkpoint sent after cancellation"); return nil })
+			} else {
+				_, err = a.Execute(ctx, s)
+			}
+			rec, err := a.Finalize(ctx, apply.StagePrecheck, err, nil)
+			if !errors.Is(err, context.Canceled) || rec.Sent() || rec.Status != apply.StatusFailed || rec.Unconfirmed || len(s.writes) != 0 || len(j.records) != 3 || !j.records[1].Sent() {
+				t.Fatal(rec, err, j.records)
+			}
+		})
+	}
+}
+
+func TestReentrantCallbacksCannotReplayOrFinalize(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	a, err := apply.Begin(ctx, apply.Request[fake.Config]{Plan: newPlan(t, nil, "ntp 1"), Journal: &journal{}, Mode: apply.ModeExecute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &session{}
+	err = a.Checkpoint(ctx, "before", func(ctx context.Context) error {
+		if r := a.Record(); r.Status != apply.StatusPlanned {
+			t.Fatal(r)
+		}
+		if _, err := a.Execute(ctx, s); !errors.Is(err, apply.ErrProtocol) {
+			t.Fatal(err)
+		}
+		if _, err := a.Finalize(ctx, apply.StageCheckpoint, nil, nil); !errors.Is(err, apply.ErrProtocol) {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.Execute(ctx, s); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := a.Finalize(ctx, apply.StageVerify, nil, nil); err != nil || r.Status != apply.StatusVerified || len(s.writes) != 1 {
+		t.Fatal(r, err)
 	}
 }

@@ -23,6 +23,9 @@ const DefaultWorkers = 8
 // MaxWorkers bounds concurrency.
 const MaxWorkers = 500
 
+// DefaultSinkTimeout bounds one result write, including after cancellation.
+const DefaultSinkTimeout = 10 * time.Second
+
 // ErrInvalid reports invalid options or devices.
 var ErrInvalid = errors.New("batch: invalid")
 
@@ -74,6 +77,8 @@ type Options[T any] struct {
 	// Sink persists each finished result; it is called serially. A Sink
 	// error cancels the devices not yet started.
 	Sink func(ctx context.Context, r Result[T]) error
+	// SinkTimeout bounds each Sink call. Zero uses DefaultSinkTimeout.
+	SinkTimeout time.Duration
 	// Classify maps task errors to codes; nil uses failure.Classify.
 	Classify func(error) []failure.Code
 	Events   Events[T]
@@ -166,6 +171,12 @@ func validate[T any](devices []device.Device, o *Options[T]) error {
 	}
 	if o.Workers < 1 || o.Workers > MaxWorkers || o.Timeout < 0 {
 		return fmt.Errorf("%w: workers %d timeout %s", ErrInvalid, o.Workers, o.Timeout)
+	}
+	if o.SinkTimeout < 0 {
+		return fmt.Errorf("%w: negative sink timeout", ErrInvalid)
+	}
+	if o.SinkTimeout == 0 {
+		o.SinkTimeout = DefaultSinkTimeout
 	}
 	if o.Classify == nil {
 		o.Classify = failure.Classify
@@ -271,7 +282,10 @@ func (r *runner[T]) device(ctx context.Context, d device.Device) Result[T] {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.o.Sink != nil {
-		if err := r.o.Sink(context.WithoutCancel(ctx), res); err != nil {
+		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.o.SinkTimeout)
+		err := r.o.Sink(persist, res)
+		cancel()
+		if err != nil {
 			if r.sinkErr == nil {
 				r.sinkErr = err
 			}
@@ -310,7 +324,15 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 				return v, n, errors.Join(err, ctx.Err())
 			case <-t.C:
 			}
-			backoff *= 2
+			if backoff <= (1<<63-1)/2 {
+				backoff *= 2
+			}
+		}
+		if ctx.Err() != nil {
+			if n == 0 {
+				return v, n, ErrSkipped
+			}
+			return v, n, errors.Join(err, ctx.Err())
 		}
 		n++
 		v, err = r.once(ctx, d)
@@ -377,10 +399,15 @@ func (r Report[T]) Summary() Summary {
 	return s
 }
 
-// Succeeded returns the results that succeeded.
-func (r Report[T]) Succeeded() []Result[T] {
+// SuccessfulResults returns successful results in report order.
+func (r Report[T]) SuccessfulResults() []Result[T] {
 	return slices.DeleteFunc(slices.Clone(r.Results), func(x Result[T]) bool { return x.State != StateSucceeded })
 }
+
+// Succeeded returns the results that succeeded.
+//
+// Deprecated: use [Report.SuccessfulResults].
+func (r Report[T]) Succeeded() []Result[T] { return r.SuccessfulResults() }
 
 // Failed reports whether any device failed or was skipped.
 func (r Report[T]) Failed() bool {

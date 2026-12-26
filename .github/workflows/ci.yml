@@ -34,3 +34,6 @@ jobs:
         run: make check
       - name: Fuzz integer and IP sets
         run: make fuzz-set
+      - name: Fuzz core parsers and schedules
+        if: matrix.go == '1.27.x'
+        run: make fuzz-core FUZZTIME=2s

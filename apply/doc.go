@@ -1,21 +1,8 @@
-// Package apply executes one plan on one open device session, exactly
-// once, with a durable journal.
+// Package apply runs one reviewed change with a durable intent journal.
 //
-// The state machine is deliberately conservative:
-//
-//   - the planned record is persisted before the device is touched;
-//   - the device is re-read and the plan re-checked: an already satisfied
-//     plan is skipped (idempotent re-run), a drifted device is refused;
-//   - in dry-run mode execution stops after the re-check;
-//   - before each write the pending command is persisted (intent), and the
-//     acknowledgement after it;
-//   - after the last write the device is re-read and the plan verified.
-//
-// Nothing is retried, replayed or rolled back automatically. Once any
-// intent may have reached the device, every failure is reported as
-// uncertain, never as a clean failure. Journal records carry failure codes
-// and redacted commands, never device output or secrets.
-//
-// Opening and closing the session belongs to the caller, so one session
-// can serve a whole workflow (health check, checkpoint, apply, save).
+// Begin persists planned before the caller opens a session. Execute performs
+// a live precheck, sends each reviewed command at most once and verifies the
+// result. Finalize settles the receipt after the session closes. If a device
+// operation may have been sent, a later failure is uncertain. No device
+// operation is retried, replayed or automatically rolled back.
 package apply

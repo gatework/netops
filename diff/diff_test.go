@@ -80,8 +80,8 @@ func TestTree(t *testing.T) {
 	t.Parallel()
 	a := "interface Eth1/1\n description x\ninterface Eth1/2\n shutdown\nip access-list A\n 10 permit any\n 20 deny any\n"
 	b := "interface Eth1/2\n shutdown\ninterface Eth1/1\n description y\nip access-list A\n 20 deny any\n 10 permit any\n"
-	da, _ := config.Parse(t.Context(), a, config.Cisco(), parse.Limits{})
-	db, _ := config.Parse(t.Context(), b, config.Cisco(), parse.Limits{})
+	da, _ := config.Parse(t.Context(), a, config.Dialect{}, parse.Limits{})
+	db, _ := config.Parse(t.Context(), b, config.Dialect{}, parse.Limits{})
 	unordered := diff.Tree(da, db, diff.TreeOptions{})
 	var got []string
 	for _, c := range unordered {
@@ -129,4 +129,32 @@ func ExampleUnified() {
 	// @@ -1 +1 @@
 	// -ntp server 192.0.2.1
 	// +ntp server 192.0.2.2
+}
+
+func TestBudgetCoversAnchorsAndLargeContext(t *testing.T) {
+	t.Parallel()
+	a, b := []string{"a", "b", "c", "x"}, []string{"z", "b", "c", "d"}
+	s := diff.Lines(a, b, diff.Options{Budget: 1})
+	if s.Exact {
+		t.Error("anchor search exceeded budget")
+	}
+	l, r := apply(s)
+	if !slices.Equal(l, a) || !slices.Equal(r, b) {
+		t.Error("budget lost lines")
+	}
+	if len(diff.Lines(a, b, diff.Options{}).Hunks(int(^uint(0)>>1))) != 1 {
+		t.Error("max context")
+	}
+}
+
+func BenchmarkLinesBudget(b *testing.B) {
+	a, c := make([]string, 2048), make([]string, 2048)
+	for i := range a {
+		a[i] = fmt.Sprint(i / 2)
+		c[i] = fmt.Sprint((i + 1) / 2)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		diff.Lines(a, c, diff.Options{Budget: 4096})
+	}
 }

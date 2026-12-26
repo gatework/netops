@@ -8,8 +8,6 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 
 	"github.com/gatework/netops/capture"
 	"github.com/gatework/netops/evidence"
@@ -78,58 +76,21 @@ func (s *Set) readable(ctx context.Context, host netip.Addr, kind string) (Membe
 	return m, nil
 }
 
-type commandReceipt struct {
-	sidecarFields
-	path string
-}
-
-// Each canonical filename contains its 1-based position. Use that order even
-// for captures exceeding 99 commands, where lexical and recording order differ.
-func commandReceipts(ctx context.Context, dir string) ([]commandReceipt, error) {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil, fmt.Errorf("snapshot: read runtime member: %w", err)
-	}
-	var names []string
-	for _, entry := range entries {
-		if strings.HasSuffix(entry.Name(), ".json") {
-			if !entry.Type().IsRegular() {
-				return nil, ErrCorrupt
-			}
-			names = append(names, entry.Name())
-		}
-	}
-	rows := make([]commandReceipt, len(names))
-	for _, name := range names {
-		prefix, _, _ := strings.Cut(name, "-")
-		index, err := strconv.Atoi(prefix)
-		if err != nil || index < 1 || index > len(rows) || rows[index-1].path != "" {
-			return nil, ErrCorrupt
-		}
-		path := filepath.Join(dir, name)
-		f, err := readSidecar(ctx, path)
-		if err != nil {
-			return nil, err
-		}
-		if f.Schema != Schema || f.DeclaredBytes == nil || f.Bytes < 0 || f.DeclaredSuccess == nil ||
-			!evidence.Digest(f.SHA256).Valid() || name != outputName(index, f.Command)+".json" {
-			return nil, ErrCorrupt
-		}
-		rows[index-1] = commandReceipt{sidecarFields: f, path: path}
-	}
-	return rows, nil
-}
-
 func (s *Set) commands(ctx context.Context, m Member, keep func(string) bool, retain bool) (capture.Capture, error) {
 	host := m.Device.Mgmt
-	rows, err := commandReceipts(ctx, filepath.Join(s.RuntimeDir(), host.String()))
+	dir := filepath.Join(s.RuntimeDir(), host.String())
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return capture.Capture{}, err
+	}
+	key := store.DeviceKey(m.Device, m.Device.Labels["view"])
+	rows, err := commandReceipts(ctx, dir, entries, host, readOptions{stored: true, key: key})
 	if err != nil {
 		return capture.Capture{}, err
 	}
 	c := capture.Capture{Host: host, Outputs: []capture.Output{}}
-	key := store.DeviceKey(m.Device, m.Device.Labels["view"])
 	for i, row := range rows {
-		if row.DeviceKey != "" && row.DeviceKey != key || i > 0 && row.DeviceKey != c.DeviceKey {
+		if row.Sequence != i+1 {
 			return capture.Capture{}, ErrCorrupt
 		}
 		c.DeviceKey = row.DeviceKey

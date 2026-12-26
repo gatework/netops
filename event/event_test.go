@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/event"
+	"github.com/gatework/netops/evidence"
 )
 
 var t0 = time.Date(2026, 11, 21, 8, 0, 0, 0, time.UTC)
@@ -68,6 +69,42 @@ func TestBus_routesAndFailures(t *testing.T) {
 	}
 	if err := event.Emit(t.Context(), nil, mk(t, event.KindJobFailed, assess.SeverityLow, "")); err != nil {
 		t.Error("nil publisher is not a discard")
+	}
+}
+
+func TestBusSnapshotsRouteKinds(t *testing.T) {
+	t.Parallel()
+	var mem event.Memory
+	kinds := []event.Kind{event.KindConfigChanged}
+	bus, err := event.NewBus(event.Route{Filter: event.Filter{Kinds: kinds}, Sink: &mem})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds[0] = event.KindJobFailed
+	if err := bus.Publish(t.Context(), mk(t, event.KindConfigChanged, assess.SeverityLow, "sw1")); err != nil {
+		t.Fatal(err)
+	}
+	if len(mem.Events()) != 1 {
+		t.Fatal("mutating route after NewBus changed its filter")
+	}
+}
+
+func TestMemoryOwnsEventDetails(t *testing.T) {
+	t.Parallel()
+	var mem event.Memory
+	input := mk(t, event.KindConfigChanged, assess.SeverityLow, "sw1")
+	input.Fields = event.Fields("stage", "save")
+	input.Refs = []evidence.SourceRef{{Command: "status"}}
+	if err := mem.Deliver(t.Context(), []event.Event{input}); err != nil {
+		t.Fatal(err)
+	}
+	input.Fields[0].Value, input.Refs[0].Command = "mutated", "mutated"
+	for range 2 {
+		got := mem.Events()[0]
+		if got.Fields[0].Value != "save" || got.Refs[0].Command != "status" {
+			t.Errorf("shared event details: %+v", got)
+		}
+		got.Fields[0].Value, got.Refs[0].Command = "edited", "edited"
 	}
 }
 

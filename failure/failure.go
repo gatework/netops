@@ -106,6 +106,9 @@ func (e *Error) Error() string {
 	return e.Op + ": " + s
 }
 
+// GoString keeps wrapped causes private under Go-syntax formatting.
+func (e *Error) GoString() string { return e.Error() }
+
 // Reason returns the Reason of the outermost coded Error in err's chain.
 func Reason(err error) string {
 	if e, ok := errors.AsType[*Error](err); ok {

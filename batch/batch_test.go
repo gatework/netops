@@ -14,6 +14,23 @@ import (
 	"github.com/gatework/netops/failure"
 )
 
+func TestSuccessfulResults(t *testing.T) {
+	t.Parallel()
+	r := batch.Report[int]{Results: []batch.Result[int]{
+		{State: batch.StateFailed}, {State: batch.StateSucceeded, Value: 4},
+		{State: batch.StateSkipped}, {State: batch.StateSucceeded, Value: 2},
+	}}
+	for _, got := range [][]batch.Result[int]{r.SuccessfulResults(), r.Succeeded()} {
+		if len(got) != 2 || got[0].Value != 4 || got[1].Value != 2 {
+			t.Fatalf("unexpected successes: %v", got)
+		}
+		got[0].Value = 0
+	}
+	if r.Results[1].Value != 4 || (batch.Report[int]{}).SuccessfulResults() != nil {
+		t.Fatal("result slice aliases the report or changed nil semantics")
+	}
+}
+
 func fleet(n int) []device.Device {
 	out := make([]device.Device, n)
 	for i := range n {
@@ -162,5 +179,41 @@ func TestTaskSkipped(t *testing.T) {
 	})
 	if err != nil || rep.Summary().Counts[batch.StateSkipped] != 1 || !rep.Results[0].Persisted {
 		t.Fatalf("skipped: %+v, %v", rep, err)
+	}
+}
+
+func TestSinkBoundedAfterCancellation(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rep, err := batch.Run(ctx, fleet(1), batch.Options[int]{
+		Task:        func(context.Context, device.Device) (int, error) { cancel(); return 42, nil },
+		SinkTimeout: time.Second,
+		Sink: func(ctx context.Context, r batch.Result[int]) error {
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > time.Second || ctx.Err() != nil || r.Value != 42 {
+				t.Error("sink deadline or result missing")
+			}
+			return nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) || !rep.Results[0].Persisted {
+		t.Fatal(rep, err)
+	}
+}
+
+func TestCancelInStartedPreventsTask(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	rep, err := batch.Run(ctx, fleet(1), batch.Options[int]{
+		Events: batch.Events[int]{Started: func(device.Device) { cancel() }},
+		Task: func(context.Context, device.Device) (int, error) {
+			t.Error("started task after cancellation")
+			return 0, nil
+		},
+	})
+	if !errors.Is(err, context.Canceled) || rep.Results[0].State != batch.StateSkipped || rep.Results[0].Attempts != 0 {
+		t.Fatal(rep, err)
 	}
 }

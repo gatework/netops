@@ -13,30 +13,34 @@ import (
 	"github.com/gatework/netops/evidence"
 )
 
-// Session is an open device session. connect.Session implements it.
+// Session is an open device session. *connector.Session implements it.
 type Session interface {
 	// Collect runs read commands; a rejected command is a failed output, not
 	// an error.
 	Collect(ctx context.Context, commands []string) (capture.Capture, error)
+}
+
+// Writer issues reviewed configuration commands.
+type Writer interface {
 	// Write sends one configuration command.
 	Write(ctx context.Context, cmd change.Command) error
+}
+
+// Saver persists a verified configuration.
+type Saver interface {
 	// Save persists the running configuration.
 	Save(ctx context.Context) error
+}
+
+// Checkpointer manages platform checkpoints and approved restoration.
+type Checkpointer interface {
 	// CanCheckpoint reports whether Checkpoint and Rollback are supported.
 	CanCheckpoint() bool
 	Checkpoint(ctx context.Context, name string) error
 	Rollback(ctx context.Context, name string) error
 }
 
-// ConfigReader is an optional Session capability: reading the running
-// configuration the platform's own way, with its guards and completeness
-// checks (a closing line, an unchanged candidate). Backup prefers it over
-// collecting BackupRequest.Command.
-type ConfigReader interface {
-	Config(ctx context.Context) (string, error)
-}
-
-// Dialer opens sessions. connect.Dialer.Port implements it.
+// Dialer opens sessions. (*connector.Dialer).Port returns this adapter.
 type Dialer interface {
 	// Open runs fn with a session on d and reports the operation error and
 	// the session close error separately.
@@ -80,9 +84,13 @@ func (t ProbeTable) ProbeCommands(_ device.Device, dims []evidence.Dimension) []
 
 // Commands returns the distinct commands of dims for d, in dims order.
 func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
-	var out []string
-	seen := make(map[string]bool)
-	for _, c := range p.ProbeCommands(d, dims) {
+	commands := p.ProbeCommands(d, dims)
+	if len(commands) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(commands))
+	seen := make(map[string]bool, len(commands))
+	for _, c := range commands {
 		if !seen[c] {
 			seen[c] = true
 			out = append(out, c)
@@ -99,7 +107,7 @@ func Recorded(p Probes, d device.Device, c capture.Capture, dims []evidence.Dime
 
 // recordedBy only admits dimensions whose every command has a usable observation time.
 func recordedBy(p Probes, d device.Device, c capture.Capture, dims []evidence.Dimension, until time.Time) map[evidence.Dimension]time.Time {
-	out := map[evidence.Dimension]time.Time{}
+	out := make(map[evidence.Dimension]time.Time, len(dims))
 	outputs := commandOutputs(c)
 	for _, dim := range dims {
 		var oldest time.Time

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"regexp"
 	"slices"
@@ -138,7 +139,9 @@ func bind(cmd *cobra.Command, run Runner, r Route) Operation {
 	if r.Effect == "operator_cli" {
 		op.OutputSchema = HandoffSchema()
 	}
-	op.InputSchema = map[string]any{"type": "object", "properties": b.fields, "additionalProperties": false}
+	// The binding checks native argument names even after providers edit
+	// the public schema. Keep its set of names private.
+	op.InputSchema = map[string]any{"type": "object", "properties": maps.Clone(b.fields), "additionalProperties": false}
 	if len(b.required) > 0 {
 		op.InputSchema["required"] = slices.Clone(b.required)
 	}
@@ -394,6 +397,9 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 }
 
 func execute(ctx context.Context, run Runner, id string, args []string) (map[string]any, error) {
+	if run == nil {
+		return nil, fmt.Errorf("%s has no runner", id)
+	}
 	var out limitedBuffer
 	code := run(ctx, args, &out, io.Discard)
 	if ctx.Err() != nil {
@@ -409,7 +415,7 @@ func execute(ctx context.Context, run Runner, id string, args []string) (map[str
 		Freshness   json.RawMessage
 	}
 	err := json.Unmarshal(out.data.Bytes(), &doc)
-	if code == 0 && (err != nil || doc.Result == nil || doc.Schema == "") {
+	if err != nil || doc.Result == nil || doc.Schema == "" {
 		return nil, fmt.Errorf("%s returned an invalid result document", id)
 	}
 	status := term.OutcomeStatus(code)
