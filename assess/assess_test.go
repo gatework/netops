@@ -153,3 +153,27 @@ func TestSubjectRoundTripWithInterfacePath(t *testing.T) {
 		t.Fatalf("legacy: %v %v", got, err)
 	}
 }
+
+func TestCatalogProtectsRuleRequirements(t *testing.T) {
+	t.Parallel()
+	r := lossRule()
+	cat, err := assess.NewCatalog(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine, err := assess.NewEngine(cat, assess.Policy{}, assess.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cat.Metas()[0].Requires[0] = "other"
+	a, err := engine.Run(t.Context(), model{Loss: 4}, evidence.Coverage{}.With("other", evidence.StatusComplete))
+	if err != nil || len(a.Findings) != 0 || !a.Incomplete() {
+		t.Fatalf("missing evidence ignored: %+v, %v", a, err)
+	}
+	if (evidence.Coverage{}).With("", evidence.StatusComplete).Complete("") {
+		t.Error("invalid dimension complete")
+	}
+	if _, err := assess.DecodePolicy([]byte("only_enabled: true\n---\n{}")); err == nil {
+		t.Error("trailing document")
+	}
+}

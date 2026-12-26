@@ -3,6 +3,7 @@ package describe
 import (
 	"fmt"
 	"maps"
+	"slices"
 
 	"github.com/gatework/netops/change"
 	"github.com/gatework/netops/iface"
@@ -22,6 +23,8 @@ type Item struct {
 type Change struct {
 	Platform string `json:"platform"`
 	Items    []Item `json:"items"`
+	names    iface.Names
+	syntax   Syntax
 }
 
 var (
@@ -29,32 +32,55 @@ var (
 	_ change.Preserving[Model] = Change{}
 )
 
-// Decoder decodes Change in a change.Codec of Model.
-func Decoder() change.Decoder[Model] { return change.DecodeAs[Model, Change](Kind) }
+// Change binds items to this trusted profile. The script still comes from
+// the approved envelope during execution.
+func (p Profile) Change(items ...Item) Change {
+	return Change{Platform: p.Platform, Items: slices.Clone(items), names: p.Names, syntax: p.Syntax}
+}
+
+// Decoder binds a stored intent to a caller-supplied trusted profile.
+// Profiles and executable syntax are never decoded from the intent.
+func Decoder(lookup func(platform string) (Profile, error)) change.Decoder[Model] {
+	base := change.DecodeAs[Model, Change](Kind)
+	return change.Decoder[Model]{Kind: Kind, Decode: func(body []byte) (change.Change[Model], error) {
+		if lookup == nil {
+			return nil, ErrUnsupported
+		}
+		decoded, err := base.Decode(body)
+		if err != nil {
+			return nil, err
+		}
+		c, ok := decoded.(Change)
+		if !ok {
+			return nil, ErrInvalid
+		}
+		p, err := lookup(c.Platform)
+		if err != nil || p.Platform != c.Platform || !p.Writable() {
+			return nil, ErrUnsupported
+		}
+		return p.Change(c.Items...), nil
+	}}
+}
 
 // Kind returns Kind.
 func (Change) Kind() change.Kind { return Kind }
 
 // Validate checks the change on its own.
 func (c Change) Validate() error {
-	p, err := Lookup(c.Platform)
-	if err != nil {
-		return err
-	}
-	if !p.Writable() {
-		return fmt.Errorf("%w: %s descriptions are read-only", ErrUnsupported, c.Platform)
+	if c.Platform == "" || !c.syntax.writable() {
+		return ErrUnsupported
 	}
 	if len(c.Items) == 0 {
 		return fmt.Errorf("%w: no interfaces", ErrInvalid)
 	}
 	seen := map[string]bool{}
 	for _, it := range c.Items {
-		k := iface.Key(it.Interface)
+		k := c.names.Key(it.Interface)
 		switch {
 		case !iface.Safe(it.Interface):
-			return fmt.Errorf("%w: interface %q", ErrInvalid, it.Interface)
+			return fmt.Errorf("%w: unsafe interface", ErrInvalid)
 		case !ValidDescription(it.Description):
-			return fmt.Errorf("%w: description %q", ErrInvalid, it.Description)
+			return fmt.Errorf("%w: unsafe description", ErrInvalid)
 		case seen[k]:
 			return fmt.Errorf("%w: interface %s twice", ErrInvalid, it.Interface)
 		}
@@ -69,8 +95,12 @@ func (c Change) Eligible(m Model) error {
 		return fmt.Errorf("%w: change for %s, device is %s", ErrInvalid, c.Platform, m.Platform)
 	}
 	for _, it := range c.Items {
-		if _, ok := m.Ports[iface.Key(it.Interface)]; !ok {
-			return fmt.Errorf("%w: interface %s is not configured", ErrInvalid, it.Interface)
+		port, ok := m.Ports[c.names.Key(it.Interface)]
+		if !ok || !iface.Safe(port.Name) || !c.names.Equal(port.Name, it.Interface) {
+			return fmt.Errorf("%w: interface is not configured", ErrInvalid)
+		}
+		if port.Description != "" && !ValidDescription(port.Description) {
+			return fmt.Errorf("%w: unsafe rollback description", ErrInvalid)
 		}
 	}
 	return nil
@@ -78,8 +108,12 @@ func (c Change) Eligible(m Model) error {
 
 // Satisfied reports whether every interface has its description.
 func (c Change) Satisfied(m Model) bool {
+	if len(c.Items) == 0 || c.Platform == "" || m.Platform != c.Platform {
+		return false
+	}
 	for _, it := range c.Items {
-		if m.Ports[iface.Key(it.Interface)].Description != it.Description {
+		port, ok := m.Ports[c.names.Key(it.Interface)]
+		if !ok || !c.names.Equal(port.Name, it.Interface) || port.Description != it.Description {
 			return false
 		}
 	}
@@ -92,15 +126,15 @@ func (c Change) Render(m Model) (change.Script, error) {
 	if err := c.Validate(); err != nil {
 		return change.Script{}, err
 	}
-	s := *builtin[c.Platform].syntax
+	if err := c.Eligible(m); err != nil {
+		return change.Script{}, err
+	}
+	s := c.syntax
 	do := []string{s.Enter}
 	undo := []string{s.Enter}
 	for _, it := range c.Items {
-		port := m.Ports[iface.Key(it.Interface)]
+		port := m.Ports[c.names.Key(it.Interface)]
 		name := port.Name
-		if name == "" {
-			name = it.Interface
-		}
 		do = append(do, s.block(name, s.Set+it.Description)...)
 		if port.Description == "" {
 			undo = append(undo, s.block(name, s.Clear)...)
@@ -114,18 +148,20 @@ func (c Change) Render(m Model) (change.Script, error) {
 	}, nil
 }
 
-// Preserved fails when a port outside the change changed its description
-// or disappeared.
+// Preserved rejects changes to neighbor evidence or to unrelated ports.
 func (c Change) Preserved(before, after Model) error {
+	if before.Platform != after.Platform || len(before.Ports) != len(after.Ports) || NeighborFingerprint(before.Neighbors) != NeighborFingerprint(after.Neighbors) {
+		return fmt.Errorf("%w: topology changed", ErrInvalid)
+	}
 	mine := map[string]bool{}
 	for _, it := range c.Items {
-		mine[iface.Key(it.Interface)] = true
+		mine[c.names.Key(it.Interface)] = true
 	}
 	other := maps.Clone(before.Ports)
 	maps.DeleteFunc(other, func(k string, _ Port) bool { return mine[k] })
 	for k, p := range other {
-		if q, ok := after.Ports[k]; !ok || q.Description != p.Description {
-			return fmt.Errorf("describe: %s changed outside the change", p.Name)
+		if q, ok := after.Ports[k]; !ok || q != p {
+			return fmt.Errorf("%w: unrelated port changed", ErrInvalid)
 		}
 	}
 	return nil

@@ -77,3 +77,12 @@ func (r Redactor) Redact(text string) string {
 
 // Empty reports whether the redactor knows no secrets.
 func (r Redactor) Empty() bool { return len(r.values) == 0 }
+
+// String hides the registered plaintext patterns from formatted output.
+func (Redactor) String() string { return Mask }
+
+// GoString also hides the patterns in Go-syntax formatting.
+func (Redactor) GoString() string { return "secret.Redactor(" + Mask + ")" }
+
+// LogValue keeps structured logging from inspecting the patterns.
+func (Redactor) LogValue() slog.Value { return slog.StringValue(Mask) }

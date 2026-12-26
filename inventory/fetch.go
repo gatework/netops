@@ -29,8 +29,17 @@ func sourceError(code string, cause error) error {
 	if cause == nil {
 		return fmt.Errorf("%w: %s", ErrSource, code)
 	}
-	return fmt.Errorf("%w: %s: %w", ErrSource, code, cause)
+	return &fetchError{code: code, cause: cause}
 }
+
+type fetchError struct {
+	code  string
+	cause error
+}
+
+func (e *fetchError) Error() string    { return ErrSource.Error() + ": " + e.code }
+func (e *fetchError) GoString() string { return e.Error() }
+func (e *fetchError) Unwrap() []error  { return []error{ErrSource, e.cause} }
 
 // Limits bound one fetch.
 type Limits struct {
@@ -77,6 +86,7 @@ func identity(kind string, descriptor any) string {
 }
 
 // HTTPDoer is the part of *http.Client the HTTP source uses.
+// Custom transports must send a single request without following redirects.
 type HTTPDoer interface {
 	Do(req *http.Request) (*http.Response, error)
 }
@@ -113,14 +123,21 @@ func newHTTP(o httpOptions) (*httpSource, error) {
 	if o.NeedSecret && key == "" && (o.Username == "" || o.Password.Reveal() == "") {
 		return nil, fmt.Errorf("%w: netdisco credentials are missing", ErrInvalid)
 	}
-	if o.Client == nil {
-		o.Client = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	if client, ok := o.Client.(*http.Client); ok || o.Client == nil {
+		// Retain the supplied transport and timeout without changing the caller's
+		// redirect policy or forwarding credentials to a different endpoint.
+		var local http.Client
+		if client != nil {
+			local = *client
+		}
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		o.Client = &local
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
-	principal := o.Username
+	principal := "user:" + o.Username
 	if key != "" && o.Namespace != "" {
 		principal = "ns:" + o.Namespace
-	} else if key != "" && principal == "" {
+	} else if key != "" {
 		sum := sha256.Sum256([]byte("netdisco-api-principal\x00" + key))
 		principal = "key:" + hex.EncodeToString(sum[:8])
 	}

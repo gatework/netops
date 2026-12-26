@@ -36,9 +36,14 @@ type Window struct {
 	text       string
 }
 
-var dayNames = map[string]time.Weekday{
-	"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday, "wed": time.Wednesday,
-	"thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday,
+func weekday(name string) (time.Weekday, bool) {
+	for day := time.Sunday; day <= time.Saturday; day++ {
+		full := day.String()
+		if strings.EqualFold(name, full) || strings.EqualFold(name, full[:3]) {
+			return day, true
+		}
+	}
+	return 0, false
 }
 
 // ParseWindow parses "[Day,Day ]HH:MM-HH:MM" in loc (nil means UTC).
@@ -50,11 +55,7 @@ func ParseWindow(text string, loc *time.Location) (Window, error) {
 	spec := w.text
 	if days, rest, ok := strings.Cut(spec, " "); ok {
 		for d := range strings.SplitSeq(days, ",") {
-			name := strings.ToLower(strings.TrimSpace(d))
-			if len(name) > 3 {
-				name = name[:3]
-			}
-			wd, known := dayNames[name]
+			wd, known := weekday(strings.TrimSpace(d))
 			if !known {
 				return Window{}, fmt.Errorf("%w: window day %q", ErrInvalid, d)
 			}
@@ -125,6 +126,7 @@ type Freeze struct {
 }
 
 // Approval is one approver's consent to an exact plan digest.
+// A nonempty Ticket restricts consent to that request ticket.
 type Approval struct {
 	Plan   evidence.Digest `json:"plan"`
 	By     string          `json:"by"`
@@ -148,6 +150,32 @@ type Policy struct {
 	MaxDevices map[Class]int
 }
 
+// Validate checks all classes, including keys a misspelled policy would
+// otherwise silently treat as an unrestricted class.
+func (p Policy) Validate() error {
+	for _, limits := range []map[Class]int{p.Approvals, p.MaxDevices} {
+		for class, n := range limits {
+			if !class.Valid() || n < 0 {
+				return fmt.Errorf("%w: class or limit", ErrInvalid)
+			}
+		}
+	}
+	if p.ApprovalTTL < 0 {
+		return fmt.Errorf("%w: approval TTL", ErrInvalid)
+	}
+	for _, w := range p.Windows {
+		if w.loc == nil {
+			return fmt.Errorf("%w: empty window", ErrInvalid)
+		}
+	}
+	for _, f := range p.Freezes {
+		if f.From.IsZero() || !f.To.After(f.From) {
+			return fmt.Errorf("%w: invalid freeze", ErrInvalid)
+		}
+	}
+	return nil
+}
+
 // Request describes the change asking to execute.
 type Request struct {
 	Plan          evidence.Digest
@@ -165,18 +193,27 @@ type Reason string
 
 // Reasons.
 const (
-	ReasonInvalidClass     Reason = "invalid_class"
-	ReasonOutsideWindow    Reason = "outside_window"
-	ReasonFrozen           Reason = "change_freeze"
-	ReasonNoTicket         Reason = "no_ticket"
-	ReasonApprovals        Reason = "insufficient_approvals"
-	ReasonSelfApproval     Reason = "self_approval"
-	ReasonApprovalExpired  Reason = "approval_expired"
-	ReasonApprovalMismatch Reason = "approval_for_other_plan"
-	ReasonTooManyDevices   Reason = "too_many_devices"
-	ReasonNoJustification  Reason = "no_justification"
-	ReasonWindowBypassed   Reason = "window_bypassed"
-	ReasonFreezeBypassed   Reason = "freeze_bypassed"
+	ReasonInvalidTime          Reason = "invalid_time"
+	ReasonInvalidCount         Reason = "invalid_device_count"
+	ReasonApprovalPredatesPlan Reason = "approval_predates_plan"
+	ReasonTicketMismatch       Reason = "ticket_mismatch"
+	ReasonInvalidAuthor        Reason = "invalid_author"
+	ReasonInvalidApprover      Reason = "invalid_approver"
+	ReasonDuplicateApproval    Reason = "duplicate_approval"
+	ReasonApprovalFuture       Reason = "approval_in_future"
+	ReasonInvalidPolicy        Reason = "invalid_policy"
+	ReasonInvalidClass         Reason = "invalid_class"
+	ReasonOutsideWindow        Reason = "outside_window"
+	ReasonFrozen               Reason = "change_freeze"
+	ReasonNoTicket             Reason = "no_ticket"
+	ReasonApprovals            Reason = "insufficient_approvals"
+	ReasonSelfApproval         Reason = "self_approval"
+	ReasonApprovalExpired      Reason = "approval_expired"
+	ReasonApprovalMismatch     Reason = "approval_for_other_plan"
+	ReasonTooManyDevices       Reason = "too_many_devices"
+	ReasonNoJustification      Reason = "no_justification"
+	ReasonWindowBypassed       Reason = "window_bypassed"
+	ReasonFreezeBypassed       Reason = "freeze_bypassed"
 )
 
 // Decision is the outcome of Gate.
@@ -199,6 +236,18 @@ func Gate(p Policy, r Request) Decision {
 	if !r.Class.Valid() {
 		refuse(ReasonInvalidClass)
 		return d
+	}
+	if p.Validate() != nil {
+		refuse(ReasonInvalidPolicy)
+	}
+	if r.Now.IsZero() && (len(p.Windows) > 0 || len(p.Freezes) > 0 || len(r.Approvals) > 0) {
+		refuse(ReasonInvalidTime)
+	}
+	if r.Devices < 0 || r.Devices == 0 && p.MaxDevices[r.Class] > 0 {
+		refuse(ReasonInvalidCount)
+	}
+	if (p.Approvals[r.Class] > 0 || len(r.Approvals) > 0) && (r.Author == "" || strings.TrimSpace(r.Author) != r.Author) {
+		refuse(ReasonInvalidAuthor)
 	}
 	emergency := r.Class == ClassEmergency
 	if emergency && strings.TrimSpace(r.Justification) == "" {
@@ -234,15 +283,25 @@ func Gate(p Policy, r Request) Decision {
 
 func approvers(p Policy, r Request, refuse func(Reason)) []string {
 	var out []string
+	seen := make(map[string]bool, len(r.Approvals))
 	for _, a := range r.Approvals {
 		switch {
-		case a.Plan != r.Plan:
+		case !a.Plan.Valid() || a.Plan != r.Plan:
 			refuse(ReasonApprovalMismatch)
-		case a.By == "" || a.By == r.Author:
+		case strings.TrimSpace(a.By) == "" || strings.TrimSpace(a.By) != a.By:
+			refuse(ReasonInvalidApprover)
+		case a.Ticket != "" && a.Ticket != r.Ticket:
+			refuse(ReasonTicketMismatch)
+		case a.By == r.Author:
 			refuse(ReasonSelfApproval)
-		case p.ApprovalTTL > 0 && r.Now.Sub(a.At) > p.ApprovalTTL:
+		case a.At.After(r.Now):
+			refuse(ReasonApprovalFuture)
+		case a.At.IsZero() || p.ApprovalTTL > 0 && r.Now.Sub(a.At) > p.ApprovalTTL:
 			refuse(ReasonApprovalExpired)
-		case !slices.Contains(out, a.By):
+		case seen[a.By]:
+			refuse(ReasonDuplicateApproval)
+		default:
+			seen[a.By] = true
 			out = append(out, a.By)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -125,7 +126,7 @@ func TestRefreshReportsOnlyScheduledDevices(t *testing.T) {
 	}
 	// sw1 is fresh, sw2 needs config and sw3 needs both dimensions.
 	for i, cmds := range [][]string{{"show clients", fake.ShowConfig}, {"show clients"}} {
-		c := capture.Capture{Host: targets[i].Mgmt}
+		c := capture.Capture{Host: targets[i].Mgmt, DeviceKey: cache.DeviceKey(targets[i], "")}
 		for _, cmd := range cmds {
 			c.Outputs = append(c.Outputs, capture.Output{Command: cmd, Raw: "fixture", RecordedAt: t0})
 		}
@@ -158,14 +159,17 @@ func TestRefreshReportsOnlyScheduledDevices(t *testing.T) {
 	}
 }
 
+func testDialect() config.Dialect {
+	return config.Dialect{Name: "test", Comments: []string{"!"}, Terminators: []string{"end"}, Sensitive: []*regexp.Regexp{regexp.MustCompile(`community (\S+)`)}}
+}
+
 func TestBackupCompareCompliance(t *testing.T) {
 	t.Parallel()
 	dialer, devs := lab(2, "hostname sw1", "snmp-server community s3cret RO", "telnet server enable")
 	arch, _ := archive.Open(t.TempDir())
 	req := ops.BackupRequest{
 		Devices: devices(2), Dialer: dialer, Archive: arch,
-		Command: func(device.Device) string { return fake.ShowConfig },
-		Dialect: func(device.Device) config.Dialect { return config.Cisco() },
+		Dialect: func(device.Device) config.Dialect { return testDialect() },
 		Now:     func() time.Time { return t0 },
 	}
 	rep, err := ops.Backup(t.Context(), req)
@@ -184,7 +188,7 @@ func TestBackupCompareCompliance(t *testing.T) {
 	}
 	before, _ := arch.Get(t.Context(), *r.Previous)
 	after, _ := arch.Get(t.Context(), r.Version)
-	cmp, err := ops.Compare(t.Context(), before, after, "v1", "v2", config.Cisco())
+	cmp, err := ops.Compare(t.Context(), before, after, "v1", "v2", testDialect())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -192,7 +196,7 @@ func TestBackupCompareCompliance(t *testing.T) {
 		t.Errorf("comparison leaked or missed changes:\n%s\n%+v", cmp.Unified, cmp.Changes)
 	}
 	profile, _ := baseline.Decode([]byte("default:\n  rules:\n    - {id: no-telnet, title: no telnet, forbid: ['^telnet server enable'], severity: high}\n"))
-	fs, err := ops.Compliance(t.Context(), devices(1)[0], before, config.Cisco(), profile)
+	fs, err := ops.Compliance(t.Context(), devices(1)[0], before, testDialect(), profile)
 	if err != nil || len(fs) != 1 || fs[0].Rule != "baseline.no_telnet" {
 		t.Errorf("compliance %+v %v", fs, err)
 	}
@@ -240,8 +244,8 @@ func plans(t *testing.T, n int, line string, devs map[string]*fake.Device) []*ch
 	t.Helper()
 	var out []*change.Plan[fake.Config]
 	for _, d := range devices(n) {
-		p, err := change.NewPlan(change.Meta{ID: "chg", Created: t0, Author: "alice"}, d,
-			fake.Config(devs[d.ID].Config()), change.Change[fake.Config](fake.AddLine{Line: line}), fake.Fingerprint)
+		p, err := fake.NewPlan(change.Meta{ID: "chg", Created: t0, Author: "alice"}, d,
+			fake.Config(devs[d.ID].Config()), fake.AddLine{Line: line})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -305,7 +309,7 @@ func TestDeploy(t *testing.T) {
 				t.Errorf("rollout continued: pending %d", len(rep.Pending))
 			}
 		}},
-		{name: "health regression rolls back through the inverse", stopped: true, prepare: func(devs map[string]*fake.Device) {
+		{name: "health regression never starts an inverse", stopped: true, prepare: func(devs map[string]*fake.Device) {
 			for _, d := range devs {
 				d.Answer("show bgp", "192.0.2.254 established")
 				d.AfterWrite = func(d *fake.Device) {
@@ -319,14 +323,14 @@ func TestDeploy(t *testing.T) {
 		}, check: func(t *testing.T, rep ops.DeployReport, devs map[string]*fake.Device, j *journals) {
 			t.Helper()
 			o := rep.Waves[0].Outcomes[0]
-			if !o.RolledBack || o.Health.Pass || slices.Contains(devs["sw1"].Config(), "ntp 1") || o.Saved {
-				t.Errorf("not rolled back: %+v config %v", o, devs["sw1"].Config())
+			if o.RolledBack || o.Health.Pass || !slices.Contains(devs["sw1"].Config(), "ntp 1") || o.Saved {
+				t.Errorf("unexpected rollback: %+v config %v", o, devs["sw1"].Config())
 			}
-			if j.last("chg-rollback/sw1").Status != apply.StatusVerified {
-				t.Error("rollback not journaled as verified")
+			if j.last("chg/sw1").Status != apply.StatusUncertain || len(j.recs["chg-rollback/sw1"]) > 0 {
+				t.Error("unexpected recovery")
 			}
 		}},
-		{name: "health regression rolls back through the checkpoint", checkpoint: true, stopped: true, prepare: func(devs map[string]*fake.Device) {
+		{name: "health regression never restores a checkpoint", checkpoint: true, stopped: true, prepare: func(devs map[string]*fake.Device) {
 			for _, d := range devs {
 				d.Checkpoints = true
 				d.Answer("show bgp", "192.0.2.254 established")
@@ -335,7 +339,7 @@ func TestDeploy(t *testing.T) {
 		}, check: func(t *testing.T, rep ops.DeployReport, devs map[string]*fake.Device, _ *journals) {
 			t.Helper()
 			o := rep.Waves[0].Outcomes[0]
-			if !o.RolledBack || o.Checkpoint == "" || slices.Contains(devs["sw1"].Config(), "ntp 1") {
+			if o.RolledBack || o.Checkpoint == "" || !slices.Contains(devs["sw1"].Config(), "ntp 1") {
 				t.Errorf("checkpoint rollback %+v", o)
 			}
 		}},
@@ -376,7 +380,7 @@ func TestDeploy(t *testing.T) {
 					Healthy:    map[evidence.Dimension][]string{"bgp": {"established"}},
 				},
 				Governance: tc.gov, Strategy: rollout.Strategy{Canary: 1, WaveSize: 2},
-				Mode: cmp.Or(tc.mode, apply.ModeExecute), Checkpoint: tc.checkpoint, Rollback: true, Save: true,
+				Mode: cmp.Or(tc.mode, apply.ModeExecute), Checkpoint: tc.checkpoint, Save: true,
 				Now: func() time.Time { return t0 },
 			})
 			if rep.Succeeded() != tc.succeeded || rep.Stopped != tc.stopped {
@@ -403,7 +407,9 @@ type configSession struct {
 	d *configDialer
 }
 
-func (s configSession) Config(context.Context) (string, error) { return s.d.text, s.d.err }
+func (s configSession) ConfigCapture(context.Context) (string, capture.Capture, error) {
+	return s.d.text, capture.Capture{Outputs: []capture.Output{{Command: "config", Raw: s.d.text, RecordedAt: t0}}}, s.d.err
+}
 
 func (d *configDialer) CanConnect(context.Context, device.Device) bool { return true }
 
@@ -414,16 +420,15 @@ func (d *configDialer) Open(ctx context.Context, target device.Device, fn func(c
 	return fn(ctx, configSession{d: d}), d.closeErr
 }
 
-// Backup prefers the session's own configuration reader, so platform
+// Backup requires the session's own configuration reader, so platform
 // guards and completeness checks apply; its refusal fails the backup.
-func TestBackupPrefersConfigReader(t *testing.T) {
+func TestBackupRequiresConfigCapture(t *testing.T) {
 	t.Parallel()
 	dev := device.Device{ID: "sw1", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "cisco_ios"}.Normalize()
 	req := func(d ops.Dialer, a ops.Archive) ops.BackupRequest {
 		return ops.BackupRequest{
 			Devices: []device.Device{dev}, Dialer: d, Archive: a,
-			Command: func(device.Device) string { t.Error("Command used despite ConfigReader"); return "" },
-			Dialect: func(device.Device) config.Dialect { return config.Cisco() },
+			Dialect: func(device.Device) config.Dialect { return testDialect() },
 		}
 	}
 	a, err := archive.Open(t.TempDir())
@@ -434,13 +439,17 @@ func TestBackupPrefersConfigReader(t *testing.T) {
 	if err != nil || len(rep.Results) != 1 || rep.Results[0].Err != nil {
 		t.Fatalf("%+v %v", rep, err)
 	}
+	body, err := a.Get(t.Context(), rep.Results[0].Value.Version)
+	if err != nil || body != "hostname sw1\n!\nend\n" {
+		t.Fatal("backup changed device text or final newline", err)
+	}
 	rep, _ = ops.Backup(t.Context(), req(&configDialer{err: failure.New(failure.CodeIncomplete, "x").Because("config_truncated")}, a))
 	if len(rep.Results) != 1 || failure.Primary(rep.Results[0].Err) != failure.CodeIncomplete {
 		t.Fatalf("truncated: %+v", rep)
 	}
 }
 
-func TestConfigurationFallbackIsPerSession(t *testing.T) {
+func TestConfigurationCapabilityIsPerSession(t *testing.T) {
 	t.Parallel()
 	fallback, _ := lab(2)
 	targets := devices(2)
@@ -449,7 +458,7 @@ func TestConfigurationFallbackIsPerSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := ops.BackupRequest{Devices: targets, Dialer: d, Archive: a, Dialect: func(device.Device) config.Dialect { return config.Cisco() }}
+	req := ops.BackupRequest{Devices: targets, Dialer: d, Archive: a, Dialect: func(device.Device) config.Dialect { return testDialect() }}
 	for _, want := range []failure.Code{failure.CodeUnset, failure.CodeClosed} {
 		if want == failure.CodeClosed {
 			d.closeErr = failure.New(want, "close")
@@ -467,7 +476,7 @@ func TestConfigurationFallbackIsPerSession(t *testing.T) {
 			t.Errorf("verified configuration: %+v", s.Results[0])
 		}
 	}
-	if versions, err := a.Versions(t.Context(), targets[0].ID); err != nil || len(versions) != 1 {
+	if versions, err := a.Versions(t.Context(), cache.DeviceKey(targets[0], "")); err != nil || len(versions) != 1 {
 		t.Fatalf("archived after close failure: %+v, %v", versions, err)
 	}
 }
@@ -480,7 +489,7 @@ func TestCurrentRejectedCommandCannotReuseHistoricalAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	history := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show absent", Raw: "historical", RecordedAt: t0.Add(-time.Hour)}}}
+	history := capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, ""), Outputs: []capture.Output{{Command: "show absent", Raw: "historical", RecordedAt: t0.Add(-time.Hour)}}}
 	if err := snaps.Save(t.Context(), history); err != nil {
 		t.Fatal(err)
 	}
@@ -542,7 +551,7 @@ func TestReuseRequiresEveryCommandAndEligibleDimension(t *testing.T) {
 	}
 }
 
-func TestDeployAndRollbackReportFailedFinalJournal(t *testing.T) {
+func TestDeployReportsFailedFinalJournal(t *testing.T) {
 	t.Parallel()
 	dialer, lab := lab(1, "hostname sw")
 	ps := plans(t, 1, "ntp 1", lab)
@@ -554,11 +563,10 @@ func TestDeployAndRollbackReportFailedFinalJournal(t *testing.T) {
 		t.Fatal(err)
 	}
 	o := rep.Waves[0].Outcomes[0]
-	if o.Record.Status != apply.StatusUncertain || !o.Record.Unconfirmed || !slices.Contains(o.Codes, failure.CodeStorage) || j.last("chg/sw1").Status != apply.StatusVerified {
+	if o.Record.Status != apply.StatusUncertain || !o.Record.Unconfirmed || !slices.Contains(o.Codes, failure.CodeStorage) || j.last("chg/sw1").Status != apply.StatusExecuting {
 		t.Fatalf("deploy: %+v", o)
 	}
-	rec, err := ops.Rollback(t.Context(), ops.RollbackRequest[fake.Config]{Mode: apply.ModeExecute, Plan: ps[0], Observed: o.Record.Observed, Meta: change.Meta{ID: "undo", Created: t0, Author: "operator"}, Read: fake.Read, Dialer: dialer, Journal: j.For(ps[0]), Now: func() time.Time { return t0 }})
-	if !errors.Is(err, dialer.CloseErr) || !errors.Is(err, j.closePersistErr) || !rec.Unconfirmed || rec.Status != apply.StatusUncertain || len(lab["sw1"].Writes()) != 2 {
-		t.Fatalf("rollback: %+v %v, writes %v", rec, err, lab["sw1"].Writes())
+	if _, err := ops.NewRollback(change.Meta{ID: "undo", Created: t0, Author: "operator"}, ps[0], o.Record, ops.RestoreScript); !errors.Is(err, apply.ErrProtocol) {
+		t.Fatalf("unconfirmed receipt admitted: %v", err)
 	}
 }

@@ -2,6 +2,7 @@ package config_test
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -9,9 +10,15 @@ import (
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/secret"
 )
 
-const comware = `#
+func dialect() config.Dialect {
+	return config.Dialect{Name: "test", Separators: []string{"#"}, Comments: []string{"!"}, Terminators: []string{"return"},
+		Sensitive: []*regexp.Regexp{regexp.MustCompile(`(?:cipher|community) (\S+)`)}}
+}
+
+const sample = `#
  version 7.1.064, Release 5474
 #
  sysname AC1
@@ -26,9 +33,9 @@ wlan service-template corp
 return
 `
 
-func TestParse_comware(t *testing.T) {
+func TestParse_separators(t *testing.T) {
 	t.Parallel()
-	doc, err := config.Parse(t.Context(), comware, config.Comware(), parse.Limits{})
+	doc, err := config.Parse(t.Context(), sample, dialect(), parse.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -53,8 +60,8 @@ func TestDigest_ignoresVolatileLines(t *testing.T) {
 	t.Parallel()
 	a := "!Command: show running-config\n!Time: Mon Jan 1 2026\nhostname sw1\n!\ninterface Eth1/1\n  description up\n"
 	b := "!Command: show running-config\n!Time: Tue Jan 2 2026\nhostname sw1\n!\ninterface Eth1/1\n description up\n"
-	da, _ := config.Parse(t.Context(), a, config.Cisco(), parse.Limits{})
-	db, _ := config.Parse(t.Context(), b, config.Cisco(), parse.Limits{})
+	da, _ := config.Parse(t.Context(), a, dialect(), parse.Limits{})
+	db, _ := config.Parse(t.Context(), b, dialect(), parse.Limits{})
 	if da.Digest() != db.Digest() || da.RawDigest() == db.RawDigest() {
 		t.Error("volatile lines or indentation width changed the digest")
 	}
@@ -63,7 +70,7 @@ func TestDigest_ignoresVolatileLines(t *testing.T) {
 func TestRawDigestIncludesCapturePadding(t *testing.T) {
 	t.Parallel()
 	const raw = "host\x00name sw1\n"
-	doc, err := config.Parse(t.Context(), raw, config.Cisco(), parse.Limits{})
+	doc, err := config.Parse(t.Context(), raw, dialect(), parse.Limits{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,10 +80,10 @@ func TestRawDigestIncludesCapturePadding(t *testing.T) {
 }
 
 func FuzzParse(f *testing.F) {
-	f.Add(comware)
+	f.Add(sample)
 	f.Add("hostname a\n interface x\n\t ip y\n!\n")
 	f.Fuzz(func(t *testing.T, s string) {
-		doc, err := config.Parse(t.Context(), s, config.Comware(), parse.Limits{})
+		doc, err := config.Parse(t.Context(), s, dialect(), parse.Limits{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -91,6 +98,37 @@ func FuzzParse(f *testing.F) {
 }
 
 func ExampleDialect_Mask() {
-	fmt.Println(config.Cisco().Mask("snmp-server community Pr1vate RO"))
+	fmt.Println(dialect().Mask("snmp-server community Pr1vate RO"))
 	// Output: snmp-server community [REDACTED] RO
+}
+
+func TestMaskRejectsAmbiguousCapture(t *testing.T) {
+	t.Parallel()
+	const line = "token private"
+	for _, re := range []*regexp.Regexp{
+		nil,
+		regexp.MustCompile("token"),
+		regexp.MustCompile("token(?: value (.*))?"),
+		regexp.MustCompile("token ()"),
+	} {
+		d := config.Dialect{Sensitive: []*regexp.Regexp{re}}
+		if !d.SensitiveLine(line) || d.Mask(line) != secret.Mask {
+			t.Fatal("incomplete sensitivity rule exposed a value")
+		}
+	}
+}
+
+func TestDocumentOwnsSensitivityRules(t *testing.T) {
+	t.Parallel()
+	d := dialect()
+	d.Volatile = []*regexp.Regexp{nil}
+	doc, err := config.Parse(t.Context(), "cipher private", d, parse.Limits{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Sensitive[0] = regexp.MustCompile("unrelated")
+	doc.Dialect().Sensitive[0] = regexp.MustCompile("different")
+	if !slices.Equal(doc.Masked(), []string{"cipher " + secret.Mask}) {
+		t.Fatal("caller changed the document's redaction rules")
+	}
 }

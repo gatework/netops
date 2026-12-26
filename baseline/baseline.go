@@ -2,7 +2,10 @@ package baseline
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"regexp"
 	"slices"
@@ -48,31 +51,105 @@ type Layer struct {
 	Rules    []Rule             `yaml:"rules,omitempty" json:"rules,omitempty"`
 }
 
-// Profile is a layered baseline. Layers apply from general to specific:
+// Spec declares a layered baseline. Layers apply from general to specific:
 // Default, then the device's role, its site, and finally "site/role". A
 // more specific layer replaces settings and rules with the same key or ID.
-type Profile struct {
+type Spec struct {
 	Default   Layer            `yaml:"default" json:"default"`
 	Roles     map[string]Layer `yaml:"roles,omitempty" json:"roles,omitempty"`
 	Sites     map[string]Layer `yaml:"sites,omitempty" json:"sites,omitempty"`
 	SiteRoles map[string]Layer `yaml:"site_roles,omitempty" json:"site_roles,omitempty"`
 }
 
+// Profile owns validated rules and their compiled patterns.
+type Profile struct{ spec *Spec }
+
+// Compile freezes a declarative baseline. All regexps are compiled eagerly.
+func Compile(spec Spec) (Profile, error) {
+	s := spec.clone()
+	if err := compileProfile(&s); err != nil {
+		return Profile{}, err
+	}
+	return Profile{spec: &s}, nil
+}
+
+func (s Spec) clone() Spec {
+	cloneLayers := func(m map[string]Layer) map[string]Layer {
+		out := maps.Clone(m)
+		for k, v := range m {
+			out[k] = v.clone()
+		}
+		return out
+	}
+	return Spec{s.Default.clone(), cloneLayers(s.Roles), cloneLayers(s.Sites), cloneLayers(s.SiteRoles)}
+}
+
+func (l Layer) clone() Layer {
+	l.Settings = maps.Clone(l.Settings)
+	for k, v := range l.Settings {
+		v.Values = slices.Clone(v.Values)
+		l.Settings[k] = v
+	}
+	l.Rules = slices.Clone(l.Rules)
+	for i := range l.Rules {
+		r := &l.Rules[i]
+		r.Section = slices.Clone(r.Section)
+		r.Require = slices.Clone(r.Require)
+		r.Forbid = slices.Clone(r.Forbid)
+	}
+	return l
+}
+
+// DefaultRules returns an independent copy of the default rule declarations.
+func (p Profile) DefaultRules() []Rule {
+	if p.spec == nil {
+		return nil
+	}
+	return p.spec.Default.clone().Rules
+}
+
+// MarshalJSON serializes the declarations, never runtime regexps.
+func (p Profile) MarshalJSON() ([]byte, error) {
+	if p.spec == nil {
+		return nil, errors.New("baseline: uncompiled profile")
+	}
+	return json.Marshal(p.spec)
+}
+
+// UnmarshalJSON validates and recompiles a complete declaration before replacing p.
+func (p *Profile) UnmarshalJSON(body []byte) error {
+	var s Spec
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if bytes.Equal(bytes.TrimSpace(body), []byte("null")) || !json.Valid(body) {
+		return errors.New("baseline: invalid document")
+	}
+	if err := dec.Decode(&s); err != nil {
+		return fmt.Errorf("baseline: decode: %w", err)
+	}
+	next, err := Compile(s)
+	if err != nil {
+		return err
+	}
+	*p = next
+	return nil
+}
+
 // Decode parses a YAML profile strictly and compiles its patterns.
 func Decode(body []byte) (Profile, error) {
-	var p Profile
+	var p Spec
 	dec := yaml.NewDecoder(bytes.NewReader(body))
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil {
 		return Profile{}, fmt.Errorf("baseline: decode: %w", err)
 	}
-	if err := compileProfile(&p); err != nil {
-		return Profile{}, err
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return Profile{}, errors.New("baseline: trailing document")
 	}
-	return p, nil
+	return Compile(p)
 }
 
-func (l *Layer) compile() error {
+func (l Layer) compile() error {
 	seen := map[string]bool{}
 	for i := range l.Rules {
 		r := &l.Rules[i]
@@ -112,14 +189,21 @@ func compileAll(exprs []string) ([]*regexp.Regexp, error) {
 }
 
 // Resolved is the effective baseline for one device.
-type Resolved struct {
-	Settings map[string]Setting
-	Rules    []Rule // ordered by ID
-}
+type Resolved struct{ layer Layer }
+
+// Rules returns the effective rules in ID order.
+func (r Resolved) Rules() []Rule { return r.layer.clone().Rules }
+
+// Settings returns the effective settings keyed by name.
+func (r Resolved) Settings() map[string]Setting { return r.layer.clone().Settings }
 
 // Resolve applies the layers that match d.
-func (p Profile) Resolve(d device.Device) Resolved {
-	r := Resolved{Settings: map[string]Setting{}}
+func (p Profile) Resolve(d device.Device) (Resolved, error) {
+	spec := p.spec
+	if spec == nil {
+		return Resolved{}, errors.New("baseline: uncompiled profile")
+	}
+	r := Layer{Settings: map[string]Setting{}}
 	rules := map[string]Rule{}
 	apply := func(l Layer) {
 		maps.Copy(r.Settings, l.Settings)
@@ -127,23 +211,23 @@ func (p Profile) Resolve(d device.Device) Resolved {
 			rules[rule.ID] = rule
 		}
 	}
-	apply(p.Default)
-	if l, ok := p.Roles[d.Role]; ok && d.Role != "" {
+	apply(spec.Default)
+	if l, ok := spec.Roles[d.Role]; ok && d.Role != "" {
 		apply(l)
 	}
-	if l, ok := p.Sites[d.Site]; ok && d.Site != "" {
+	if l, ok := spec.Sites[d.Site]; ok && d.Site != "" {
 		apply(l)
 	}
-	if l, ok := p.SiteRoles[d.Site+"/"+d.Role]; ok && d.Site != "" && d.Role != "" {
+	if l, ok := spec.SiteRoles[d.Site+"/"+d.Role]; ok && d.Site != "" && d.Role != "" {
 		apply(l)
 	}
 	for _, id := range slices.Sorted(maps.Keys(rules)) {
 		r.Rules = append(r.Rules, rules[id])
 	}
-	return r
+	return Resolved{layer: r}, nil
 }
 
-func compileProfile(p *Profile) error {
+func compileProfile(p *Spec) error {
 	layers := []*Layer{&p.Default}
 	for _, m := range []map[string]Layer{p.Roles, p.Sites, p.SiteRoles} {
 		for _, k := range slices.Sorted(maps.Keys(m)) {
@@ -167,8 +251,8 @@ func compileProfile(p *Profile) error {
 // values for display.
 func (r Resolved) CheckSettings(subject assess.Subject, observed map[string][]string, render func(key, value string) string) []drift.Deviation {
 	var out []drift.Deviation
-	for _, key := range slices.Sorted(maps.Keys(r.Settings)) {
-		s := r.Settings[key]
+	for _, key := range slices.Sorted(maps.Keys(r.layer.Settings)) {
+		s := r.layer.Settings[key]
 		out = append(out, drift.Keys(drift.SourceBaseline, subject, key, s.Values, observed[key], s.Exclusive,
 			func(v string) string { return render(key, v) })...)
 	}
@@ -190,7 +274,7 @@ type Violation struct {
 // Forbidden commands are reported with their masked text.
 func (r Resolved) CheckConfig(doc *config.Document) []Violation {
 	var out []Violation
-	for _, rule := range r.Rules {
+	for _, rule := range r.layer.Rules {
 		for _, blk := range blocks(doc.Root(), rule.section) {
 			out = append(out, rule.check(doc, blk)...)
 		}
@@ -204,7 +288,10 @@ func (rule Rule) check(doc *config.Document, blk *parse.Node) []Violation {
 	if len(rule.section) == 0 {
 		lines = slices.Collect(blk.Walk())
 	}
-	path := blk.Path()
+	path := slices.Clone(blk.Path())
+	for i, line := range path {
+		path[i] = doc.Dialect().Mask(line)
+	}
 	for i, re := range rule.require {
 		if !slices.ContainsFunc(lines, func(n *parse.Node) bool { return re.MatchString(n.Text) }) {
 			out = append(out, Violation{Rule: rule.ID, Title: rule.Title, Block: path, Kind: drift.KindMissing,

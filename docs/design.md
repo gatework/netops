@@ -37,7 +37,7 @@ cmd → internal/cli → internal/bootstrap ──装配──▶ net-connector 
 静态 YAML（带 defaults）与 Netdisco（HTTP/PostgreSQL，原生实现，带按身份隔离的私有缓存）按顺序合并，后者覆盖前者同 ID/同地址的记录。`device.ParseSelector` 是所有工具共享的选择语法。
 
 ### 配置解析
-`parse.Content` 有界索引行并计算摘要；`Cursor` 记录已解析行，`Scanner` 把未解析行转为 `evidence.Issue`，保证"看不懂的行"不会被静默忽略。`Columns`（表头或标尺）处理定宽表，`Tree` 处理缩进层级，`config.Dialect` 处理 Comware 的 `#` 分隔与 Cisco 的 `!` 注释。
+`parse.Content` 有界索引行并计算摘要；`Cursor` 记录已解析行，`Scanner` 把未解析行转为 `evidence.Issue`，保证"看不懂的行"不会被静默忽略。`Columns`（表头或标尺）处理定宽表，`Tree` 处理缩进层级，`config.Dialect` 只描述语法规则。厂商方言在消费方组装。
 
 ### 批量采集与缓存
 `batch.Run` 是唯一的并发入口：有界并发、单设备超时、错误分类、结果按设备排序、每台结果立即持久化。`ops.Collect` 每台设备一个会话，部分采集也会合并入快照并记录刷新状态；`ops.Refresh` 用 `cache.Policy` 判定过期维度，按维度集合分组刷新，失败退避期内不再连接，返回 `Freshness` 供界面展示数据新旧。
@@ -46,18 +46,18 @@ cmd → internal/cli → internal/bootstrap ──装配──▶ net-connector 
 `ops.Backup` 采集运行配置、按方言规范化后写入 `store/archive`：规范化摘要不变则只更新"最后检查时间"，变化则按原文摘要存储对象并追加版本。`At`/`Seq`/`Latest` 支持按时间点或版本号取配置，`Prune` 执行"保留最近 N 份 + 最近 N 天每日一份"并回收无引用对象。`ops.Compare` 同时给出结构化块差异与遮蔽秘密的统一 diff；`ops.Compliance` 用分层基线检查必需与禁止命令，结果是标准 `assess.Finding`。
 
 ### 变更管理与批量下发
-1. 规划：领域模块实现 `change.Change[M]`，`change.NewPlan` 生成计划，`Envelope` 存入 `store/journal` 供评审。
+1. 规划：领域模块实现 `change.Change[M]`，`codec.NewPlan` 生成计划，`Envelope` 存入 `store/journal` 供评审。
 2. 审批：`governance.Approval` 绑定变更集摘要（`ops.ChangeSet`），不能自审，可设有效期。
 3. 门禁：`governance.Gate` 一次性列出全部拒绝原因（窗口、封网、单号、审批、设备数上限）；紧急变更须填写理由，绕过记录在决定中。
-4. 分波：`rollout.Schedule` 先金丝雀，再按层级与分区成波，反亲和组不同波；`Tracker` 按失败预算停止。
-5. 单设备流水线（一个会话）：健康快照 → 可选检查点 → `apply.Run`（复核、意图持久化、逐条下发、回读验证）→ 健康快照与门禁 → 门禁失败时经检查点或反向计划回滚 → 通过则保存。
-6. 默认 `apply.ModeDryRun` 可演练；所有状态写入 journal 与只追加审计。
+4. `rollout.Schedule` 按层级和分区成波，同一反亲和组的设备分开执行。金丝雀设备先执行，必要时也拆成多波。部署会逐波预检管理地址，发现同波重复地址时，整批不会打开会话。已审批的显式波次保持原顺序。
+5. `apply.Begin` 在打开会话前持久化计划状态。`Attempt.Execute` 在现场复核后执行已审批命令，检查点、逐条命令和保存都先记录意图。健康门禁通过后才允许保存。关闭会话后调用 `Attempt.Finalize`。
+6. 调用方显式选择 `apply.ModeDryRun` 或 `apply.ModeExecute`。可能已写入后的失败归为 `uncertain`，禁止自动重试或回滚。`ops.NewRollback` 根据原计划和完整回执创建独立的恢复计划，`ops.Rollback` 校验新审批、授权、租约和现场指纹。详见[切换与恢复手册](v1.md)。
 
 ### 拓扑与接口描述
-`neighbor` 以 TextFSM 模板解析各平台 LLDP/CDP 输出，并用独立计数核对行数，解析不全即报错；`iface` 统一接口名的比较键、缩写与配置全名；`describe` 用 `Profile` 采集邻居与运行配置，`Policy.Audit` 给出逐端口结论（证据不足的端口只报告不修改），`Audit.Change` 生成 `change.Change`，经 `ops.Deploy` 复核、下发、回读、可回滚。
+`net-connector/profiles` 提供平台模板，`neighbor` 通过注入的规则解析邻居输出，并用独立计数核对行数，解析不全即报错；`iface` 统一接口名的比较键、缩写与配置全名；`describe` 用 `Profile` 采集邻居与运行配置，`Policy.Audit` 给出逐端口结论（证据不足的端口只报告不修改），`Audit.Change` 生成 `change.Change`，经 `ops.Deploy` 复核、下发、回读、可回滚。
 
 ### 设备事实
-`facts.Probe` 给出各平台只读命令与 TextFSM 模板；没有软件版本的输出一律视为无法识别，避免错误页被当成空事实。`facts.Compare` 列出清单记录（名称、型号、版本）与设备自报不一致之处。
+`profiles.Facts` 注入只读命令和规则，`facts.Probe` 负责解析；没有软件版本的输出一律视为无法识别，避免错误页被当成空事实。`facts.Compare` 列出清单记录（名称、型号、版本）与设备自报不一致之处。
 
 ## 与旧实现的对应
 
@@ -67,10 +67,10 @@ cmd → internal/cli → internal/bootstrap ──装配──▶ net-connector 
 | parser、go-netops `textscan` | `parse` |
 | wireless/fabric `adapter/snapshot` | `store/snapshot` |
 | wireless/fabric `adapter/netconnector`、netops `connect` | net-connector `connector`（实现 `ops` 端口） |
-| net-connector `topology`、`internal/ifname`、拓扑 TextFSM 模板 | `neighbor` `iface` `describe` |
+| net-connector `topology`、`internal/ifname`、拓扑 TextFSM 模板 | `neighbor` `iface` `describe`，规程与模板在 `net-connector/profiles` |
 | net-connector `netdisco`、`inventory`、`fleet` 规则 | `inventory`（Netdisco、选择规则、`Classifier` 端口） |
 | net-connector `storage` | `store/disk` |
-| net-connector `facts`、`vendors/internal/driver.FactsReader` | `facts` |
+| net-connector `facts`、`vendors/internal/driver.FactsReader` | `facts` 与 `net-connector/profiles` |
 | wireless `internal/workflow` collect/refresh/apply/load | `ops.Collect` `ops.Refresh` `ops.Deploy` |
 | fabric `internal/parallel`、net-connector `parallel`、各处信号量 | `batch`（errgroup） |
 | fabric `governance` `rollout` `status` 通用部分 | `governance` `rollout` `health` |

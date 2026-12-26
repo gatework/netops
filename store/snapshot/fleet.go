@@ -150,12 +150,8 @@ func (f *Fleet) deviceStore(host netip.Addr, create bool) (*Store, error) {
 	if !ok {
 		return nil, fmt.Errorf("snapshot: %s outside selected inventory", host)
 	}
-	root, err := deviceRoot(f.root, d)
-	if err != nil {
-		return nil, err
-	}
 	if create {
-		return Open(root)
+		return OpenDevice(f.root, d)
 	}
-	return OpenExisting(root)
+	return openDevice(f.root, d, OpenExisting)
 }

@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/batch"
+	"github.com/gatework/netops/cache"
 	"github.com/gatework/netops/config"
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/diff"
@@ -47,9 +48,7 @@ type Synced struct {
 // CheckSyncRequest compares running configurations with the archive
 // without writing to it.
 type CheckSyncRequest struct {
-	Devices []device.Device
-	// Command supplies the fallback for sessions without ConfigReader.
-	Command  func(device.Device) string
+	Devices  []device.Device
 	Dialect  func(device.Device) config.Dialect
 	Dialer   Dialer
 	Versions Versions
@@ -72,7 +71,7 @@ func CheckSync(ctx context.Context, r CheckSyncRequest) (batch.Report[Synced], e
 	now := clock(r.Now)
 	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[Synced]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now,
-		Task: func(ctx context.Context, d device.Device) (Synced, error) { return r.one(ctx, d, now) },
+		Task: func(ctx context.Context, d device.Device) (Synced, error) { return r.one(ctx, d) },
 	}))
 	for _, res := range rep.Results {
 		if res.State == batch.StateSucceeded && res.Value.Status == SyncOutOfSync {
@@ -88,8 +87,8 @@ func CheckSync(ctx context.Context, r CheckSyncRequest) (batch.Report[Synced], e
 	return rep, nil
 }
 
-func (r CheckSyncRequest) one(ctx context.Context, d device.Device, now func() time.Time) (Synced, error) {
-	text, _, err := runningConfig(ctx, r.Dialer, d, r.Command, now)
+func (r CheckSyncRequest) one(ctx context.Context, d device.Device) (Synced, error) {
+	text, _, err := runningConfig(ctx, r.Dialer, d)
 	if err != nil {
 		return Synced{}, err
 	}
@@ -99,7 +98,7 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device, now func() t
 		return Synced{}, failure.Wrap(failure.CodeLimit, "ops: check sync: parse", err)
 	}
 	s := Synced{Observed: doc.Digest()}
-	latest, err := r.Versions.Latest(ctx, d.ID)
+	latest, err := r.Versions.Latest(ctx, cache.DeviceKey(d, d.Labels["view"]))
 	switch {
 	case errors.Is(err, config.ErrNotArchived):
 		s.Status = SyncNoBaseline
@@ -107,12 +106,8 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device, now func() t
 	case err != nil:
 		return Synced{}, failure.Wrap(failure.CodeStorage, "ops: check sync: archive", err)
 	}
-	s.Latest = &latest
-	if latest.Normalized == doc.Digest() {
-		s.Status = SyncInSync
-		return s, nil
-	}
-	s.Status = SyncOutOfSync
+	// The index digest uses the dialect in effect at backup time. Verify the
+	// archived body and normalize both sides with the same rules.
 	old, err := r.Versions.Get(ctx, latest)
 	if err != nil {
 		return Synced{}, failure.Wrap(failure.CodeStorage, "ops: check sync: archive", err)
@@ -121,6 +116,12 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device, now func() t
 	if err != nil {
 		return Synced{}, failure.Wrap(failure.CodeLimit, "ops: check sync: parse", err)
 	}
+	s.Latest = &latest
+	if was.Digest() == doc.Digest() {
+		s.Status = SyncInSync
+		return s, nil
+	}
+	s.Status = SyncOutOfSync
 	s.Added, s.Removed = diff.Lines(was.Normalized(), doc.Normalized(), diff.Options{}).Stats()
 	return s, nil
 }

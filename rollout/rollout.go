@@ -14,7 +14,8 @@ var ErrInvalid = errors.New("rollout: invalid strategy")
 
 // Strategy configures Schedule.
 type Strategy struct {
-	// Canary is the number of devices changed alone first; 0 disables it.
+	// Canary is the number of devices changed in the first, dedicated
+	// waves. All wave constraints still apply. Zero disables it.
 	Canary int
 	// WaveSize is the maximum devices per wave; 0 means 4.
 	WaveSize int
@@ -51,11 +52,13 @@ func Schedule(devices []device.Device, s Strategy) ([]Wave, error) {
 	if partition == nil {
 		partition = func(device.Device) string { return "" }
 	}
-	affinity := s.AntiAffinity
-	if affinity == nil {
-		affinity = func(device.Device) string { return "" }
+	sorted := make([]device.Device, len(devices))
+	for i, d := range devices {
+		if err := d.Validate(); err != nil {
+			return nil, fmt.Errorf("%w: %w", ErrInvalid, err)
+		}
+		sorted[i] = d.Clone()
 	}
-	sorted := slices.Clone(devices)
 	slices.SortStableFunc(sorted, func(a, b device.Device) int {
 		return cmp.Or(compareTier(s.Tiers, a.Role, b.Role), cmp.Compare(partition(a), partition(b)), device.Compare(a, b))
 	})
@@ -63,43 +66,56 @@ func Schedule(devices []device.Device, s Strategy) ([]Wave, error) {
 	add := func(label string, ds []device.Device) {
 		waves = append(waves, Wave{Index: len(waves) + 1, Label: label, Devices: ds})
 	}
-	if s.Canary > 0 && len(sorted) > 0 {
-		n := min(s.Canary, len(sorted))
-		canary, rest := pack(sorted, n, affinity)
-		add("canary", canary)
-		sorted = rest
-	}
+	canaries := s.Canary
 	for len(sorted) > 0 {
-		head := sorted[0]
-		group := slices.DeleteFunc(slices.Clone(sorted), func(d device.Device) bool {
-			return d.Role != head.Role || partition(d) != partition(head)
-		})
-		sorted = slices.DeleteFunc(sorted, func(d device.Device) bool {
-			return d.Role == head.Role && partition(d) == partition(head)
-		})
+		role, part := sorted[0].Role, partition(sorted[0])
+		end := 1
+		for end < len(sorted) && sorted[end].Role == role && partition(sorted[end]) == part {
+			end++
+		}
+		group := sorted[:end:end]
+		sorted = sorted[end:]
+		groupLabel := label(role, part)
 		for len(group) > 0 {
+			size, name := s.WaveSize, groupLabel
+			if canaries > 0 {
+				size, name = min(canaries, size), "canary"
+			}
 			var wave []device.Device
-			wave, group = pack(group, s.WaveSize, affinity)
-			add(label(head.Role, partition(head)), wave)
+			wave, group = pack(group, size, s.AntiAffinity)
+			add(name, wave)
+			canaries = max(0, canaries-len(wave))
 		}
 	}
-	return waves, Validate(waves, affinity)
+	return waves, Validate(waves, s.AntiAffinity)
 }
 
 // pack takes up to n devices in order without repeating an affinity key
-// and returns them with the remaining devices.
+// and compacts the remainder in the private, sorted group.
 func pack(ds []device.Device, n int, affinity func(device.Device) string) (taken, rest []device.Device) {
+	n = min(n, len(ds))
+	if affinity == nil {
+		return ds[:n:n], ds[n:]
+	}
+	taken = make([]device.Device, 0, n)
+	rest = ds[:0]
 	keys := map[string]bool{}
-	for _, d := range ds {
-		k := affinity(d)
-		if len(taken) < n && (k == "" || !keys[k]) {
-			taken = append(taken, d)
-			if k != "" {
-				keys[k] = true
+	for i, d := range ds {
+		if len(taken) == n {
+			if len(rest) == 0 {
+				return taken, ds[i:]
 			}
+			return taken, append(rest, ds[i:]...)
+		}
+		k := affinity(d)
+		if k != "" && keys[k] {
+			rest = append(rest, d)
 			continue
 		}
-		rest = append(rest, d)
+		taken = append(taken, d)
+		if k != "" {
+			keys[k] = true
+		}
 	}
 	return taken, rest
 }
@@ -126,11 +142,15 @@ func compareTier(tiers []string, a, b string) int {
 	return cmp.Or(cmp.Compare(rank(a), rank(b)), cmp.Compare(a, b))
 }
 
-// Validate checks that no wave holds two devices with one affinity key and
+// Validate checks that one-based waves are ordered and nonempty,
+// that no wave holds two devices with one affinity key and
 // that no device appears twice.
 func Validate(waves []Wave, affinity func(device.Device) string) error {
 	seen := map[string]bool{}
-	for _, w := range waves {
+	for i, w := range waves {
+		if w.Index != i+1 || len(w.Devices) == 0 {
+			return fmt.Errorf("%w: empty or out-of-order wave %d", ErrInvalid, w.Index)
+		}
 		keys := map[string]bool{}
 		for _, d := range w.Devices {
 			if seen[d.ID] {

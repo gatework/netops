@@ -8,6 +8,7 @@ import (
 
 	"github.com/gatework/netops/assess"
 	"github.com/gatework/netops/report"
+	"github.com/gatework/netops/report/render"
 )
 
 func doc() report.Document {
@@ -28,33 +29,48 @@ func doc() report.Document {
 func TestRenderers(t *testing.T) {
 	t.Parallel()
 	var md, txt, csvOut, js strings.Builder
-	if err := report.Markdown(&md, doc()); err != nil {
+	if err := render.Markdown(&md, doc()); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(md.String(), `leaf\|1`) || !strings.Contains(md.String(), "| high | lifecycle.below\\_minimum |") {
 		t.Errorf("markdown:\n%s", md.String())
 	}
-	_ = report.Text(&txt, doc())
+	_ = render.Text(&txt, doc())
 	if !strings.Contains(txt.String(), "below minimum") {
 		t.Errorf("text:\n%s", txt.String())
 	}
-	_ = report.CSV(&csvOut, doc().Sections[0].Table)
+	_ = render.CSV(&csvOut, doc().Sections[0].Table)
 	if !strings.Contains(csvOut.String(), "'=cmd()") {
 		t.Errorf("formula not neutralized:\n%s", csvOut.String())
 	}
-	_ = report.JSON(&js, report.Document{Title: "x"})
+	_ = render.JSON(&js, report.Document{Title: "x"})
 	if !strings.Contains(js.String(), `"sections": []`) {
 		t.Errorf("json: %s", js.String())
 	}
 }
 
-func ExampleMarkdown() {
+func ExampleDocument() {
 	d := report.Document{Title: "Backup", Sections: []report.Section{{Title: "changed", Text: []string{"2 devices changed"}}}}
-	_ = report.Markdown(os.Stdout, d)
+	_ = render.Markdown(os.Stdout, d)
 	// Output:
 	// # Backup
 	//
 	// ## changed
 	//
 	// 2 devices changed
+}
+
+func TestTablesOwnTheirData(t *testing.T) {
+	t.Parallel()
+	a := report.Findings(nil)
+	a.Columns[0] = "changed"
+	if report.Findings(nil).Columns[0] == "changed" {
+		t.Fatal("shared columns")
+	}
+	row := []string{"a"}
+	a.Add(row...)
+	row[0] = "changed"
+	if a.Rows[0][0] != "a" {
+		t.Fatal("shared row")
+	}
 }

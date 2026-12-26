@@ -66,11 +66,12 @@ func TestShowEnvironmentSelection(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 				t.Fatal(err)
 			}
-			area := filepath.Join(data, "environments", tc.name)
+			root := filepath.Join(data, "v1")
+			area := filepath.Join(root, "environments", tc.name)
 			want := settings.Locations{
-				Database: filepath.Join(data, tc.name+".sqlite"),
+				Database: filepath.Join(root, tc.name+".sqlite"),
 				Path:     path, Source: "flag", ConfigDir: config, ConfigDirSource: "GATEWORK_CONFIG_HOME",
-				DataRoot: data, DataRootSource: "GATEWORK_DATA_HOME", Environment: tc.name, EnvironmentSource: tc.source,
+				DataRoot: root, DataRootSource: "GATEWORK_DATA_HOME", Environment: tc.name, EnvironmentSource: tc.source,
 				EnvironmentPath: filepath.Join(profiles, tc.name+".yml"), Inventory: filepath.Join(profiles, tc.name+".yml.inventory"),
 				InventorySource: "environment", ToolDir: filepath.Join(area, "tools", "example"), ToolDirSource: "environment",
 				CacheDir: filepath.Join(area, "cache"), CacheDirSource: "environment",
@@ -105,9 +106,9 @@ func TestDescribeStandaloneLocations(t *testing.T) {
 		environ                                                        map[string]string
 	}{
 		{"no home", "", "", "unavailable", "", "unavailable", "unavailable", nil},
-		{"home defaults", home, filepath.Join(home, ".gatework"), "default", filepath.Join(home, ".local/share/gatework"), "default", "default", nil},
+		{"home defaults", home, filepath.Join(home, ".gatework"), "default", filepath.Join(home, ".local/share/gatework/v1"), "default", "default", nil},
 		{"only config root", "", config, "GATEWORK_CONFIG_HOME", "", "unavailable", "unavailable", map[string]string{"GATEWORK_CONFIG_HOME": config}},
-		{"only data root", "", "", "unavailable", data, "GATEWORK_DATA_HOME", "default", map[string]string{"GATEWORK_DATA_HOME": data}},
+		{"only data root", "", "", "unavailable", filepath.Join(data, "v1"), "GATEWORK_DATA_HOME", "default", map[string]string{"GATEWORK_DATA_HOME": data}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

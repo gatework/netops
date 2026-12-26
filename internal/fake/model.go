@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gatework/netops/change"
+	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/evidence"
 	"github.com/gatework/netops/ops"
 )
@@ -84,4 +85,13 @@ func (a AddLine) Preserved(before, after Config) error {
 		return errors.New("fake: other lines changed")
 	}
 	return nil
+}
+
+// NewPlan builds a reviewed fake line change.
+func NewPlan(meta change.Meta, target device.Device, model Config, intent change.Change[Config]) (*change.Plan[Config], error) {
+	c, err := change.NewCodec(Fingerprint, change.DecodeAs[Config, AddLine]("fake.add"))
+	if err != nil {
+		return nil, err
+	}
+	return c.NewPlan(meta, target, model, intent)
 }

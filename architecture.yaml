@@ -55,7 +55,9 @@ declared:
   - ./lifecycle
   - ./authz
   - ./report
+  - ./report/render
   - ./store/runs
+  - ./store/recording
   - ./store/lease
   - ./internal/fake
 
@@ -80,6 +82,8 @@ rules:
   - name: netops never imports a consumer, a transport or a retired kernel
     packages: [./...]
     deny: [github.com/gatework/fabric/..., github.com/gatework/wireless/..., github.com/gatework/go-vxlan/...,
+           github.com/gatework/baseline/..., github.com/gatework/swtele/..., github.com/gatework/bam-cli/...,
+           github.com/gatework/motor/..., github.com/gatework/netops-cli/..., github.com/gatework/net-mcp/...,
            github.com/gatework/firemon/..., github.com/gatework/net-connector/..., github.com/gatework/go-expect/...,
            github.com/gatework/go-wireless/..., github.com/gatework/go-netops/..., github.com/gatework/parser/...]
     transitive: true
@@ -194,9 +198,29 @@ rules:
     packages: [./authz]
     only_local: [./device]
 
-  - name: reports render findings and tables
+  - name: reports contain facts and tables
     packages: [./report]
-    only_local: [./assess, ./evidence, ./term]
+    only_local: [./assess, ./evidence]
+
+  - name: report renderers adapt domain data to terminal and file formats
+    packages: [./report/render]
+    only_local: [./report, ./term, ./assess, ./evidence]
+
+  - name: adapters are never dependencies of domain models or use cases
+    packages: [./secret, ./failure, ./evidence, ./device, ./iface, ./neighbor, ./facts, ./describe, ./parse, ./capture,
+               ./config, ./diff, ./drift, ./assess, ./baseline, ./health, ./change, ./governance, ./rollout,
+               ./apply, ./batch, ./cache, ./ops, ./event, ./job, ./lease, ./lifecycle, ./authz, ./report]
+    deny: [./report/render, ./operator, ./cli, ./cli/..., ./term, ./bootstrap, ./notify, ./collection,
+           ./credential, ./inventory, ./store, ./store/...]
+    transitive: true
+
+  - name: operator descriptors are independent of command assemblies
+    packages: [./operator]
+    deny: [./cli, ./cli/..., ./collection, ./notify, ./ops]
+
+  - name: generic CLI utilities do not orchestrate live changes
+    packages: [./cli, ./cli/...]
+    deny: [./ops, ./notify, ./apply]
 
   - name: run history and lease files implement their ports
     packages: [./store/runs, ./store/lease]

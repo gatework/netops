@@ -28,6 +28,18 @@ var (
 	ErrNoRollback = errors.New("change: no rollback")
 )
 
+// A driver error may quote configuration input. Preserve error matching while
+// limiting diagnostics to a static operation and the public classification.
+type planError struct {
+	class error
+	op    string
+	cause error
+}
+
+func (e *planError) Error() string    { return e.class.Error() + ": " + e.op }
+func (e *planError) GoString() string { return e.Error() }
+func (e *planError) Unwrap() []error  { return []error{e.class, e.cause} }
+
 // Kind names a type of change, such as "wlan.kick" or "vlan.add".
 type Kind string
 
@@ -59,6 +71,12 @@ func (c Command) Display() string {
 	}
 	return c.Text
 }
+
+// String returns the display-safe representation.
+func (c Command) String() string { return c.Display() }
+
+// GoString also redacts sensitive commands in debug output.
+func (c Command) GoString() string { return c.Display() }
 
 func (c Command) validate() error {
 	if strings.TrimSpace(c.Text) == "" || strings.ContainsAny(c.Text, "\r\n\x00") {
@@ -136,7 +154,7 @@ var planIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 func (m Meta) validate() error {
 	if !planIDPattern.MatchString(m.ID) {
-		return fmt.Errorf("%w: plan id %q", ErrInvalid, m.ID)
+		return fmt.Errorf("%w: plan id", ErrInvalid)
 	}
 	if m.Created.IsZero() {
 		return fmt.Errorf("%w: plan %s has no creation time", ErrInvalid, m.ID)

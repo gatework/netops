@@ -113,7 +113,7 @@ func TestShowReportsRootsWithoutCreatingStateOrPrintingSecrets(t *testing.T) {
 	if err := json.Unmarshal([]byte(show("show", "--json")), &doc); err != nil {
 		t.Fatal(err)
 	}
-	for key, want := range map[string]string{"config_dir": conf, "data_root": data,
+	for key, want := range map[string]string{"config_dir": conf, "data_root": filepath.Join(data, "v1"),
 		"config_dir_source": "GATEWORK_CONFIG_HOME", "data_root_source": "GATEWORK_DATA_HOME", "source": "defaults"} {
 		if got := doc.Result[key]; got != want {
 			t.Fatalf("%s = %q, want %q", key, got, want)

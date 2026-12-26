@@ -62,14 +62,33 @@ func TestPolicy_Authorize(t *testing.T) {
 			t.Errorf("accepted %q", bad)
 		}
 	}
-	if (authz.Policy{}).Permits("anyone", authz.PermView) {
+	if (authz.CompiledPolicy{}).Permits("anyone", authz.PermView) {
 		t.Error("empty policy permits")
 	}
 }
 
-func ExamplePolicy_Authorize() {
+func ExampleCompiledPolicy_Authorize() {
 	p, _ := authz.Decode([]byte("roles: [{name: ops, permissions: [deploy], scope: ['site=dc1']}]\nbindings: {alice: [ops]}\n"))
 	d := device.Device{ID: "leaf9", Mgmt: netip.MustParseAddr("192.0.2.9"), Site: "dc2"}
 	fmt.Println(p.Authorize("alice", authz.PermDeploy, d))
 	// Output: authz: alice may not deploy leaf9 (out_of_scope)
+}
+
+func TestCompileFreezesGrants(t *testing.T) {
+	t.Parallel()
+	for _, invalid := range []string{"roles: [{name: ops, permissions: [deploy], scope: ['  ']}]", "allow_all: true\n---\nallow_all: false"} {
+		if _, err := authz.Decode([]byte(invalid)); err == nil {
+			t.Error("unsafe policy accepted")
+		}
+	}
+	p := authz.Policy{Roles: []authz.Role{{Name: "viewer", Permissions: []authz.Permission{authz.PermView}}, {Name: "admin", Permissions: []authz.Permission{authz.PermAdmin}}}, Bindings: map[string][]string{"user": {"viewer"}}}
+	grants, err := authz.Compile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.Roles[0].Permissions[0] = authz.PermAdmin
+	p.Bindings["user"][0] = "admin"
+	if grants.Permits("user", authz.PermDeploy) || !grants.Permits("user", authz.PermView) {
+		t.Fatal("compiled permissions changed")
+	}
 }

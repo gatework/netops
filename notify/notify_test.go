@@ -2,6 +2,7 @@ package notify_test
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gatework/netops/assess"
@@ -53,11 +55,13 @@ func TestWebhook(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	defer srv.Close()
+	headers := map[string]secret.Secret{"Authorization": secret.New("Bearer tok")}
 	wh, err := notify.NewWebhook(notify.WebhookOptions{URL: srv.URL, Secret: key, Client: srv.Client(),
-		Headers: map[string]secret.Secret{"Authorization": secret.New("Bearer tok")}, Backoff: time.Millisecond})
+		Headers: headers, Backoff: time.Millisecond})
 	if err != nil {
 		t.Fatal(err)
 	}
+	delete(headers, "Authorization")
 	if err := wh.Deliver(t.Context(), events(t)); err != nil || calls.Load() != 2 {
 		t.Errorf("delivery %v after %d calls", err, calls.Load())
 	}
@@ -68,6 +72,49 @@ func TestWebhook(t *testing.T) {
 	}
 	if _, err := notify.NewWebhook(notify.WebhookOptions{URL: "http://hooks.example/x"}); !errors.Is(err, notify.ErrInvalid) {
 		t.Error("plain http accepted")
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestWebhookPreservesCancellationWithoutLeakingURL(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name     string
+		want     error
+		attempts int
+	}{
+		{"caller", context.Canceled, 1},
+		{"per-attempt timeout", context.DeadlineExceeded, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var attempts int
+				client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					attempts++
+					if errors.Is(tc.want, context.Canceled) {
+						cancel()
+					}
+					<-req.Context().Done()
+					return nil, fmt.Errorf("transport-secret: %w", req.Context().Err())
+				})}
+				w, err := notify.NewWebhook(notify.WebhookOptions{
+					URL: "https://hooks.example/url-secret", Client: client, Timeout: time.Second, Retries: 1,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				err = w.Deliver(ctx, events(t))
+				if !errors.Is(err, tc.want) || attempts != tc.attempts || strings.Contains(err.Error(), "secret") {
+					t.Fatalf("attempts=%d, delivery error=%v", attempts, err)
+				}
+			})
+		})
 	}
 }
 
@@ -106,4 +153,21 @@ func ExampleSign() {
 	sig := notify.Sign(secret.New("k"), []byte(`{"events":[]}`))
 	fmt.Println(strings.HasPrefix(sig, "sha256="), len(sig))
 	// Output: true 71
+}
+
+func TestWebhookRejectsRedirects(t *testing.T) {
+	t.Parallel()
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: http.StatusTemporaryRedirect, Header: http.Header{"Location": {"http://elsewhere.invalid/"}}, Body: http.NoBody, Request: r}, nil
+	})}
+	w, err := notify.NewWebhook(notify.WebhookOptions{URL: "https://test.invalid/", Client: client, Headers: map[string]secret.Secret{"X-Key": secret.New("marker")}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var se *notify.StatusError
+	if err := w.Deliver(t.Context(), events(t)); !errors.As(err, &se) || se.Code != http.StatusTemporaryRedirect || calls != 1 || client.CheckRedirect != nil {
+		t.Fatalf("calls=%d, error=%v", calls, err)
+	}
 }

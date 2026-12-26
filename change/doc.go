@@ -6,7 +6,7 @@
 // model already satisfies it, and renders the commands (and their
 // rollback) that realize it.
 //
-// NewPlan binds a change to one device, the fingerprint of the model it was
+// Codec.NewPlan binds a change to one device, the fingerprint of the model it was
 // planned against and audit metadata. The resulting Plan is what the apply
 // package executes: before writing it re-reads the device and either
 // proceeds (unchanged since planning), skips (already satisfied, so a re-run

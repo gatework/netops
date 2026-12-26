@@ -63,12 +63,10 @@ func New(e Event) (Event, error) {
 		return Event{}, fmt.Errorf("%w: kind %q severity %v", ErrInvalid, e.Kind, e.Severity)
 	}
 	e.At = e.At.UTC()
-	e.Fields = slices.Clone(e.Fields)
-	e.Refs = slices.Clone(e.Refs)
 	e.ID = evidence.NewHasher("netops/event/v1").
 		String("kind", string(e.Kind)).String("device", e.Device).String("subject", e.Subject).
 		Int("at", e.At.UnixNano()).String("summary", e.Summary).Sum().Short()
-	return e, nil
+	return e.clone(), nil
 }
 
 // Field returns the value of the named field.
@@ -79,6 +77,12 @@ func (e Event) Field(key string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+func (e Event) clone() Event {
+	e.Fields = slices.Clone(e.Fields)
+	e.Refs = slices.Clone(e.Refs)
+	return e
 }
 
 // Fields is a helper for building event fields from pairs.
@@ -150,12 +154,14 @@ type Bus struct {
 
 // NewBus returns a bus over the routes.
 func NewBus(routes ...Route) (*Bus, error) {
+	routes = slices.Clone(routes)
 	for i, r := range routes {
 		if r.Sink == nil {
 			return nil, fmt.Errorf("%w: route %d has no sink", ErrInvalid, i)
 		}
+		routes[i].Filter.Kinds = slices.Clone(r.Filter.Kinds)
 	}
-	return &Bus{routes: slices.Clone(routes)}, nil
+	return &Bus{routes: routes}, nil
 }
 
 // DeliveryError reports the routes that failed.
@@ -192,7 +198,7 @@ func (b *Bus) Publish(ctx context.Context, events ...Event) error {
 		var picked []Event
 		for _, e := range events {
 			if r.Filter.Match(e) {
-				picked = append(picked, e)
+				picked = append(picked, e.clone())
 			}
 		}
 		if len(picked) == 0 {
@@ -232,7 +238,10 @@ type Memory struct {
 func (m *Memory) Deliver(_ context.Context, events []Event) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.events = append(m.events, events...)
+	m.events = slices.Grow(m.events, len(events))
+	for _, e := range events {
+		m.events = append(m.events, e.clone())
+	}
 	return nil
 }
 
@@ -240,5 +249,9 @@ func (m *Memory) Deliver(_ context.Context, events []Event) error {
 func (m *Memory) Events() []Event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return slices.Clone(m.events)
+	out := slices.Clone(m.events)
+	for i, e := range out {
+		out[i] = e.clone()
+	}
+	return out
 }

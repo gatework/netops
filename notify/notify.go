@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -135,9 +136,17 @@ func NewWebhook(o WebhookOptions) (*Webhook, error) {
 	if o.Backoff <= 0 {
 		o.Backoff = time.Second
 	}
-	if o.Client == nil {
-		o.Client = &http.Client{}
+	// Use a private client so a caller's redirect policy cannot forward
+	// event bodies, signatures or custom secret headers to another endpoint.
+	client := &http.Client{}
+	if o.Client != nil {
+		client.Transport = o.Client.Transport
+		client.Timeout = o.Client.Timeout
+		client.Jar = o.Client.Jar
 	}
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	o.Client = client
+	o.Headers = maps.Clone(o.Headers)
 	return &Webhook{o: o, u: u}, nil
 }
 
@@ -194,7 +203,7 @@ func (w *Webhook) post(ctx context.Context, body []byte, n int) (retry bool, err
 	defer cancel()
 	req, err := http.NewRequestWithContext(actx, http.MethodPost, w.u.String(), bytes.NewReader(body))
 	if err != nil {
-		return false, fmt.Errorf("notify: %w", err)
+		return false, fmt.Errorf("%w: webhook request", ErrInvalid)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "netops-notify")
@@ -207,8 +216,9 @@ func (w *Webhook) post(ctx context.Context, body []byte, n int) (retry bool, err
 	}
 	resp, err := w.o.Client.Do(req)
 	if err != nil {
-		// The URL may carry a token in its path; report only the class.
-		return ctx.Err() == nil, fmt.Errorf("notify: webhook unreachable: %s", networkClass(err))
+		// Wrap only safe sentinels. Transport errors can contain the URL
+		// and a token in its path.
+		return ctx.Err() == nil, fmt.Errorf("notify: webhook unreachable: %w", networkCause(actx, err))
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
@@ -221,14 +231,16 @@ func (w *Webhook) post(ctx context.Context, body []byte, n int) (retry bool, err
 	return false, &StatusError{Code: resp.StatusCode}
 }
 
-func networkClass(err error) string {
+func networkCause(ctx context.Context, err error) error {
 	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
 	case errors.Is(err, context.DeadlineExceeded):
-		return "timeout"
+		return context.DeadlineExceeded
 	case errors.Is(err, context.Canceled):
-		return "cancelled"
+		return context.Canceled
 	case strings.Contains(err.Error(), "connection refused"):
-		return "connection refused"
+		return errors.New("connection refused")
 	}
-	return "network error"
+	return errors.New("network error")
 }

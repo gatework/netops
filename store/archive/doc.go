@@ -11,7 +11,10 @@
 // configuration is unchanged; otherwise the text is stored under its raw
 // digest. Versions, Latest and At answer "what changed and when"; Get
 // returns the text for diffing or restore. Prune applies a retention
-// policy and removes unreferenced objects.
+// policy and removes unreferenced objects. Publications use a shared archive
+// lock after locking one device. Prune holds the exclusive archive lock for
+// validation, retention and object collection. All indices and referenced
+// objects must pass integrity checks before retention begins.
 //
 // ObserveSession and Import preserve the exact text they receive.
 // ObserveSession commits a verified configuration and its acquisition receipt

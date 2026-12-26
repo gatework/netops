@@ -20,8 +20,8 @@ func (s *Store) MergeCommands(ctx context.Context, fresh capture.Capture) error 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !fresh.Host.IsValid() || strings.ContainsAny(fresh.Host.Zone(), `/\`) {
-		return errors.New("snapshot: invalid capture host")
+	if err := s.bind(&fresh); err != nil {
+		return err
 	}
 	if fresh.Empty() {
 		return nil
@@ -38,7 +38,7 @@ func (s *Store) MergeCommands(ctx context.Context, fresh capture.Capture) error 
 	}
 	defer lock.Close()
 
-	return mergeCommandFiles(ctx, s.dir(fresh.Host), fresh)
+	return s.mergeCommandFiles(ctx, s.dir(fresh.Host), fresh)
 }
 
 // commandDirectory also locates the surviving generation after an interrupted swap.
@@ -70,7 +70,7 @@ type commandFile struct {
 	output capture.Output
 }
 
-func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) error {
+func (s *Store) mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) error {
 	source, entries, err := commandDirectory(dir)
 	if err != nil {
 		return err
@@ -83,7 +83,11 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 		answers[o.Command] = answers[o.Command] || o.OK()
 	}
 	files := make(map[string]commandFile, len(answers))
-	old, replaced, err := selectedOutputs(ctx, source, entries, files, answers, fresh.DeviceKey)
+	rows, err := commandReceipts(ctx, source, entries, fresh.Host, readOptions{stored: true, key: s.key})
+	if err != nil {
+		return err
+	}
+	old, replaced, err := selectedOutputs(ctx, rows, files, answers, fresh)
 	if errors.Is(err, errDeviceChanged) {
 		return WriteDir(ctx, dir, fresh)
 	}
@@ -105,21 +109,21 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 		return ctx.Err()
 	}
 	return writeGeneration(ctx, dir, func(staging string) error {
-		used, err := linkUnchanged(ctx, source, staging, entries, replaced)
-		if err != nil {
+		if err := linkUnchanged(ctx, source, staging, entries, replaced); err != nil {
 			return err
 		}
-		next := len(used) + 1
+		// A previous merge can leave holes when repeated commands collapse.
+		next := 1
+		if len(rows) > 0 {
+			next = rows[len(rows)-1].Sequence + 1
+		}
 		for _, o := range updates {
 			base := files[o.Command].base
 			if base == "" {
-				for used[fmt.Sprintf("%02d", next)] {
-					next++
-				}
 				base = outputName(next, o.Command)
 				next++
 			}
-			if err := writeOutput(ctx, filepath.Join(staging, base), merged.Prompt, merged.DeviceKey, o); err != nil {
+			if err := writeOutput(ctx, filepath.Join(staging, base), merged, o); err != nil {
 				return err
 			}
 		}
@@ -127,49 +131,40 @@ func mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) e
 	})
 }
 
-// linkUnchanged preserves untouched files and reserves their numeric prefixes.
-func linkUnchanged(ctx context.Context, source, staging string, entries []os.DirEntry, replaced map[string]bool) (map[string]bool, error) {
-	used := make(map[string]bool, len(entries))
+// linkUnchanged preserves untouched files.
+func linkUnchanged(ctx context.Context, source, staging string, entries []os.DirEntry, replaced map[string]bool) error {
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		name := entry.Name()
-		prefix, _, _ := strings.Cut(name, "-")
-		used[prefix] = true
 		if !replaced[name] {
 			if err := os.Link(filepath.Join(source, name), filepath.Join(staging, name)); err != nil {
-				return nil, err
+				return err
 			}
 		}
 	}
-	return used, nil
+	return nil
 }
 
 var errDeviceChanged = errors.New("snapshot: device identity changed")
 
-func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, files map[string]commandFile, answers map[string]bool, key string) (capture.Capture, map[string]bool, error) {
-	old := capture.Capture{DeviceKey: key}
+func selectedOutputs(ctx context.Context, rows []commandReceipt, files map[string]commandFile, answers map[string]bool, fresh capture.Capture) (capture.Capture, map[string]bool, error) {
+	old := capture.Capture{Host: fresh.Host, DeviceKey: fresh.DeviceKey}
 	replaced := map[string]bool{}
-	keep := func(cmd string) bool {
-		_, selected := answers[cmd]
-		return selected
-	}
-	for _, entry := range entries {
-		base, sidecar := strings.CutSuffix(entry.Name(), ".json")
-		if !sidecar {
-			continue
-		}
-		o, meta, err := readOutput(ctx, filepath.Join(dir, entry.Name()), keep, false)
-		if meta.Command != "" && meta.DeviceKey != key {
+	for _, row := range rows {
+		if row.DeviceKey != old.DeviceKey {
 			return capture.Capture{}, nil, errDeviceChanged
 		}
-		if p := cleanPrompt(meta.PromptAfter); p != "" {
+		if p := cleanPrompt(row.PromptAfter); p != "" {
 			old.Prompt = p
 		}
-		switch {
-		case errors.Is(err, errSkipped):
+		if _, selected := answers[row.Command]; !selected {
 			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(row.path), ".json")
+		o, meta, err := readOutputBody(ctx, row.path, row.sidecarFields, false)
+		switch {
 		case err == nil:
 			old.Outputs = append(old.Outputs, o)
 		case answers[meta.Command] && (errors.Is(err, ErrCorrupt) || errors.Is(err, fs.ErrNotExist)):
@@ -180,7 +175,7 @@ func selectedOutputs(ctx context.Context, dir string, entries []os.DirEntry, fil
 		if _, exists := files[meta.Command]; !exists {
 			files[meta.Command] = commandFile{base: base, output: o}
 		}
-		replaced[entry.Name()], replaced[base+".output"], replaced[base+".txt"] = true, true, true
+		replaced[base+".json"], replaced[base+".output"], replaced[base+".txt"] = true, true, true
 	}
 	return old, replaced, nil
 }

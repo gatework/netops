@@ -14,7 +14,7 @@ netops 是 fabric、wireless 等运维工具共用的领域内核，替代已冻
 ## 不可破坏的语义
 
 - 证据不完整的规则跳过（`insufficient_evidence`），不得给出结论；健康门禁在证据不完整时判为不通过。
-- `apply`：触碰设备前持久化 planned；每条命令发送前持久化意图；一旦可能已下发，任何失败都是 `uncertain`；不重试、不重放、不自动回滚。会话关闭失败使已验证的结果变为 `uncertain`（`apply.Settle`）。
+- `apply`：触碰设备前持久化 planned；每条命令发送前持久化意图；一旦可能已下发，任何失败都是 `uncertain`；不重试、不重放、不自动回滚。会话关闭失败使已验证的结果变为 `uncertain`（`apply.Attempt.Finalize`）。
 - 变更计划不可变；执行前重新读取设备：已满足则跳过（幂等），被他人改动则拒绝（`drifted`）。执行的是审批时的脚本，不重新渲染。
 - 失败只以 `failure.Code` 记录；错误文本、日志、报告、journal 中不得出现设备原文、凭据或明文秘密。凭据只以 `secret.Secret` 传递。
 - 快照与配置版本库的写入都是原子替换，读取都校验大小与摘要。

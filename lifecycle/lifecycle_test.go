@@ -89,3 +89,11 @@ func ExampleParseVersion() {
 	fmt.Println(a.Compare(b))
 	// Output: -1
 }
+
+func TestCompliantChecksEveryStatus(t *testing.T) {
+	t.Parallel()
+	v := lifecycle.Verdict{Status: lifecycle.StatusEndOfSale, Statuses: []lifecycle.Status{lifecycle.StatusEndOfSale, lifecycle.StatusUnknown}}
+	if v.Compliant() {
+		t.Fatal("unknown version treated as compliant")
+	}
+}

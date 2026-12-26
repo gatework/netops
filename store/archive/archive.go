@@ -16,7 +16,7 @@ import (
 )
 
 // Schema is the version of the device index document.
-const Schema = 1
+const Schema = 2
 
 // MaxConfig bounds one stored configuration.
 const MaxConfig = 64 << 20
@@ -64,6 +64,11 @@ func (a *Archive) Put(ctx context.Context, e config.Backup) (config.Archived, er
 		return config.Archived{}, err
 	}
 	defer lock.Close()
+	publication, err := a.st.LockShared(ctx, archiveLock, lockWait)
+	if err != nil {
+		return config.Archived{}, err
+	}
+	defer publication.Close()
 	idx, err := a.index(ctx, e.Device)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return config.Archived{}, err
@@ -131,51 +136,18 @@ func (a *Archive) Seq(ctx context.Context, deviceID string, seq int) (config.Ver
 // Get returns the text of a version, verified against its digest.
 func (a *Archive) Get(ctx context.Context, v config.Version) (string, error) {
 	body, err := a.readObject(ctx, v.Digest)
-	return string(body), err
+	if err != nil {
+		return "", err
+	}
+	if len(body) != v.Bytes {
+		return "", errors.New("archive: object length mismatch")
+	}
+	return string(body), nil
 }
 
 // Devices returns the archived device IDs, sorted.
 func (a *Archive) Devices(ctx context.Context) ([]string, error) {
-	names, err := a.st.List("devices")
-	if err != nil {
-		return nil, err
-	}
-	var out []string
-	for _, n := range names {
-		var idx index
-		if err := a.st.ReadJSON(ctx, "devices/"+n+"/index.json", 0, &idx); err == nil && len(idx.Versions) > 0 {
-			out = append(out, idx.Device)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
-// Retention keeps the newest Keep versions of each device plus the newest
-// version of each of the last Daily days; zero fields keep nothing extra.
-// The latest version is always kept.
-type Retention struct {
-	Keep  int
-	Daily int
-}
-
-// Prune applies the retention to every device and removes objects no
-// version references. It returns the number of versions dropped.
-func (a *Archive) Prune(ctx context.Context, r Retention, now time.Time) (int, error) {
-	ids, err := a.Devices(ctx)
-	if err != nil {
-		return 0, err
-	}
-	dropped := 0
-	live := map[evidence.Digest]bool{}
-	for _, id := range ids {
-		n, err := a.pruneDevice(ctx, id, r, now, live)
-		if err != nil {
-			return dropped, err
-		}
-		dropped += n
-	}
-	return dropped, a.sweep(ctx, live)
+	return a.devices(ctx, false)
 }
 
 func indexPath(deviceID string) string { return "devices/" + store.Name(deviceID) + "/index.json" }
@@ -210,7 +182,7 @@ func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index, raw
 			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
 		}
 		if p.Normalized == e.Normalized && (rawDigest == "" || p.Digest == rawDigest) {
-			if _, err := a.readObject(ctx, p.Digest); err != nil {
+			if _, err := a.Get(ctx, p); err != nil {
 				return config.Archived{}, err
 			}
 			idx.Checked = e.At.UTC()
@@ -271,71 +243,6 @@ func (a *Archive) readObject(ctx context.Context, digest evidence.Digest) ([]byt
 	return body, nil
 }
 
-func (a *Archive) pruneDevice(ctx context.Context, id string, r Retention, now time.Time, live map[evidence.Digest]bool) (int, error) {
-	lock, err := a.st.Lock(ctx, "archive/"+id, lockWait)
-	if err != nil {
-		return 0, err
-	}
-	defer lock.Close()
-	idx, err := a.index(ctx, id)
-	if err != nil {
-		return 0, err
-	}
-	keep := map[int]bool{}
-	n := len(idx.Versions)
-	for i := max(0, n-max(r.Keep, 1)); i < n; i++ {
-		keep[i] = true
-	}
-	days := map[string]bool{}
-	for i := n - 1; i >= 0; i-- {
-		v := idx.Versions[i]
-		day := v.At.Format(time.DateOnly)
-		if r.Daily > 0 && now.Sub(v.At) <= time.Duration(r.Daily)*24*time.Hour && !days[day] {
-			days[day] = true
-			keep[i] = true
-		}
-	}
-	kept := make([]config.Version, 0, len(keep))
-	for i, v := range idx.Versions {
-		if keep[i] {
-			kept = append(kept, v)
-			live[v.Digest] = true
-		}
-	}
-	dropped := n - len(kept)
-	if dropped > 0 {
-		idx.Versions = kept
-		if err := a.writeIndex(ctx, idx); err != nil {
-			return 0, err
-		}
-	}
-	return dropped, nil
-}
-
-func (a *Archive) sweep(ctx context.Context, live map[evidence.Digest]bool) error {
-	shards, err := a.st.List("objects")
-	if err != nil {
-		return err
-	}
-	for _, shard := range shards {
-		objs, err := a.st.List("objects/" + shard)
-		if err != nil {
-			return err
-		}
-		for _, o := range objs {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			if !live[evidence.Digest(o)] {
-				if err := a.st.Remove("objects/" + shard + "/" + o); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func (a *Archive) index(ctx context.Context, deviceID string) (index, error) {
 	var idx index
 	err := a.st.ReadJSON(ctx, indexPath(deviceID), 0, &idx)
@@ -345,7 +252,7 @@ func (a *Archive) index(ctx context.Context, deviceID string) (index, error) {
 	if err != nil {
 		return index{}, err
 	}
-	if idx.Schema != Schema || idx.Device != deviceID {
+	if idx.Device != deviceID || !idx.valid() {
 		return index{}, fmt.Errorf("archive: index of %s is invalid", deviceID)
 	}
 	return idx, nil
@@ -353,6 +260,9 @@ func (a *Archive) index(ctx context.Context, deviceID string) (index, error) {
 
 func (a *Archive) writeIndex(ctx context.Context, idx index) error {
 	idx.Schema = Schema
+	if !idx.valid() {
+		return errors.New("archive: invalid index")
+	}
 	_, err := a.st.WriteJSON(ctx, indexPath(idx.Device), idx)
 	return err
 }

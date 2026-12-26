@@ -60,7 +60,8 @@ func utc(t time.Time) string {
 	if t.IsZero() {
 		return ""
 	}
-	return t.UTC().Format(time.RFC3339Nano)
+	// Fixed-width UTC makes SQLite binary ordering precise to one nanosecond.
+	return t.UTC().Format("2006-01-02T15:04:05.000000000Z")
 }
 
 // ObservationID is stable for an output's zero-based position within this device's run.
@@ -208,8 +209,7 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 }
 
 func saveDevice(ctx context.Context, tx *sql.Tx, key string, d device.Device, at time.Time) error {
-	// Fixed-width UTC sorts events accurately even within a millisecond.
-	stamp := at.UTC().Format("2006-01-02T15:04:05.000000000Z")
+	stamp := utc(at)
 	labels := map[string]string{}
 	for name, v := range d.Labels {
 		if !sensitiveLabel.MatchString(name) {

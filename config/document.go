@@ -27,12 +27,12 @@ func Parse(ctx context.Context, text string, d Dialect, limits parse.Limits) (*D
 	if err != nil {
 		return nil, err
 	}
-	doc := &Document{dialect: d, content: content, raw: content.Digest()}
+	doc := &Document{dialect: d.clone(), content: content, raw: content.Digest()}
 	if len(clean) != len(text) {
 		doc.raw = evidence.DigestString(text)
 	}
 	doc.root = parse.Tree(content.All(), parse.TreeOptions{
-		Reset: func(l parse.Line) bool { return d.separator(l.Text) },
+		Reset: func(l parse.Line) bool { return doc.dialect.separator(l.Text) },
 		Skip:  doc.skip,
 	})
 	for n := range doc.root.Walk() {
@@ -43,7 +43,7 @@ func Parse(ctx context.Context, text string, d Dialect, limits parse.Limits) (*D
 }
 
 // Dialect returns the dialect the document was parsed with.
-func (doc *Document) Dialect() Dialect { return doc.dialect }
+func (doc *Document) Dialect() Dialect { return doc.dialect.clone() }
 
 // Content returns the indexed original text.
 func (doc *Document) Content() *parse.Content { return doc.content }

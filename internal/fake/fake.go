@@ -233,7 +233,16 @@ func (s *Session) Rollback(_ context.Context, name string) error {
 	return nil
 }
 
-// Prompt is the fake device prompt.
+// ConfigCapture reads the synthetic running configuration.
+func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
+	raw, err := s.Collect(ctx, []string{ShowConfig})
+	body, _ := s.body(ShowConfig)
+	if body == "" && err == nil {
+		err = failure.New(failure.CodeUnsupported, "empty fake configuration")
+	}
+	return body, raw, err
+}
+
 func (s *Session) prompt() string { return s.dev.Name + "#" }
 
 func (s *Session) body(cmd string) (string, bool) {

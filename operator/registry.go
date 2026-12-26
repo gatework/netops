@@ -57,6 +57,7 @@ func NewRegistry(ops []Operation) (*Registry, error) {
 			return nil, fmt.Errorf("%s output: %w", op.ID, err)
 		}
 		r.byID[op.ID], r.input[op.ID], r.output[op.ID] = i, in, out
+		r.ops[i] = cloneDescriptor(op)
 	}
 	return r, nil
 }
@@ -91,16 +92,27 @@ func (cache schemaCache) resolve(fields map[string]any) (*jsonschema.Resolved, e
 	return resolved, err
 }
 
-// Operations returns this entry point's descriptors in registration order.
-func (r *Registry) Operations() []Operation { return slices.Clone(r.ops) }
+// Operations returns independent descriptors in registration order.
+func (r *Registry) Operations() []Operation {
+	ops := slices.Clone(r.ops)
+	for i, op := range ops {
+		ops[i] = cloneDescriptor(op)
+	}
+	return ops
+}
 
 // Lookup returns a descriptor by its exact public operation ID.
 func (r *Registry) Lookup(id string) (Operation, bool) {
-	i, ok := r.byID[id]
-	if !ok {
-		return Operation{}, false
-	}
-	return r.ops[i], true
+	op, ok := r.lookup(id)
+	return cloneDescriptor(op), ok
+}
+
+func cloneDescriptor(op Operation) Operation {
+	op.Route = slices.Clone(op.Route)
+	op.Aliases = slices.Clone(op.Aliases)
+	op.InputSchema = cloneJSONObject(op.InputSchema)
+	op.OutputSchema = cloneJSONObject(op.OutputSchema)
+	return op
 }
 
 // These errors identify the failed stage without disclosing provider data.
@@ -117,7 +129,7 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	op, ok := r.Lookup(id)
+	op, ok := r.lookup(id)
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -156,6 +168,16 @@ func (r *Registry) ValidateResult(id string, doc map[string]any) error {
 		return ErrResult
 	}
 	return nil
+}
+
+// Internal callers only read descriptors. Execution and validation need
+// neither a copy of the wire contracts nor a copy of provider state.
+func (r *Registry) lookup(id string) (Operation, bool) {
+	i, ok := r.byID[id]
+	if !ok {
+		return Operation{}, false
+	}
+	return r.ops[i], true
 }
 
 func wireValid(schema *jsonschema.Resolved, value map[string]any) bool {

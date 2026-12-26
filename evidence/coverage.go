@@ -32,6 +32,9 @@ func Cover(observations ...interface{ Coverage() (Dimension, Status) }) Coverage
 	c := Coverage{m: make(map[Dimension]Status, len(observations))}
 	for _, o := range observations {
 		d, s := o.Coverage()
+		if !d.Valid() || !s.Valid() {
+			s = StatusFailed
+		}
 		c.m[d] = s
 	}
 	return c
@@ -48,7 +51,7 @@ func (c Coverage) With(dim Dimension, status Status) Coverage {
 	if m == nil {
 		m = map[Dimension]Status{}
 	}
-	if !status.Valid() {
+	if !dim.Valid() || !status.Valid() {
 		status = StatusFailed
 	}
 	m[dim] = status

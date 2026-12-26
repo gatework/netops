@@ -52,3 +52,35 @@ func TestBoundParametersAndEffect(t *testing.T) {
 		})
 	}
 }
+
+func TestRebindingRevokesAccessAndExecution(t *testing.T) {
+	t.Parallel()
+	original := []operator.Operation{{ID: "tool.change.apply", Effect: "operator_cli"}}
+	run := func(context.Context, []string, io.Writer, io.Writer) int { return 1 }
+	bound := operator.DeclareAccess(original, []operator.AccessGroup{{Effect: "operator_cli", Names: "change.apply", Permission: "write", Scope: "devices"}})
+	bound = operator.BindManagedChange(bound, "tool", "lab", run)
+	cleared := operator.BindManagedChange(operator.DeclareAccess(bound, nil), "tool", "", nil)
+	for _, ops := range [][]operator.Operation{original, cleared} {
+		if p, s := ops[0].ManagedAccess(); p != "" || s != "" {
+			t.Fatal("access retained")
+		}
+		if a, b := ops[0].ManagedChange(); a != nil || b != nil {
+			t.Fatal("retained managed runner")
+		}
+	}
+	if a, b := bound[0].ManagedChange(); a == nil || b == nil {
+		t.Fatal("changed original binding")
+	}
+}
+
+func TestMissingResultIsAnExecutionError(t *testing.T) {
+	t.Parallel()
+	for _, fn := range []operator.Runner{nil, func(context.Context, []string, io.Writer, io.Writer) int { return 1 }} {
+		root := &cobra.Command{Use: "tool"}
+		root.AddCommand(&cobra.Command{Use: "list", Run: func(*cobra.Command, []string) {}})
+		op := operator.Catalog(root, fn, []operator.Route{{Path: "list", Effect: "read"}})[0]
+		if _, err := op.Invoke(t.Context(), nil); err == nil {
+			t.Error("accepted missing output")
+		}
+	}
+}

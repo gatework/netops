@@ -215,7 +215,8 @@ func (p Policy) EvaluateAll(devices []device.Device, now time.Time) []Verdict {
 // Compliant reports whether the verdict needs no action. End of sale alone
 // is informational.
 func (v Verdict) Compliant() bool {
-	return v.Status == StatusCompliant || v.Status == StatusEndOfSale || v.Status == StatusUnmanaged
+	ok := func(s Status) bool { return s == StatusCompliant || s == StatusEndOfSale || s == StatusUnmanaged }
+	return ok(v.Status) && !slices.ContainsFunc(v.Statuses, func(s Status) bool { return !ok(s) })
 }
 
 // Finding converts the verdict to a finding of rule "lifecycle.<status>".

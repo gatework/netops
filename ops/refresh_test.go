@@ -310,7 +310,7 @@ func TestAutoReturnsVerifiedFallbackAndActualAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save(t.Context(), capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{
+	if err := store.Save(t.Context(), capture.Capture{Host: d.Mgmt, DeviceKey: cache.DeviceKey(d, ""), Outputs: []capture.Output{
 		{Command: "show absent", Raw: "historical", RecordedAt: old},
 		{Command: "show others", Raw: "irrelevant", RecordedAt: old},
 	}}); err != nil {
@@ -519,8 +519,8 @@ func TestRefreshRequiresKnownInventoryIdentity(t *testing.T) {
 	req.Devices = ds[:1]
 	req.Policy.Mode = cache.ModeOffline
 	old, err := ops.Refresh(t.Context(), req)
-	if err != nil || len(old.Captures) != 1 || old.Captures[0].Outputs[0].Raw != "legacy" {
-		t.Fatalf("offline legacy: %+v, %v", old, err)
+	if err != nil || len(old.Captures) != 0 {
+		t.Fatalf("unbound evidence used offline: %+v, %v", old, err)
 	}
 	req.Policy.Mode = cache.ModeAuto
 	targets := []device.Device{ds[0], ds[1], ds[1].Clone(), ds[1].Clone()}
@@ -547,5 +547,99 @@ func TestRefreshRequiresKnownInventoryIdentity(t *testing.T) {
 	result, err := ops.Refresh(t.Context(), req)
 	if err != nil || len(result.Captures) != 0 || len(result.Receipts) != 1 || result.Receipts[0].Failure != failure.CodeDrifted {
 		t.Fatalf("mismatched offline capture: %+v, %v", result, err)
+	}
+}
+
+func TestRefreshObserversCannotRewriteEvidence(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := devices(1)[0]
+	d.Labels = map[string]string{"view": "inside"}
+	dial := attributedSession{capture.Capture{Outputs: []capture.Output{{
+		Command: "show clients", Raw: "original", RecordedAt: t0, RecordedPrompts: &capture.Prompts{Before: "before", After: "after"},
+	}}}}
+	req := ops.RefreshRequest{
+		Devices: []device.Device{d}, Dimensions: []evidence.Dimension{"clients"}, Probes: probes,
+		Snapshots: st, Dialer: dial, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour},
+		Now: func() time.Time { return t0 },
+		OnCapture: func(_ context.Context, _ device.Device, c capture.Capture) error {
+			c.Outputs[0].RecordedPrompts.Before = "changed during collection"
+			return nil
+		},
+	}
+	live, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(live.Captures) != 1 {
+		t.Fatalf("collect: %v", err)
+	}
+	if live.Captures[0].Outputs[0].RecordedPrompts.Before != "before" {
+		t.Error("capture callback rewrote source prompts")
+	}
+	req.Dialer = nil
+	req.Eligible = func(_ context.Context, who device.Device, c capture.Capture) (map[evidence.Dimension]bool, error) {
+		who.Labels["view"] = "outside"
+		c.Outputs[0].Raw = "changed"
+		c.Outputs[0].RecordedPrompts.After = "changed"
+		return map[evidence.Dimension]bool{"clients": true}, nil
+	}
+	got, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(got.Captures) != 1 || len(got.Receipts) != 1 {
+		t.Fatalf("reuse: %v", err)
+	}
+	o := got.Captures[0].Outputs[0]
+	if o.Raw != "original" || o.RecordedPrompts.Before != "before" || o.RecordedPrompts.After != "after" ||
+		d.Labels["view"] != "inside" || got.Receipts[0].DeviceKey() != got.Captures[0].DeviceKey {
+		t.Error("eligibility callback rewrote stored evidence or its view")
+	}
+}
+
+func TestLiveValidatesEveryCommandTime(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dial := attributedSession{capture.Capture{Outputs: []capture.Output{
+		{Command: "one", Raw: "first", RecordedAt: t0},
+		{Command: "two", Raw: "second", RecordedAt: t0.Add(time.Hour)},
+	}}}
+	got, err := ops.Refresh(t.Context(), ops.RefreshRequest{
+		Devices: devices(1), Dimensions: []evidence.Dimension{"both"}, Probes: ops.CommandSet{"both": {"one", "two"}},
+		Snapshots: st, Dialer: dial, Policy: cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Minute},
+		Now: func() time.Time { return t0 },
+	})
+	if err != nil || len(got.Freshness) != 1 {
+		t.Fatalf("live: %v", err)
+	}
+	if f := got.Freshness[0]; !f.Oldest.IsZero() || !slices.Equal(f.Stale, []evidence.Dimension{"both"}) {
+		t.Fatalf("a valid first timestamp hid a future second answer: %+v", f)
+	}
+}
+
+type brokenSnapshotRead struct{ ops.Snapshots }
+
+func (brokenSnapshotRead) Load(context.Context, netip.Addr) (capture.Capture, bool, error) {
+	return capture.Capture{}, false, snapshot.ErrCorrupt
+}
+
+func TestAutoPreservesReadErrorWhenCollectionSkipped(t *testing.T) {
+	t.Parallel()
+	st, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ops.RefreshRequest{
+		Devices: devices(1), Dimensions: []evidence.Dimension{"clients"}, Probes: probes,
+		Snapshots: brokenSnapshotRead{st}, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour},
+	}
+	got, err := ops.Refresh(t.Context(), req)
+	if err != nil || len(got.Freshness) != 1 {
+		t.Fatalf("refresh: %v", err)
+	}
+	f := got.Freshness[0]
+	if f.Skipped != cache.SkipNoCredentials || f.Failure != failure.CodeStorage || f.Receipt.StorageFailure != failure.CodeStorage || len(got.Captures) != 0 {
+		t.Error("missing credentials obscured snapshot corruption")
 	}
 }

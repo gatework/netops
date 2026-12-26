@@ -31,7 +31,9 @@ func (n Notify) emit(ctx context.Context, kind event.Kind, sev assess.Severity, 
 		Subject: "device:" + d.Label(), Summary: summary, Fields: fields,
 	})
 	if err == nil {
-		err = n.Publisher.Publish(context.WithoutCancel(ctx), e)
+		delivery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		err = n.Publisher.Publish(delivery, e)
 	}
 	if err != nil && n.OnError != nil {
 		n.OnError(err)

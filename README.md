@@ -4,6 +4,8 @@
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。
 
+v1 沿用模块路径 `github.com/gatework/netops`。升级前请阅读[切换与恢复手册](docs/v1.md)和[包边界决策](docs/adr/0003-v1-boundaries.md)。
+
 开发网络运维命令行工具时，请遵循[运维 CLI 契约](docs/cli-contract.md)。
 
 ## 包
@@ -15,45 +17,55 @@
 | 设备清单 | `device` `inventory` | 统一设备身份、去重校验的清单、选择器语法；静态 YAML 与 Netdisco 来源 |
 | 配置解析 | `parse` `config` | 行索引、未解析行记账、字段/定宽表/缩进树；配置方言、规范化与摘要、秘密遮蔽 |
 | 批量采集 | `capture` `batch` `store/snapshot` | 原始回显模型；有界并发与完整账目；快照目录 |
-| 拓扑与描述 | `neighbor` `iface` `describe` | LLDP/CDP 邻居解析；接口名规范化；描述审计与可回滚变更 |
-| 设备事实 | `facts` | 型号、序列号、版本、运行时间解析（7 个平台），与清单记录比对 |
+| 拓扑与描述 | `neighbor` `iface` `describe` | 邻居模型、接口名规则与描述审计，模板和命令由消费方注入 |
+| 设备事实 | `facts` | 通用解析与清单比对，平台规程由 `net-connector/profiles` 提供 |
 | 缓存管理 | `cache` `ops.Read` `ops.Refresh` | 按维度 TTL、按需联机、离线回放、失败退避与逐命令取数回执 |
 | 差异比对 | `diff` `drift` | 有界行级 diff 与统一格式、配置块结构 diff；语义偏差与共识 |
 | 配置管理 | `store/archive` `baseline` `ops.Backup` `ops.Compare` `ops.Compliance` | 内容寻址版本库；分层基线与文本合规 |
 | 巡检 | `assess` `health` | 规则引擎与类型化参数；健康快照、门禁与评级 |
 | 变更管理 | `change` `governance` `rollout` `store/journal` | 不可变计划与防篡改信封；窗口、封网、审批；分波与反亲和；审计 |
-| 批量下发 | `apply` `ops.Deploy` `ops.Rollback` | 单设备执行状态机；治理→分波→单会话（健康、检查点、执行、门禁、回滚、保存） |
+| 批量下发 | `apply` `ops.Deploy` `ops.Rollback` | 分波、现场复核、门禁、保存。恢复操作独立审批与执行 |
 | 工具装配 | `credential` `bootstrap` `term` | 凭据提供者；配置发现与 .env；退出码、表格、确认、JSON、中文文案 |
 | 事件与告警 | `event` `notify` | 运维事件模型（内容派生 ID、过滤路由）；JSONL 文件、HMAC 签名 Webhook、终端投递 |
 | 作业调度 | `job` `store/runs` | `@every`/`@daily`/5 段 cron（显式时区）；不重叠、不补跑；运行历史 |
 | 设备租约 | `lease` `store/lease` | 跨工具、跨进程的设备变更互斥；TTL 过期接管；冲突报告持有者 |
 | 软件生命周期 | `lifecycle` | 多厂商版本比较；目标/最低/禁用版本与 EOS/EOL 策略；转为发现 |
 | 权限 | `authz` | 角色、权限、按设备选择器的作用域；拒绝时给出原因 |
-| 报表 | `report` | 统一文档模型；文本、Markdown、CSV（防公式注入）、JSON |
+| 报表 | `report` `report/render` | 文档模型与文本、Markdown、CSV、JSON 输出 |
+| 会话录像 | `store/recording` | 持久化连接器已脱敏的会话流，须显式启用 |
 | 带外变更检测 | `ops.CheckSync` | 运行配置与版本库最新版本比较（只读），不一致时发布事件 |
 
 `ops.Read` 按设备分组交付查询所需的回显。`RefreshRequest.Probes` 声明允许向设备发送的命令。工具还可用 `ReadProbes` 声明能从本地缓存解析的完整命令集合。例如，软件资产查询可以复用已有的版本回显，即使当前采集策略关闭了版本探针。
 
 平台能力（事件、调度、租约、生命周期、权限、报表）的设计与商用产品对照见 [docs/design-platform.md](docs/design-platform.md)。
 
-## 最小用法
+## 规划与执行
+
+组合根显式登记意图类型。下例中 `Model` 和 `Intent` 来自消费方，`fingerprint` 计算模型指纹。
 
 ```go
-plan, err := change.NewPlan(meta, dev, running, myChange, fingerprint)
-rep, err := ops.Deploy(ctx, ops.DeployRequest[Model]{
-	Plans: []*change.Plan[Model]{plan}, Dialer: dialer.Port(), Read: readModel,
-	Journal: func(p *change.Plan[Model]) apply.Journal { return j.Execution(p.Meta().ID, p.Target().ID) },
-	Strategy: rollout.Strategy{Canary: 1}, Mode: apply.ModeExecute, Save: true,
-})
+codec, err := change.NewCodec(fingerprint, change.DecodeAs[Model, *Intent]("site.update"))
+if err != nil {
+	return err
+}
+plan, err := codec.NewPlan(meta, dev, running, intent)
+if err != nil {
+	return err
+}
+envelope, err := plan.Envelope()
+if err != nil {
+	return err
+}
+return journal.SavePlan(ctx, envelope, actor)
 ```
 
-每个公开包都有可运行的 `Example*` 测试。
+审批绑定 `ops.ChangeSet(plans)`。执行时用 `codec.Decode` 读取已审阅信封，将授权、治理、租约、执行日志和设备端口传入 `ops.Deploy`。结果不确定时停止写入，按[恢复流程](docs/v1.md#故障处置)核对现场。可运行示例见 [change 测试](change/change_test.go)。
 
 ## 测试
 
-- `make check`：格式、vet、lint、架构、`go test -race`、漏洞扫描。单元测试不连网、不连设备；工作流测试使用 `internal/fake` 的内存设备。
-- `make fuzz`：解析器、方言、diff、选择器、计划信封与策略解码的模糊测试。
-- 真实设备验证在消费模块中显式启用（如 `wireless` 的 `make corpus`）。
+- `make check` 执行格式、依赖、静态检查、架构约束、随机顺序竞态测试与漏洞扫描。
+- `make fuzz` 覆盖区间集合、解析器、方言、差异、选择器、计划、策略和调度。
+- `make check-consumers` 在临时工作区联测并列仓库。详见[验证方式](docs/v1.md#验证方式)。
 
 ## 文档
 
@@ -82,6 +94,6 @@ devices:
   - {id: ac1, mgmt: 192.0.2.12, platform: h3c_wireless, site: lab}
 ```
 
-支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
+支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/v1/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
 
-例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。`wireless cache import DIR --environment lab --offline --dry-run` 可以在写入前查看旧快照的导入范围。
+例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。v1 首次使用需要重新采集，旧版私有数据只用旧版工具查看。

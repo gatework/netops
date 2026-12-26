@@ -28,7 +28,7 @@ func LoadMember(ctx context.Context, path, id, key string) (Member, error) {
 // CurrentMembers reads the most recent acquisition of each selected device in
 // a module in one stable generation. An empty selection includes all known
 // identities. A failed latest observation retains its failure instead of silently
-// returning an older success.
+// returning an older success. Equal times select the greatest collection ID.
 func CurrentMembers(ctx context.Context, path, module string, targets []device.Device) ([]Member, error) {
 	keys := make(map[string]bool, len(targets))
 	for _, d := range targets {
@@ -57,7 +57,7 @@ func CurrentMembers(ctx context.Context, path, module string, targets []device.D
 
 func currentMemberRefs(ctx context.Context, db *sql.DB, module string, keys map[string]bool) ([][2]string, error) {
 	rows, err := db.QueryContext(ctx, `WITH ranked AS (
-		  SELECT collection_id,device_key,row_number() OVER(PARTITION BY device_key ORDER BY julianday(coalesce(nullif(finished_at,''),started_at)) DESC,finished_at DESC,collection_id DESC) AS rn
+		  SELECT collection_id,device_key,row_number() OVER(PARTITION BY device_key ORDER BY coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC) AS rn
 		  FROM members JOIN collections USING(collection_id) WHERE module=?
 		) SELECT collection_id,device_key FROM ranked WHERE rn=1 ORDER BY device_key`, module)
 	if err != nil {

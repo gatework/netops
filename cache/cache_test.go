@@ -67,3 +67,15 @@ func ExampleGroups() {
 	// [aps clients] 1
 	// [clients] 2
 }
+
+func TestFutureAttemptCannotBlockRefresh(t *testing.T) {
+	t.Parallel()
+	p := policy(cache.ModeAuto)
+	entry := cache.Entry{CanConnect: true, Status: cache.Status{}.Attempted(now.Add(time.Hour), errors.New("clock skew"))}
+	for _, backoff := range []time.Duration{0, time.Minute} {
+		p.Backoff = backoff
+		if d := p.Decide(now, entry, []evidence.Dimension{"clients"}); !d.Fetch {
+			t.Errorf("future status suppressed a fetch with backoff %s", backoff)
+		}
+	}
+}

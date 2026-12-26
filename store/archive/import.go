@@ -43,6 +43,11 @@ func Import(ctx context.Context, root string, e config.Backup, preview bool) (bo
 			return false, err
 		}
 		defer lock.Close()
+		publication, err := a.st.LockShared(ctx, archiveLock, lockWait)
+		if err != nil {
+			return false, err
+		}
+		defer publication.Close()
 	}
 	idx, err := a.index(ctx, e.Device)
 	if err != nil && !errors.Is(err, ErrNotFound) {
@@ -56,7 +61,7 @@ func Import(ctx context.Context, root string, e config.Backup, preview bool) (bo
 			if idx.Versions[n-1].Digest != e.Normalized {
 				return false, fmt.Errorf("archive: conflicting configuration at %s", e.At)
 			}
-			_, err := a.readObject(ctx, e.Normalized)
+			_, err := a.Get(ctx, idx.Versions[n-1])
 			return false, err
 		}
 	}

@@ -97,12 +97,14 @@ func ReviewChange(ctx context.Context, reference string, targets []device.Device
 // path on the environment-bound HTTP catalog. Unconfigured environments
 // have no authority to deploy.
 func BindManagedChange(ops []Operation, module, environment string, run Runner, additionalActions ...string) []Operation {
-	if environment == "" || run == nil {
-		return ops
-	}
+	ops = slices.Clone(ops)
 	r := boundRunner{environment, run}
 	for i := range ops {
 		if ops[i].ID == module+".change.apply" && ops[i].Effect == "operator_cli" {
+			ops[i].managed = nil
+			if strings.TrimSpace(environment) == "" || run == nil {
+				continue
+			}
 			ops[i].managed = &managedChange{review: r.review, execute: r.execute, rollback: slices.Contains(additionalActions, "rollback")}
 		}
 	}

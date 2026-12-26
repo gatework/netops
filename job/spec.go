@@ -88,7 +88,7 @@ func field(expr string, lo, hi int) (uint64, error) {
 		step := 1
 		if hasStep {
 			n, err := strconv.Atoi(stepText)
-			if err != nil || n < 1 {
+			if err != nil || n < 1 || n > hi-lo+1 {
 				return 0, fmt.Errorf("bad step %q", stepText)
 			}
 			step = n
@@ -135,17 +135,22 @@ func (s Spec) Next(after time.Time) time.Time {
 	t := after.In(s.loc).Truncate(time.Minute).Add(time.Minute)
 	limit := t.AddDate(5, 0, 0)
 	for t.Before(limit) {
+		prev := t
 		switch {
 		case c.month&(1<<int(t.Month())) == 0:
 			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, s.loc)
 		case !c.dayMatch(t):
 			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, s.loc)
 		case c.hour&(1<<t.Hour()) == 0:
-			t = time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+1, 0, 0, 0, s.loc)
+			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
 		case c.minute&(1<<t.Minute()) == 0:
 			t = t.Add(time.Minute)
 		default:
 			return t
+		}
+		// A skipped local midnight can normalize back into the previous day.
+		if !t.After(prev) {
+			t = prev.Add(time.Minute)
 		}
 	}
 	return time.Time{}

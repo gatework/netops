@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -166,10 +167,13 @@ func (s *Store) ReadJSON(ctx context.Context, rel string, limit int64, v any) er
 	if err != nil {
 		return err
 	}
-	dec := json.NewDecoder(strings.NewReader(string(body)))
+	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return fmt.Errorf("store: decode %s: %w", rel, err)
+	}
+	if err := dec.Decode(new(json.RawMessage)); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("store: decode %s: trailing data", rel)
 	}
 	return nil
 }
@@ -215,6 +219,15 @@ func (s *Store) Remove(rel string) error {
 // Lock acquires the cross-process lock of key, waiting up to timeout. The
 // lock files live in ".locks".
 func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (io.Closer, error) {
+	return s.lock(ctx, key, timeout, disk.Lock)
+}
+
+// LockShared coordinates readers with an exclusive Lock on the same key.
+func (s *Store) LockShared(ctx context.Context, key string, timeout time.Duration) (io.Closer, error) {
+	return s.lock(ctx, key, timeout, disk.LockShared)
+}
+
+func (s *Store) lock(ctx context.Context, key string, timeout time.Duration, acquire func(context.Context, string, time.Duration) (io.Closer, error)) (io.Closer, error) {
 	path, err := s.Path(".locks/" + Name(key) + ".lock")
 	if err != nil {
 		return nil, err
@@ -222,7 +235,7 @@ func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (io
 	if err := disk.PrepareDir(filepath.Dir(path)); err != nil {
 		return nil, fmt.Errorf("store: prepare locks: %w", err)
 	}
-	l, err := disk.Lock(ctx, path, timeout)
+	l, err := acquire(ctx, path, timeout)
 	if err != nil {
 		return nil, fmt.Errorf("store: lock %s: %w", key, err)
 	}

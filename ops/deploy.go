@@ -2,10 +2,11 @@ package ops
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/gatework/netops/apply"
@@ -29,6 +30,15 @@ type Governance struct {
 	Request governance.Request // Plan is filled with the change-set digest
 }
 
+func (g Governance) clone() Governance {
+	g.Request.Approvals = slices.Clone(g.Request.Approvals)
+	g.Policy.Approvals = maps.Clone(g.Policy.Approvals)
+	g.Policy.MaxDevices = maps.Clone(g.Policy.MaxDevices)
+	g.Policy.Windows = slices.Clone(g.Policy.Windows)
+	g.Policy.Freezes = slices.Clone(g.Policy.Freezes)
+	return g
+}
+
 // DeployRequest executes plans across a fleet.
 type DeployRequest[C any] struct {
 	Plans  []*change.Plan[C]
@@ -41,7 +51,7 @@ type DeployRequest[C any] struct {
 	// change in the same session; Policy gates on it.
 	Health       func(ctx context.Context, s Session, d device.Device) (health.Snapshot, error)
 	HealthPolicy health.Policy
-	// Governance, when set, must allow the change set before anything runs.
+	// Governance, when set, must allow the change set before each wave.
 	Governance *Governance
 	Strategy   rollout.Strategy
 	// Waves, when set, is a reviewed schedule used instead of scheduling
@@ -49,13 +59,10 @@ type DeployRequest[C any] struct {
 	// plan's device exactly once.
 	Waves []rollout.Wave
 	Mode  apply.Mode
-	// Checkpoint takes a platform checkpoint before writing, when the
-	// platform supports it, so a failed health gate can restore it.
+	// Checkpoint takes a platform checkpoint after live preflight.
+	// A restoration is a separate, independently approved operation.
 	Checkpoint bool
-	// Rollback undoes a verified change whose health gate failed: through
-	// the checkpoint when one was taken, otherwise through the plan's
-	// inverse.
-	Rollback bool
+	rollback   *RollbackPlan[C]
 	// Save persists the configuration after a verified, healthy change.
 	Save   bool
 	Redact secret.Redactor
@@ -68,8 +75,7 @@ type DeployRequest[C any] struct {
 	// and releases them after the wave, so other tools cannot change them
 	// meanwhile. A conflict fails the wave's devices with session_busy.
 	Leases *lease.Manager
-	// Holder identifies this deployment in leases; Purpose defaults to the
-	// change-set digest.
+	// Holder names the caller. Every invocation adds its own nonce to Purpose.
 	Holder lease.Holder
 	// LeaseTTL bounds a lease if the process dies; zero means one hour.
 	LeaseTTL time.Duration
@@ -81,6 +87,7 @@ type DeployRequest[C any] struct {
 
 // Outcome is the result of one device.
 type Outcome struct {
+	err        error
 	Device     device.Device    `json:"device"`
 	Plan       string           `json:"plan"`
 	Record     apply.Record     `json:"record"`
@@ -96,7 +103,7 @@ type Outcome struct {
 // Succeeded reports whether the device ended healthy in the intended
 // state (or, in a dry run, ready).
 func (o Outcome) Succeeded() bool {
-	return !o.Record.Unconfirmed && o.Record.Status.Success() && !o.RolledBack && len(o.Codes) == 0 && (o.Health == nil || o.Health.Pass)
+	return !o.Record.Unconfirmed && o.Record.Status.Success() && len(o.Codes) == 0 && (o.Health == nil || o.Health.Pass)
 }
 
 // WaveReport is the outcomes of one wave.
@@ -124,7 +131,7 @@ func (r DeployReport) Succeeded() bool {
 		return false
 	}
 	for _, w := range r.Waves {
-		if slices.ContainsFunc(w.Outcomes, func(o Outcome) bool { return !o.Succeeded() }) {
+		if len(w.Outcomes) == 0 || len(w.Outcomes) != len(w.Wave.Devices) || slices.ContainsFunc(w.Outcomes, func(o Outcome) bool { return !o.Succeeded() }) {
 			return false
 		}
 	}
@@ -141,33 +148,36 @@ var ErrUnauthorized = errors.New("ops: change not authorized")
 // ChangeSet returns the digest identifying a set of plans, the subject of
 // approvals: the digest of the sorted plan digests.
 func ChangeSet[C any](plans []*change.Plan[C]) (evidence.Digest, error) {
-	digests := make([]string, len(plans))
+	digests := make([]evidence.Digest, len(plans))
 	for i, p := range plans {
+		if p == nil {
+			return "", apply.ErrProtocol
+		}
 		d, err := p.Digest()
 		if err != nil {
 			return "", err
 		}
-		digests[i] = string(d)
+		digests[i] = d
 	}
-	return evidence.NewHasher("netops/change-set/v1").Set("plans", digests).Sum(), nil
+	return change.SetDigest(digests)
 }
 
 // Deploy checks governance, schedules the plans into waves and executes
 // each wave, stopping by the strategy's failure budget. Each device is
 // handled in a single session: health before, checkpoint, apply, health
-// after and gate, rollback or save.
+// after and gate, then optional save. A failed gate always stops the rollout.
 func Deploy[C any](ctx context.Context, r DeployRequest[C]) (DeployReport, error) {
-	if r.Mode != apply.ModeExecute && r.Mode != apply.ModeDryRun {
-		return DeployReport{}, fmt.Errorf("%w: deployment mode %q", apply.ErrProtocol, r.Mode)
+	if err := r.validate(); err != nil {
+		return DeployReport{}, err
 	}
-	if len(r.Plans) == 0 || r.Dialer == nil || r.Read == nil || r.Journal == nil {
-		return DeployReport{}, fmt.Errorf("ops: deploy: missing dependency")
-	}
-	byID := map[string]*change.Plan[C]{}
+	// A callback may retain and mutate its own request. Keep the approved
+	// plans and reviewed device order independent of those slices.
+	r.freeze()
+	byID := make(map[string]*change.Plan[C], len(r.Plans))
 	targets := make([]device.Device, 0, len(r.Plans))
 	for _, p := range r.Plans {
-		if p == nil {
-			return DeployReport{}, fmt.Errorf("%w: nil plan", apply.ErrProtocol)
+		if p == nil || p.Inverted() {
+			return DeployReport{}, fmt.Errorf("%w: nil or inverse plan", apply.ErrProtocol)
 		}
 		t := p.Target()
 		if byID[t.ID] != nil {
@@ -183,65 +193,151 @@ func Deploy[C any](ctx context.Context, r DeployRequest[C]) (DeployReport, error
 	rep := DeployReport{ChangeSet: set}
 	if r.Authorize != nil {
 		for _, t := range targets {
-			if err := r.Authorize(t); err != nil {
-				rep.Denied = append(rep.Denied, err.Error())
+			if err := r.Authorize(t.Clone()); err != nil {
+				rep.Denied = append(rep.Denied, t.ID)
 			}
 		}
 		if len(rep.Denied) > 0 {
 			return rep, ErrUnauthorized
 		}
 	}
-	if r.Holder.Purpose == "" {
-		r.Holder.Purpose = set.Short()
-	}
 	if r.Governance != nil {
-		req := r.Governance.Request
-		req.Plan, req.Devices = set, len(r.Plans)
-		if req.Now.IsZero() {
-			req.Now = clock(r.Now)()
-		}
-		d := governance.Gate(r.Governance.Policy, req)
+		d := r.approve(set)
 		rep.Gate = &d
 		if !d.Allowed {
 			return rep, ErrDenied
 		}
+		// Bind the validated identity once. Rechecking time-sensitive
+		// gates between waves need not traverse the entire fleet again.
+		req := &r.Governance.Request
+		req.Plan, req.Author, req.Devices = set, r.Plans[0].Meta().Author, len(r.Plans)
 	}
 	waves := r.Waves
 	if len(waves) == 0 {
 		if waves, err = rollout.Schedule(targets, r.Strategy); err != nil {
 			return rep, fmt.Errorf("ops: deploy: %w", err)
 		}
-	} else if err := scheduled(waves, byID); err != nil {
+	}
+	if r.Strategy.MaxFailures < 0 {
+		return rep, rollout.ErrInvalid
+	}
+	if err := scheduled(waves, byID); err != nil {
 		return rep, err
 	}
+	if err := r.validateAffinity(byID); err != nil {
+		return rep, err
+	}
+	r.prepareLeases(set)
 	return r.run(ctx, rep, waves, byID)
+}
+
+func (r *DeployRequest[C]) freeze() {
+	r.Plans = slices.Clone(r.Plans)
+	r.Waves = cloneWaves(r.Waves)
+	r.Strategy.Tiers = slices.Clone(r.Strategy.Tiers)
+	if r.Governance != nil {
+		g := r.Governance.clone()
+		r.Governance = &g
+	}
+	r.HealthPolicy.Dimensions = slices.Clone(r.HealthPolicy.Dimensions)
+	r.HealthPolicy.Healthy = maps.Clone(r.HealthPolicy.Healthy)
+	for dim, states := range r.HealthPolicy.Healthy {
+		r.HealthPolicy.Healthy[dim] = slices.Clone(states)
+	}
+}
+
+// A reviewed wave may add scheduling labels, but it cannot remove
+// anti-affinity constraints from the targets frozen in the plans.
+func (r DeployRequest[C]) validateAffinity(byID map[string]*change.Plan[C]) error {
+	if len(r.Waves) == 0 {
+		return nil // Schedule already validated the generated waves.
+	}
+	affinity := r.Strategy.AntiAffinity
+	if err := rollout.Validate(r.Waves, affinity); err != nil || affinity == nil {
+		return err
+	}
+	return rollout.Validate(r.Waves, func(d device.Device) string {
+		return affinity(byID[d.ID].Target())
+	})
+}
+
+func (r DeployRequest[C]) validate() error {
+	if r.Mode != apply.ModeExecute && r.Mode != apply.ModeDryRun {
+		return fmt.Errorf("%w: deployment mode %q", apply.ErrProtocol, r.Mode)
+	}
+	if r.LeaseTTL < 0 || r.HealthPolicy.Tolerance < 0 {
+		return apply.ErrProtocol
+	}
+	if r.Health == nil && len(r.HealthPolicy.Dimensions) > 0 {
+		return fmt.Errorf("%w: missing health reader", apply.ErrProtocol)
+	}
+	if len(r.Plans) == 0 || r.Dialer == nil || r.Read == nil || r.Journal == nil {
+		return fmt.Errorf("ops: deploy: missing dependency")
+	}
+	return nil
+}
+
+// waveTask keeps the journal opened for this attempt until the renewer
+// has exited. A journal factory may return a new attempt on every call.
+type waveTask[C any] struct {
+	plan    *change.Plan[C]
+	journal apply.Journal
+}
+
+func (r DeployRequest[C]) runTasks(ctx context.Context, w rollout.Wave, leased *lease.Set, deadline time.Time, byID map[string]*change.Plan[C]) ([]batch.Result[Outcome], error) {
+	work, finish := r.guardLeases(ctx, leased, deadline)
+	tasks := make(map[string]*waveTask[C], len(w.Devices))
+	for _, d := range w.Devices {
+		tasks[d.ID] = &waveTask[C]{plan: byID[d.ID]}
+	}
+	res, err := batch.Run(work, w.Devices, batch.Options[Outcome]{
+		Workers: len(w.Devices), Events: r.Events, Now: r.Now,
+		Task: func(ctx context.Context, d device.Device) (Outcome, error) {
+			task := tasks[d.ID]
+			task.journal = r.Journal(task.plan)
+			o := r.device(ctx, task.plan, task.journal)
+			if !o.Succeeded() {
+				return o, failure.New(primary(o), "ops: deploy")
+			}
+			return o, nil
+		},
+	})
+	if lost := finish(); lost != nil {
+		err = errors.Join(lost, err, recordLeaseLoss(ctx, res.Results, tasks))
+	}
+	return res.Results, err
 }
 
 func (r DeployRequest[C]) run(ctx context.Context, rep DeployReport, waves []rollout.Wave, byID map[string]*change.Plan[C]) (DeployReport, error) {
 	pending, stopped, err := RunWaves(ctx, waves, r.Strategy, func(ctx context.Context, w rollout.Wave) (int, error) {
-		leased, held := r.lease(ctx, w, byID)
+		if g := r.Governance; g != nil {
+			req := g.Request
+			req.Now = clock(r.Now)()
+			decision := governance.Gate(g.Policy, req)
+			rep.Gate = &decision
+			if !decision.Allowed {
+				rep.Pending = append(rep.Pending, w.Devices...)
+				return 0, ErrDenied
+			}
+		}
+		deadline := time.Now().Add(r.LeaseTTL)
+		leased, held, leaseErr := r.lease(ctx, w, byID)
 		if held != nil {
 			rep.Waves = append(rep.Waves, *held)
-			return len(held.Outcomes), nil
+			return len(held.Outcomes), leaseErr
 		}
-		res, err := batch.Run(ctx, w.Devices, batch.Options[Outcome]{
-			Workers: len(w.Devices), Events: r.Events, Now: r.Now,
-			Task: func(ctx context.Context, d device.Device) (Outcome, error) {
-				o := r.device(ctx, byID[d.ID])
-				if !o.Succeeded() {
-					return o, failure.New(primary(o), "ops: deploy")
-				}
-				return o, nil
-			},
-		})
+		results, err := r.runTasks(ctx, w, &leased, deadline, byID)
 		wr := WaveReport{Wave: w}
 		failed := 0
-		for _, x := range res.Results {
+		for _, x := range results {
 			if x.State == batch.StateSkipped {
 				rep.Pending = append(rep.Pending, x.Device)
 				continue
 			}
 			wr.Outcomes = append(wr.Outcomes, x.Value)
+			if x.Value.Record.Stage == apply.StageHealth {
+				err = errors.Join(err, ErrHealth)
+			}
 			if !x.Value.Succeeded() {
 				failed++
 			}
@@ -251,8 +347,7 @@ func (r DeployRequest[C]) run(ctx context.Context, rep DeployReport, waves []rol
 			releaseErr := r.Leases.Release(releaseCtx, leased)
 			cancel()
 			if releaseErr != nil {
-				rep.Waves = append(rep.Waves, wr)
-				return failed, fmt.Errorf("ops: release wave leases: %w", releaseErr)
+				err = errors.Join(err, failure.Wrap(failure.CodeStorage, "ops: release wave leases", releaseErr))
 			}
 		}
 		r.announce(ctx, wr.Outcomes)
@@ -279,228 +374,207 @@ func primary(o Outcome) failure.Code {
 	return failure.CodeInternal
 }
 
-// device runs the per-device pipeline in one session.
-func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C]) Outcome {
-	d := p.Target()
-	o := Outcome{Device: d, Plan: p.Meta().ID}
-	journal := r.Journal(p)
-	opErr, closeErr := r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
-		return r.session(ctx, s, p, journal, &o)
-	})
-	if o.Record.Status == "" {
-		// The session never reached apply: record the failure durably.
-		o.Record = apply.Record{
-			Schema: apply.SchemaVersion, Identity: apply.Identity{Device: d, PlanID: p.Meta().ID, Baseline: p.Baseline()},
-			Unconfirmed: true, Mode: r.Mode, Status: apply.StatusFailed, Failure: failure.Primary(opErr), Stage: apply.StageJournal,
-			Started: clock(r.Now)().UTC(), Finished: clock(r.Now)().UTC(),
-		}
-		if pd, err := p.Digest(); err == nil {
-			o.Record.Identity.PlanDigest = pd
-		}
+// ErrHealth stops the rollout regardless of the failure budget.
+var ErrHealth = errors.New("ops: health gate failed")
 
-	} else if opErr != nil && o.Record.Status.Success() && len(o.Codes) == 0 {
-		o.Codes = append(o.Codes, failure.Primary(opErr))
+func (r DeployRequest[C]) approve(set evidence.Digest) governance.Decision {
+	req := r.Governance.Request
+	req.Plan, req.Devices, req.Now = set, len(r.Plans), clock(r.Now)()
+	author := r.Plans[0].Meta().Author
+	if req.Author != "" && req.Author != author {
+		return governance.Decision{Refusals: []governance.Reason{governance.ReasonInvalidAuthor}}
 	}
-	o.Record, opErr = apply.Finalize(ctx, journal, o.Record, closeErr)
-	if opErr != nil {
-		o.Codes = append(o.Codes, failure.Classify(opErr)...)
+	var created time.Time
+	for _, p := range r.Plans {
+		meta := p.Meta()
+		if meta.Author != author {
+			return governance.Decision{Refusals: []governance.Reason{governance.ReasonInvalidAuthor}}
+		}
+		if meta.Ticket != "" && meta.Ticket != req.Ticket {
+			return governance.Decision{Refusals: []governance.Reason{governance.ReasonTicketMismatch}}
+		}
+		if meta.Created.After(created) {
+			created = meta.Created
+		}
 	}
+	for _, a := range req.Approvals {
+		if a.At.Before(created) {
+			return governance.Decision{Refusals: []governance.Reason{governance.ReasonApprovalPredatesPlan}}
+		}
+	}
+	req.Author = author
+	return governance.Gate(r.Governance.Policy, req)
+}
+
+// device persists the planned receipt before even opening the device.
+func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C], journal apply.Journal) Outcome {
+	var plan apply.Plan[C] = p
+	req := apply.Request[C]{Journal: journal, Mode: r.Mode, Redact: r.Redact, Now: r.Now}
+	if r.rollback != nil {
+		plan = approvedRollback[C]{r.rollback}
+	}
+	req.Plan = plan
+	d := plan.Target()
+	o := Outcome{Device: d, Plan: plan.Meta().ID}
+	if r.Checkpoint {
+		req.Checkpoint = "netops_" + rand.Text()
+	}
+	a, err := apply.Begin(ctx, req)
+	if err != nil {
+		o.err = err
+		code := failure.Primary(err)
+		digest, _ := plan.Digest()
+		now := clock(r.Now)().UTC()
+		o.Record = apply.Record{Schema: apply.SchemaVersion, Identity: apply.Identity{Device: d, PlanID: o.Plan, PlanDigest: digest, Baseline: plan.Baseline()}, Mode: r.Mode, Started: now, Finished: now, Status: apply.StatusFailed, Failure: code, Stage: apply.StageJournal, Unconfirmed: true}
+		o.Codes = []failure.Code{code}
+		return o
+	}
+	stage := apply.StageOpen
+	opErr := ctx.Err()
+	var closeErr error
+	if opErr == nil {
+		opErr, closeErr = r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
+			var sessionErr error
+			stage, sessionErr = r.session(ctx, s, p, a, req, &o)
+			return sessionErr
+		})
+	}
+	o.Record, o.err = a.Finalize(ctx, stage, opErr, closeErr)
+	o.Codes = failure.Classify(o.err)
+	for _, step := range o.Record.Steps {
+		if step.Stage == apply.StageCheckpoint && step.Acked {
+			o.Checkpoint = step.Name
+		}
+		if step.Stage == apply.StageSave && step.Acked {
+			o.Saved = true
+		}
+	}
+	o.RolledBack = r.rollback != nil && o.Record.Status == apply.StatusVerified && !o.Record.Unconfirmed
 	return o
 }
 
-func (r DeployRequest[C]) prepare(ctx context.Context, s Session, p *change.Plan[C], o *Outcome, commands []change.Command) error {
-	var name string
-	if r.Checkpoint {
-		if !s.CanCheckpoint() {
-			return failure.New(failure.CodeUnsupported, "checkpoint")
-		}
-		name = checkpointName(p.Meta().ID)
-	}
-	if pf, ok := s.(Preflighter); ok {
-		if err := pf.Preflight(ctx, commands, name, r.Save); err != nil {
-			return err
-		}
-	}
-	if name != "" {
-		if err := s.Checkpoint(ctx, name); err != nil {
-			return err
-		}
-		o.Checkpoint = name
-	}
-	return nil
-}
-
-func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan[C], journal apply.Journal, o *Outcome) error {
+func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan[C], a *apply.Attempt[C], req apply.Request[C], o *Outcome) (apply.Stage, error) {
 	d := p.Target()
 	var before health.Snapshot
 	if r.Health != nil {
 		var err error
-		if before, err = r.Health(ctx, s, d); err != nil {
-			o.Codes = append(o.Codes, failure.Primary(err))
-			return err
+		before, err = r.Health(ctx, s, d)
+		if err != nil {
+			return apply.StageHealth, err
+		}
+		if gate := health.Gate(before, before, r.HealthPolicy); !gate.Pass {
+			o.Health = &gate
+			return apply.StageHealth, failure.Wrap(failure.CodeIncomplete, "health", ErrHealth)
 		}
 	}
-	prepare := func(ctx context.Context, commands []change.Command) error {
-		return r.prepare(ctx, s, p, o, commands)
+	if r.rollback != nil && r.rollback.checkpoint != "" && r.Mode == apply.ModeExecute {
+		if cp, ok := s.(Checkpointer); !ok || !cp.CanCheckpoint() {
+			return apply.StagePrecheck, failure.New(failure.CodeUnsupported, "restore")
+		}
 	}
-	read := func(ctx context.Context) (C, error) { return r.Read(ctx, s, p) }
-	rec, err := apply.Run(ctx, apply.Request[C]{
-		Plan: p, Session: sessionApplier[C]{read: read, s: s, prepare: prepare}, Journal: journal,
-		Mode: r.Mode, Redact: r.Redact, Now: r.Now,
-	})
-	o.Record = rec
+	reader := func(ctx context.Context) (C, error) { return r.Read(ctx, s, p) }
+	sess := sessionApplier[C]{s: s, read: reader, checkpoint: req.Checkpoint, save: r.Save}
+	rec, err := a.Execute(ctx, sess)
 	if err != nil || rec.Status != apply.StatusVerified {
-		return nil //nolint:nilerr // the apply outcome is in the record; the session itself is fine
+		return rec.Stage, err
 	}
 	if r.Health != nil {
 		after, err := r.Health(ctx, s, d)
 		if err != nil {
-			o.Codes = append(o.Codes, failure.Primary(err))
-			return nil
+			return apply.StageHealth, err
 		}
 		gate := health.Gate(before, after, r.HealthPolicy)
 		o.Health = &gate
 		if !gate.Pass {
-			if r.Rollback {
-				r.rollback(ctx, s, p, rec, read, o)
-			}
-			return nil
+			return apply.StageHealth, failure.Wrap(failure.CodeUnconfirmed, "health", ErrHealth)
 		}
 	}
 	if r.Save {
-		if err := s.Save(ctx); err != nil {
-			o.Codes = append(o.Codes, failure.Primary(err))
-			return nil
+		saver, ok := s.(Saver)
+		if !ok {
+			return apply.StageSave, failure.New(failure.CodeUnsupported, "save")
 		}
-		o.Saved = true
+		return apply.StageSave, a.Save(ctx, saver.Save)
 	}
-	return nil
+	return apply.StageVerify, nil
 }
 
-// rollback undoes a verified change through the checkpoint, or else the
-// inverse plan executed with apply semantics.
-func (r DeployRequest[C]) rollback(ctx context.Context, s Session, p *change.Plan[C], rec apply.Record, read func(context.Context) (C, error), o *Outcome) {
-	if o.Checkpoint != "" {
-		if err := s.Rollback(ctx, o.Checkpoint); err != nil {
-			o.Codes = append(o.Codes, failure.Primary(err))
-			return
-		}
-		after, err := read(ctx)
-		if err != nil || !p.AtBaseline(after) {
-			o.Codes = append(o.Codes, failure.CodeUnconfirmed)
-			return
-		}
-		o.RolledBack = true
-		return
-	}
-	meta := p.Meta()
-	meta.ID += "-rollback"
-	meta.Created = clock(r.Now)().UTC()
-	meta.Reason = "health gate failed"
-	inverse, err := p.Inverse(meta, rec.Observed)
-	if err != nil {
-		o.Codes = append(o.Codes, failure.Primary(failure.Wrap(failure.CodeUnsupported, "ops: rollback", err)))
-		return
-	}
-	irec, err := apply.Run(ctx, apply.Request[C]{
-		Plan: inverse, Session: sessionApplier[C]{read: read, s: s}, Journal: r.Journal(inverse),
-		Mode: apply.ModeExecute, Redact: r.Redact, Now: r.Now,
-	})
-	if err != nil || !irec.Status.Success() {
-		o.Codes = append(o.Codes, failure.CodeUnconfirmed)
-		return
-	}
-	o.RolledBack = true
-}
-
-func checkpointName(planID string) string {
-	name := strings.Map(func(r rune) rune {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_':
-			return r
-		}
-		return '_'
-	}, planID)
-	return "netops_" + name
-}
-
-// Preflighter is an optional capability for a group of Write calls.
-// Checkpoint and save are included in preflight before any changes.
+// Preflighter checks all commands and auxiliary operations before any write.
 type Preflighter interface {
 	Preflight(ctx context.Context, commands []change.Command, checkpoint string, save bool) error
 }
 
 type sessionApplier[C any] struct {
-	prepare func(context.Context, []change.Command) error
-	read    func(context.Context) (C, error)
-	s       Session
+	s          Session
+	read       func(context.Context) (C, error)
+	checkpoint string
+	save       bool
 }
 
 func (a sessionApplier[C]) Read(ctx context.Context) (C, error) { return a.read(ctx) }
-
 func (a sessionApplier[C]) Write(ctx context.Context, cmd change.Command) error {
-	return a.s.Write(ctx, cmd)
+	w, ok := a.s.(Writer)
+	if !ok {
+		return failure.New(failure.CodeUnsupported, "write")
+	}
+	return w.Write(ctx, cmd)
 }
-
 func (a sessionApplier[C]) PrepareWrites(ctx context.Context, commands []change.Command) error {
-	if a.prepare != nil {
-		return a.prepare(ctx, commands)
+	if _, ok := a.s.(Writer); !ok {
+		return failure.New(failure.CodeUnsupported, "write")
+	}
+	if _, ok := a.s.(Saver); a.save && !ok {
+		return failure.New(failure.CodeUnsupported, "save")
+	}
+	if cp, ok := a.s.(Checkpointer); a.checkpoint != "" && (!ok || !cp.CanCheckpoint()) {
+		return failure.New(failure.CodeUnsupported, "checkpoint")
 	}
 	if pf, ok := a.s.(Preflighter); ok {
-		return pf.Preflight(ctx, commands, "", false)
+		return pf.Preflight(ctx, commands, a.checkpoint, a.save)
 	}
 	return nil
 }
-
-// RollbackRequest undoes one executed plan with its inverse.
-type RollbackRequest[C any] struct {
-	Plan     *change.Plan[C]
-	Observed evidence.Digest // the fingerprint recorded after execution
-	Meta     change.Meta
-	Dialer   Dialer
-	Read     func(ctx context.Context, s Session, p *change.Plan[C]) (C, error)
-	Journal  apply.Journal
-	Mode     apply.Mode
-	Redact   secret.Redactor
-	Now      func() time.Time
+func (a sessionApplier[C]) Checkpoint(ctx context.Context, name string) error {
+	cp, ok := a.s.(Checkpointer)
+	if !ok || !cp.CanCheckpoint() {
+		return failure.New(failure.CodeUnsupported, "checkpoint")
+	}
+	return cp.Checkpoint(ctx, name)
+}
+func (a sessionApplier[C]) Rollback(ctx context.Context, name string) error {
+	cp, ok := a.s.(Checkpointer)
+	if !ok || !cp.CanCheckpoint() {
+		return failure.New(failure.CodeUnsupported, "restore")
+	}
+	return cp.Rollback(ctx, name)
 }
 
-// Rollback executes the inverse of an executed plan in one session.
-func Rollback[C any](ctx context.Context, r RollbackRequest[C]) (apply.Record, error) {
-	if r.Plan == nil || r.Dialer == nil || r.Read == nil || r.Journal == nil || (r.Mode != apply.ModeExecute && r.Mode != apply.ModeDryRun) {
-		return apply.Record{}, fmt.Errorf("%w: invalid rollback request", apply.ErrProtocol)
+func cloneWaves(waves []rollout.Wave) []rollout.Wave {
+	out := slices.Clone(waves)
+	for i, w := range out {
+		out[i].Devices = slices.Clone(w.Devices)
+		for j, d := range w.Devices {
+			out[i].Devices[j] = d.Clone()
+		}
 	}
-	inverse, err := r.Plan.Inverse(r.Meta, r.Observed)
-	if err != nil {
-		return apply.Record{}, fmt.Errorf("ops: rollback: %w", err)
-	}
-	d := inverse.Target()
-	var rec apply.Record
-	var runErr error
-	opErr, closeErr := r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
-		rec, runErr = apply.Run(ctx, apply.Request[C]{
-			Plan: inverse, Journal: r.Journal, Mode: r.Mode, Redact: r.Redact, Now: r.Now,
-			Session: sessionApplier[C]{read: func(ctx context.Context) (C, error) { return r.Read(ctx, s, inverse) }, s: s},
-		})
-		return nil
-	})
-	if rec.Status != "" {
-		rec, closeErr = apply.Finalize(ctx, r.Journal, rec, closeErr)
-	}
-	if err := errors.Join(runErr, opErr, closeErr); err != nil {
-		return rec, fmt.Errorf("ops: rollback: %w", err)
-	}
-	return rec, nil
+	return out
 }
 
-// scheduled checks that waves name every planned device exactly once.
+// scheduled also checks that concurrent tasks cannot share a lease key.
 func scheduled[C any](waves []rollout.Wave, byID map[string]*change.Plan[C]) error {
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(byID))
 	for _, w := range waves {
+		if len(w.Devices) > batch.MaxWorkers {
+			return fmt.Errorf("%w: wave %d too large", batch.ErrInvalid, w.Index)
+		}
 		if len(w.Devices) == 0 {
 			return fmt.Errorf("ops: empty wave %d", w.Index)
 		}
+		keys := make(map[string]bool, len(w.Devices))
 		for _, d := range w.Devices {
+			if d.Validate() != nil {
+				return fmt.Errorf("%w: invalid wave device", batch.ErrInvalid)
+			}
 			if byID[d.ID] == nil || seen[d.ID] {
 				return fmt.Errorf("ops: deploy: wave %d names %s without a plan or twice", w.Index, d.ID)
 			}
@@ -508,7 +582,11 @@ func scheduled[C any](waves []rollout.Wave, byID map[string]*change.Plan[C]) err
 			if target.Mgmt != d.Mgmt.Unmap() || target.Platform != d.Platform || target.Labels["view"] != d.Labels["view"] {
 				return fmt.Errorf("ops: wave %d identity differs from plan for %s", w.Index, d.ID)
 			}
-			seen[d.ID] = true
+			key := lease.Key(d)
+			if keys[key] {
+				return fmt.Errorf("%w: wave %d repeats management address %s", batch.ErrInvalid, w.Index, key)
+			}
+			keys[key], seen[d.ID] = true, true
 		}
 	}
 	if len(seen) != len(byID) {
@@ -519,25 +597,21 @@ func scheduled[C any](waves []rollout.Wave, byID map[string]*change.Plan[C]) err
 
 // lease takes the wave's leases. On a conflict it returns the wave with
 // every device failed as busy, and nothing is opened.
-func (r DeployRequest[C]) lease(ctx context.Context, w rollout.Wave, byID map[string]*change.Plan[C]) (lease.Set, *WaveReport) {
+func (r DeployRequest[C]) lease(ctx context.Context, w rollout.Wave, byID map[string]*change.Plan[C]) (lease.Set, *WaveReport, error) {
 	if r.Leases == nil {
-		return lease.Set{}, nil
+		return lease.Set{}, nil, nil
 	}
 	ids := make([]string, len(w.Devices))
 	for i, d := range w.Devices {
 		ids[i] = lease.Key(d)
 	}
-	ttl := r.LeaseTTL
-	if ttl <= 0 {
-		ttl = time.Hour
-	}
-	set, err := r.Leases.Acquire(ctx, ids, r.Holder, ttl)
+	set, err := r.Leases.Acquire(ctx, ids, r.Holder, r.LeaseTTL)
 	if err == nil {
-		return set, nil
+		return set, nil, nil
 	}
 	code := failure.CodeStorage
 	switch {
-	case errors.Is(err, lease.ErrHeld):
+	case errors.Is(err, lease.ErrHeld) && !errors.Is(err, lease.ErrCleanup):
 		code = failure.CodeBusy
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		code = failure.Primary(err)
@@ -545,25 +619,39 @@ func (r DeployRequest[C]) lease(ctx context.Context, w rollout.Wave, byID map[st
 	now := clock(r.Now)().UTC()
 	wr := &WaveReport{Wave: w}
 	for _, d := range w.Devices {
-		p := byID[d.ID]
+		var p apply.Plan[C] = byID[d.ID]
+		if r.rollback != nil {
+			p = approvedRollback[C]{r.rollback}
+		}
+		digest, _ := p.Digest()
 		o := Outcome{Device: d, Plan: p.Meta().ID, Codes: []failure.Code{code}, Record: apply.Record{
-			Schema: apply.SchemaVersion, Identity: apply.Identity{Device: d, PlanID: p.Meta().ID, Baseline: p.Baseline()},
-			Mode: r.Mode, Status: apply.StatusFailed, Failure: code, Stage: apply.StageJournal,
+			Schema: apply.SchemaVersion, Identity: apply.Identity{Device: d, PlanID: p.Meta().ID, PlanDigest: digest, Baseline: p.Baseline()},
+			Mode: r.Mode, Status: apply.StatusFailed, Failure: code, Stage: apply.StageLease,
 			Started: now, Finished: now,
 		}}
 		wr.Outcomes = append(wr.Outcomes, o)
 	}
-	if code != failure.CodeBusy {
-		return lease.Set{}, wr
+	if !errors.Is(err, lease.ErrHeld) {
+		return lease.Set{}, wr, failure.Wrap(code, "ops: acquire leases", err)
 	}
 	summary := "devices of wave " + fmt.Sprint(w.Index) + " are leased by another change"
+	target := w.Devices[0]
 	var fields []evidence.Field
 	if held, ok := errors.AsType[*lease.HeldError](err); ok {
+		for _, d := range w.Devices {
+			if lease.Key(d) == held.Lease.Device {
+				target = d
+				break
+			}
+		}
 		summary = held.Lease.Device + " is leased by " + held.Lease.Holder.String()
 		fields = event.Fields("holder", held.Lease.Holder.String(), "until", held.Lease.Expires.Format(time.RFC3339))
 	}
-	r.Notify.emit(ctx, event.KindLeaseConflict, assess.SeverityMedium, now, w.Devices[0], summary, fields...)
-	return lease.Set{}, wr
+	r.Notify.emit(ctx, event.KindLeaseConflict, assess.SeverityMedium, now, target, summary, fields...)
+	if code != failure.CodeBusy {
+		return lease.Set{}, wr, failure.Wrap(code, "ops: acquire leases", err)
+	}
+	return lease.Set{}, wr, nil
 }
 
 // announce publishes the outcome of each device that wrote or tried to.
@@ -575,10 +663,10 @@ func (r DeployRequest[C]) announce(ctx context.Context, outcomes []Outcome) {
 		}
 		fields := event.Fields("plan", o.Plan, "status", string(o.Record.Status))
 		switch {
-		case o.RolledBack:
-			r.Notify.emit(ctx, event.KindChangeRolledBack, assess.SeverityHigh, at, o.Device, "change "+o.Plan+" was rolled back after a failed health gate", fields...)
 		case o.Record.Status == apply.StatusUncertain:
 			r.Notify.emit(ctx, event.KindChangeUncertain, assess.SeverityCritical, at, o.Device, "change "+o.Plan+" may be partly applied; verify by hand", fields...)
+		case o.RolledBack:
+			r.Notify.emit(ctx, event.KindChangeRolledBack, assess.SeverityHigh, at, o.Device, "change "+o.Plan+" was restored under a separate approval", fields...)
 		case o.Record.Status == apply.StatusFailed:
 			r.Notify.emit(ctx, event.KindChangeFailed, assess.SeverityHigh, at, o.Device, "change "+o.Plan+" failed before writing", append(fields, event.Fields("code", string(primary(o)))...)...)
 		case o.Record.Status == apply.StatusVerified && o.Succeeded():

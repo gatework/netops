@@ -86,7 +86,7 @@ func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
 		return nil, ErrCorrupt
 	}
 	s := &Set{ID: id, root: root}
-	if err = json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != 1 {
+	if err = json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != Schema {
 		return nil, ErrCorrupt
 	}
 	if err := s.indexMembers(); err != nil {
@@ -230,6 +230,7 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 		m.Status, m.Reason = "identity_conflict", "identity_conflict"
 		return m, false, nil, nil
 	}
+	c.DeviceKey = store.DeviceKey(d, d.Labels["view"])
 	m.Digest, m.ObservedAt = captureDigest(c), c.RecordedAt()
 	if len(c.Failures()) != 0 {
 		m.Status = "partial"
@@ -249,7 +250,7 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 
 // VerifyCapture checks a full device replay against its immutable import receipt.
 func (m Member) VerifyCapture(c capture.Capture) error {
-	if c.Host != m.Device.Mgmt || !m.Digest.Valid() || m.Digest != captureDigest(c) {
+	if c.Host != m.Device.Mgmt || c.DeviceKey != store.DeviceKey(m.Device, m.Device.Labels["view"]) || !m.Digest.Valid() || m.Digest != captureDigest(c) {
 		return fmt.Errorf("snapshot: %s: %w", m.Device.ID, ErrCorrupt)
 	}
 	return nil
@@ -376,7 +377,7 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 // the live cache by timestamp. A preview computes the same ID without writes.
 func ImportSet(ctx context.Context, cacheDir, environment string, inventory *device.Inventory, src string, preview bool) (ImportResult, *Set, error) {
 	i := importer{cacheDir: cacheDir, inventory: inventory, seen: make(map[netip.Addr]bool)}
-	i.set.Manifest = Manifest{Schema: 1, Environment: environment, Members: []Member{}}
+	i.set.Manifest = Manifest{Schema: Schema, Environment: environment, Members: []Member{}}
 	if cacheDir == "" || inventory == nil {
 		return i.result, nil, errors.New("snapshot: environment and inventory required")
 	}

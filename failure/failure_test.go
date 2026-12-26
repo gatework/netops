@@ -60,3 +60,12 @@ func ExampleClassify() {
 	fmt.Println(failure.Classify(err), err)
 	// Output: [auth_failed] collect 192.0.2.1: connect: auth_failed
 }
+
+func TestDebugFormattingHidesCause(t *testing.T) {
+	t.Parallel()
+	cause := errors.New("private device output")
+	err := failure.Wrap(failure.CodeRejected, "write", cause)
+	if fmt.Sprintf("%#v", err) != err.Error() || !errors.Is(err, cause) {
+		t.Fatal("debug formatting or error unwrapping changed")
+	}
+}

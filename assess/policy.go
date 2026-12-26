@@ -2,7 +2,9 @@ package assess
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"slices"
 
@@ -36,6 +38,9 @@ func DecodePolicy(body []byte) (Policy, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil {
 		return Policy{}, fmt.Errorf("%w: policy: %w", ErrInvalid, err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return Policy{}, fmt.Errorf("%w: trailing policy document", ErrInvalid)
 	}
 	return p, nil
 }

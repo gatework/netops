@@ -2,6 +2,7 @@ package operator_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"testing"
@@ -11,6 +12,102 @@ import (
 	"github.com/gatework/netops/device"
 	"github.com/gatework/netops/operator"
 )
+
+func TestSchemaOwnership(t *testing.T) {
+	t.Parallel()
+	name := map[string]any{"type": "string"}
+	properties := map[string]any{"name": map[string]any{"$ref": "#/$defs/name"}}
+	required := []string{"name"}
+	schema := operator.WithResultSchema(map[string]any{
+		"type": "object", "properties": properties, "required": required,
+		"$defs": map[string]any{"name": name},
+	})
+	signature := func(value any) string {
+		t.Helper()
+		b, err := json.Marshal(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	want := signature(schema)
+	name["type"], required[0] = "number", "unknown"
+	delete(properties, "name")
+	if signature(schema) != want {
+		t.Errorf("WithResultSchema retained caller data: %v", schema)
+	}
+}
+
+func TestRegistryOwnsOperationDescriptors(t *testing.T) {
+	t.Parallel()
+	op := operator.Operation{
+		ID: "tool.check", Effect: "operator_cli", Route: []string{"tool", "check"}, Aliases: []string{"inspect"},
+		InputSchema: map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"name"},
+			"properties": map[string]any{"name": map[string]any{"type": "string"}},
+		},
+		OutputSchema: operator.WithResultSchema(map[string]any{"type": "object"}),
+	}
+	r, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := func(item operator.Operation) {
+		item.Route[0], item.Aliases[0] = "unexpected", "unexpected"
+		required, _ := item.InputSchema["required"].([]string)
+		if len(required) != 1 {
+			t.Fatal("required lost its type")
+		}
+		required[0] = "unexpected"
+		fields, _ := item.InputSchema["properties"].(map[string]any)
+		delete(fields, "name")
+		props, _ := item.OutputSchema["properties"].(map[string]any)
+		result, _ := props["result"].(map[string]any)
+		choices, _ := result["anyOf"].([]any)
+		choices[0] = nil
+	}
+	want, err := json.Marshal(op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(boundary string) operator.Operation {
+		t.Helper()
+		item, ok := r.Lookup(op.ID)
+		got, err := json.Marshal(item)
+		if !ok || err != nil || string(got) != string(want) {
+			t.Errorf("%s changed the registry: %s, %v", boundary, got, err)
+		}
+		return item
+	}
+	change(op)
+	change(check("registration"))
+	change(r.Operations()[0])
+	check("descriptor read")
+	if issue := operator.ErrorIssue(r.ValidateArguments(op.ID, nil)); issue.Field != "name" || issue.Reason != "required" {
+		t.Fatalf("diagnostic no longer matches validator: %v", issue)
+	}
+}
+
+func TestRegistryProtectsNativeArguments(t *testing.T) {
+	t.Parallel()
+	root := &cobra.Command{Use: "tool"}
+	check := &cobra.Command{Use: "check"}
+	root.AddCommand(check)
+	op, err := operator.BindRoute(check, nil, operator.Route{Path: "check", Effect: "read", Operands: "name"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	properties, _ := op.InputSchema["properties"].(map[string]any)
+	delete(properties, "name")
+	item, _ := r.Lookup(op.ID)
+	if _, err := item.CommandLine(map[string]any{"name": "sw1"}); err != nil {
+		t.Errorf("native binding changed after registration: %v", err)
+	}
+}
 
 func TestCheckedRoutesAndTypedCalls(t *testing.T) {
 	t.Parallel()

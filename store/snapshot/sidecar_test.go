@@ -26,7 +26,7 @@ func TestReadSidecar(t *testing.T) {
 		{"legacy omitted success", `{"command":"clock","bytes":7}`, false, nil},
 		{"invalid JSON", "{", false, snapshot.ErrCorrupt},
 		{"no command", `{"schema":1}`, false, snapshot.ErrCorrupt},
-		{"unknown schema", `{"command":"clock","schema":2}`, false, snapshot.ErrCorrupt},
+		{"unknown schema", `{"command":"clock","schema":3}`, false, snapshot.ErrCorrupt},
 		{"oversize", strings.Repeat(" ", 1<<20+1), false, disk.ErrUnsafe},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -120,8 +120,11 @@ func TestFixedExportInferenceIsScoped(t *testing.T) {
 		t.Fatalf("strict stored read: %v", err)
 	}
 	write("01-old.json", `{"command":"old","bytes":6,"success":true}`)
-	if _, ok, err := st.LoadCommands(t.Context(), host, []string{"old"}); err != nil || !ok {
-		t.Fatalf("stored selection opened unselected output: %v", err)
+	if _, err := snapshot.ReadDirSome(t.Context(), dir, keep); err != nil {
+		t.Fatalf("export selection opened unselected output: %v", err)
+	}
+	if _, _, err := st.LoadCommands(t.Context(), host, []string{"old"}); !errors.Is(err, snapshot.ErrCorrupt) {
+		t.Fatalf("unversioned export accepted as private runtime state: %v", err)
 	}
 	write("01-old.json", `{"command":"old","sha256":"wrong"}`)
 	if _, err := snapshot.ReadLegacyDir(t.Context(), dir, keep); !errors.Is(err, snapshot.ErrCorrupt) {

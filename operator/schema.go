@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -15,9 +16,12 @@ import (
 // WithResultSchema describes a task's JSON result and the standard envelope.
 // Tasks may return null when the caller cannot obtain a domain result.
 func WithResultSchema(shape map[string]any) map[string]any {
+	return resultSchema(cloneJSONObject(shape))
+}
+
+func resultSchema(shape map[string]any) map[string]any {
 	envelope := ResultSchema()
 	if defs, ok := shape["$defs"]; ok {
-		shape = maps.Clone(shape)
 		delete(shape, "$defs")
 		envelope["$defs"] = defs
 	}
@@ -42,7 +46,44 @@ func ResultSchemaFor[T any]() map[string]any {
 	if err := json.Unmarshal(doc, &shape); err != nil {
 		panic(err)
 	}
-	return WithResultSchema(shape)
+	return resultSchema(shape)
+}
+
+// Copy JSON trees without changing the concrete types used by declarations
+// and native arguments. In particular, diagnostics expect required to be []string.
+func cloneJSONObject(src map[string]any) map[string]any {
+	dst := maps.Clone(src)
+	for key, value := range src {
+		dst[key] = cloneJSONValue(value)
+	}
+	return dst
+}
+
+func cloneJSONValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneJSONObject(v)
+	case map[string]string:
+		return maps.Clone(v)
+	case []any:
+		list := slices.Clone(v)
+		for i, item := range v {
+			list[i] = cloneJSONValue(item)
+		}
+		return list
+	case []string:
+		return slices.Clone(v)
+	case []map[string]any:
+		list := slices.Clone(v)
+		for i, item := range v {
+			list[i] = cloneJSONObject(item)
+		}
+		return list
+	case json.RawMessage:
+		return slices.Clone(v)
+	default:
+		return v
+	}
 }
 
 // encoding/json emits null for a nil map. The inferred schema distinguishes

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"time"
@@ -67,7 +68,7 @@ func ReadFile(ctx context.Context, path string, limit int64) (body []byte, sha s
 	if info.Size() > limit {
 		return nil, "", fmt.Errorf("%w: %s exceeds %d bytes", ErrUnsafe, filepath.Base(path), limit)
 	}
-	body, err = io.ReadAll(io.LimitReader(f, limit+1))
+	body, err = io.ReadAll(io.LimitReader(f, min(limit, math.MaxInt64-1)+1))
 	if err != nil {
 		return nil, "", err
 	}
@@ -120,13 +121,22 @@ func SyncDir(dir string) error {
 // Lock acquires the exclusive cross-process lock file at path, waiting up
 // to timeout (zero means five seconds). Close releases it.
 func Lock(ctx context.Context, path string, timeout time.Duration) (io.Closer, error) {
+	return lock(ctx, path, timeout, (*flock.Flock).TryLockContext)
+}
+
+// LockShared permits concurrent readers while excluding Lock on the same path.
+func LockShared(ctx context.Context, path string, timeout time.Duration) (io.Closer, error) {
+	return lock(ctx, path, timeout, (*flock.Flock).TryRLockContext)
+}
+
+func lock(ctx context.Context, path string, timeout time.Duration, try func(*flock.Flock, context.Context, time.Duration) (bool, error)) (io.Closer, error) {
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	l := flock.New(path, flock.SetPermissions(0o600))
-	ok, err := l.TryLockContext(ctx, 50*time.Millisecond)
+	ok, err := try(l, ctx, 50*time.Millisecond)
 	switch {
 	case err != nil:
 		return nil, fmt.Errorf("disk: lock %s: %w", filepath.Base(path), err)

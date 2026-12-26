@@ -122,10 +122,11 @@ func (s *Scheduler) RunNow(ctx context.Context, j Job) Run {
 	default:
 		r.Status, r.Codes = StatusFailed, failure.Classify(err)
 	}
-	persist := context.WithoutCancel(ctx)
+	persist, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer stop()
 	if s.o.History != nil {
 		if herr := s.o.History.Record(persist, r); herr != nil {
-			s.o.Logger.WarnContext(ctx, "job history not recorded", slog.String("job", j.Name), slog.Any("error", herr))
+			s.o.Logger.WarnContext(ctx, "job history not recorded", slog.String("job", j.Name), slog.String("code", string(failure.Primary(herr))))
 		}
 	}
 	if r.Status == StatusFailed {
@@ -136,7 +137,7 @@ func (s *Scheduler) RunNow(ctx context.Context, j Job) Run {
 		})
 		if eerr == nil {
 			if perr := event.Emit(persist, s.o.Events, e); perr != nil {
-				s.o.Logger.WarnContext(ctx, "job failure event not delivered", slog.String("job", j.Name), slog.Any("error", perr))
+				s.o.Logger.WarnContext(ctx, "job failure event not delivered", slog.String("job", j.Name), slog.String("code", string(failure.Primary(perr))))
 			}
 		}
 	}
