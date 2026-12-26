@@ -39,7 +39,20 @@ func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	checkSelected := func(pin, want string) {
+		t.Helper()
+		if err := environment.Read(ctx, path, func(db *sql.DB) error {
+			run, err := environment.SelectRun(ctx, db, "backup", pin, device.Selector{})
+			if run.ID != want {
+				t.Errorf("pin %q: run %q, want %q", pin, run.ID, want)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	check := func(id string) {
+		checkSelected("", id)
 		t.Helper()
 		cfg, err := environment.Configuration(ctx, path, d)
 		if err != nil || cfg.Text != id {
@@ -59,6 +72,9 @@ func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
 	if err := db.Save(ctx, environment.Collection{ID: "0", Module: "backup", Started: start.Add(2 * time.Nanosecond), Devices: []environment.Member{failed}}); err != nil {
 		t.Fatal(err)
 	}
+	checkSelected("", "0")
+	checkSelected("z", "z")
+	checkSelected("none", "")
 	if got, err := environment.CurrentMembers(ctx, path, "backup", nil); err != nil || len(got) != 1 || got[0].Receipt.Failure != failure.CodeIncomplete {
 		t.Fatalf("failure hidden by stale success: %+v, %v", got, err)
 	}

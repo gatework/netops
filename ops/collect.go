@@ -137,9 +137,12 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		opErr = failure.New(failure.CodeUnsupported, "collect")
 	} else {
 		opErr, closeErr = r.Dialer.Open(ctx, d, func(ctx context.Context, s Session) error {
-			c, err := s.Collect(ctx, commands)
-			fresh, err = BindCapture(d, c, err)
-			return errors.Join(err, checkCommands(fresh, commands))
+			var err error
+			fresh, err = collectCommands(ctx, s, d, commands)
+			if err = errors.Join(err, checkCommands(fresh, commands)); err != nil {
+				return err
+			}
+			return collectOptional(ctx, s, d, r.Probes, &fresh)
 		})
 	}
 	key := cache.DeviceKey(d, d.Labels["view"])
@@ -205,4 +208,28 @@ func storageError(err error) error {
 		return failure.Wrap(failure.CodeStorage, "collect", err)
 	}
 	return nil
+}
+
+func collectOptional(ctx context.Context, s Session, d device.Device, p Probes, fresh *capture.Capture) error {
+	probes, ok := p.(OptionalProbes)
+	if !ok || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	var commands []string
+	for _, cmd := range probes.OptionalCommands(d) {
+		if _, seen := fresh.Output(cmd); !seen && cmd != "" && !slices.Contains(commands, cmd) {
+			commands = append(commands, cmd)
+		}
+	}
+	if len(commands) == 0 {
+		return nil
+	}
+	part, err := collectCommands(ctx, s, d, commands)
+	fresh.Outputs = append(fresh.Outputs, part.Outputs...)
+	// Rejected or unavailable supplementary reads leave the required
+	// evidence usable. Identity, contract and cancellation errors are fatal.
+	if slices.Contains(failure.Classify(err), failure.CodeProtocol) || failure.Cancelled(err) {
+		return err
+	}
+	return ctx.Err()
 }

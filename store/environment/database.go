@@ -135,6 +135,12 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
 			return errors.New("environment: destination is a different environment or public export")
 		}
 	}
+	// Install this additive index on first write to existing private stores.
+	// Read-only archives continue to work without an upgrade.
+	if _, err = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS collections_newest ON collections(
+ module,coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC)`); err != nil {
+		return fmt.Errorf("environment: index collection history: %w", err)
+	}
 	return errors.Join(tx.Commit())
 }
 

@@ -254,3 +254,32 @@ func TestDeployRechecksApprovalBetweenWaves(t *testing.T) {
 		t.Fatalf("expired approval: err=%v stopped=%v pending=%d opens=%d gate=%+v", err, rep.Stopped, len(rep.Pending), dial.Opens(), rep.Gate)
 	}
 }
+
+func TestDeployRevokedBeforeSaveAndCloseFailure(t *testing.T) {
+	t.Parallel()
+	dial, devs := lab(1, "hostname sw")
+	dial.CloseErr = failure.New(failure.CodeClosed, "close")
+	dev := devs["sw1"]
+	j := &journals{}
+	req := ops.DeployRequest[fake.Config]{
+		Mode: apply.ModeExecute, Plans: plans(t, 1, "ntp 1", devs),
+		Dialer: dial, Read: fake.Read, Journal: j.For, Save: true,
+		Reauthorize: func(device.Device) error {
+			if len(dev.Writes()) > 0 {
+				return ops.ErrUnauthorized
+			}
+			return nil
+		},
+	}
+	rep, err := ops.Deploy(t.Context(), req)
+	if err != nil || rep.Succeeded() || len(rep.Waves) != 1 || len(rep.Waves[0].Outcomes) != 1 {
+		t.Fatal(rep, err)
+	}
+	o := rep.Waves[0].Outcomes[0]
+	r := j.last("chg/sw1")
+	if r.Stage != apply.StageSave || r.Status != apply.StatusUncertain || r.Acked != 1 ||
+		!r.Observed.Valid() || !slices.Contains(o.Codes, failure.CodeRejected) || !slices.Contains(o.Codes, failure.CodeClosed) ||
+		o.Saved || len(dev.Saved()) != 0 || len(dev.Writes()) != 1 || dial.Opens() != 1 {
+		t.Fatalf("unexpected write, save or final outcome: %+v", o)
+	}
+}

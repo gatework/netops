@@ -305,6 +305,19 @@ func Logger(w io.Writer, level string, json bool) (*slog.Logger, error) {
 	return slog.New(slog.NewTextHandler(w, o)), nil
 }
 
+// OperationLogger configures optional JSON diagnostics for personal entry points.
+// The environment value is never reflected in an error.
+func OperationLogger(w io.Writer, level string) (*slog.Logger, error) {
+	switch level {
+	case "", "off":
+		return slog.New(slog.DiscardHandler), nil
+	case "debug", "info", "warn", "error":
+		return Logger(w, level, true)
+	default:
+		return nil, fmt.Errorf("%w: invalid GATEWORK_LOG_LEVEL", ErrConfig)
+	}
+}
+
 // MaxActiveDevices bounds parallel device sessions.
 const MaxActiveDevices = 500
 

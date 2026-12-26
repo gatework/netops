@@ -24,6 +24,7 @@ func TestEarlyMachineFailureUsesDeclaredContract(t *testing.T) {
 		want   string
 	}{
 		{"required", []string{"--json"}, 2, cli.WithIssue(errors.New("sensitive-input"), "output", "required"), false, "invalid_arguments"},
+		{"deadline", []string{"--json"}, 1, context.DeadlineExceeded, false, "timeout"},
 		{"interrupt", []string{"--format", "json"}, 130, nil, true, "interrupted"},
 		{"positional", []string{"--", "--json"}, 2, cli.ErrUsage, false, ""},
 		{"flag_value", []string{"--label", "--json"}, 2, cli.ErrUsage, false, ""},

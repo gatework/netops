@@ -143,16 +143,18 @@ type RollbackRequest[C any] struct {
 	Plan       *RollbackPlan[C]
 	Governance Governance
 	Authorize  func(device.Device) error
-	Leases     *lease.Manager
-	Holder     lease.Holder
-	LeaseTTL   time.Duration
-	Dialer     Dialer
-	Read       func(ctx context.Context, s Session, p *change.Plan[C]) (C, error)
-	Journal    apply.Journal
-	Mode       apply.Mode
-	Redact     secret.Redactor
-	Now        func() time.Time
-	Notify     Notify
+	// Reauthorize optionally rechecks a revocable grant before each operation.
+	Reauthorize func(device.Device) error
+	Leases      *lease.Manager
+	Holder      lease.Holder
+	LeaseTTL    time.Duration
+	Dialer      Dialer
+	Read        func(ctx context.Context, s Session, p *change.Plan[C]) (C, error)
+	Journal     apply.Journal
+	Mode        apply.Mode
+	Redact      secret.Redactor
+	Now         func() time.Time
+	Notify      Notify
 }
 
 // Rollback executes one independently approved restoration, under a new lease.
@@ -184,7 +186,7 @@ func Rollback[C any](ctx context.Context, r RollbackRequest[C]) (apply.Record, e
 	if !governance.Gate(policy, req).Allowed {
 		return apply.Record{}, ErrDenied
 	}
-	deployment := DeployRequest[C]{rollback: p, Leases: r.Leases, Holder: r.Holder, LeaseTTL: r.LeaseTTL, Dialer: r.Dialer,
+	deployment := DeployRequest[C]{rollback: p, Leases: r.Leases, Holder: r.Holder, LeaseTTL: r.LeaseTTL, Dialer: r.Dialer, Reauthorize: r.Reauthorize,
 		Read: r.Read, Journal: func(*change.Plan[C]) apply.Journal { return r.Journal }, Mode: r.Mode, Redact: r.Redact, Now: r.Now, Notify: r.Notify}
 	deployment.prepareLeases(p.digest)
 	d := p.Target()

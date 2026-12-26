@@ -18,6 +18,7 @@ func TestClassify(t *testing.T) {
 		want []failure.Code
 	}{
 		{"nil", nil, nil},
+		{"invalid code", failure.New("private-code", "test"), []failure.Code{failure.CodeInternal}},
 		{"unknown is internal", errors.New("boom"), []failure.Code{failure.CodeInternal}},
 		{"wrapped code", fmt.Errorf("x: %w", failure.New(failure.CodeAuth, "login")), []failure.Code{failure.CodeAuth}},
 		{"context", fmt.Errorf("x: %w", context.DeadlineExceeded), []failure.Code{failure.CodeTimeout}},

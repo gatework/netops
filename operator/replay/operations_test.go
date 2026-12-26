@@ -1,0 +1,194 @@
+package replay
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/capture"
+	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/store/environment"
+)
+
+func fixture(t *testing.T) (string, environment.Member) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("GATEWORK_DATA_HOME", home)
+	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
+	t.Setenv("GATEWORK_ENVIRONMENT", "other")
+	d := device.Device{ID: "one", Mgmt: netip.MustParseAddr("192.0.2.11"), Platform: "example"}
+	at := time.Date(2025, 1, 1, 0, 0, 0, 0, time.UTC)
+	out := capture.Output{Command: "read", Raw: "private", RecordedAt: at}
+	proof := cache.CommandReceipt{Command: out.Command, Digest: out.Digest(), ObservedAt: at, Source: cache.SourceCollected}
+	r := cache.Receipt{Device: d, Source: proof.Source, Dimensions: []cache.DimensionReceipt{{Dimension: "sample", Status: evidence.StatusComplete, ObservedAt: at, Source: proof.Source, Commands: []cache.CommandReceipt{proof}}}}
+	m, err := environment.AttestedMember(r, capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{out}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return bootstrap.VersionedDir(home), m
+}
+
+func TestBoundDirectory(t *testing.T) {
+	t.Setenv("HOME", "")
+	root, m := fixture(t)
+	ctx := t.Context()
+	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Now()
+	publish := func(id, mod string) {
+		t.Helper()
+		if err := environment.Publish(ctx, root, "lab", environment.Collection{ID: id, Module: mod, Started: at, Devices: []environment.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("a", "unit")
+	publish("b", "unit")
+	publish("foreign", "other")
+	call := func(op string, args object, status string) object {
+		t.Helper()
+		doc, err := reg.Call(ctx, "unit."+op, args, nil)
+		if err != nil || doc["status"] != status {
+			t.Fatalf("got %v err %v", doc, err)
+		}
+		return doc
+	}
+	first := call("collections", object{"limit": 1}, "ok")
+	if first["result"].(batches).NextBefore != "b" {
+		t.Fatal(first)
+	}
+	publish("c", "unit")
+	next := call("collections", object{"limit": 1, "before": "b"}, "ok")
+	if rows := next["result"].(batches).Collections; len(rows) != 1 || rows[0].ID != "a" {
+		t.Fatal(next)
+	}
+	call("collections", object{"before": "foreign"}, "partial")
+	call("members", object{"collection_id": "foreign"}, "partial")
+	got := call("members", object{"collection_id": "a"}, "ok")
+	if rows := got["result"].(members).Members; len(rows) != 1 || rows[0].Key != m.Receipt.DeviceKey() || rows[0].Observations != 1 {
+		t.Fatal(got)
+	}
+	for _, input := range []object{{"environment": "other"}, {"limit": 0}, {"limit": 101}, {"offset": 1}, {"before": ".."}} {
+		if _, err := reg.Call(ctx, "unit.collections", input, nil); !errors.Is(err, operator.ErrArguments) {
+			t.Fatal(input, err)
+		}
+	}
+	op, _ := reg.Lookup("unit.collections")
+	scoped := op.WithDeviceAuthorization(ctx, func(string, device.Device) bool { return true })
+	if _, err := op.Invoke(scoped, nil); !errors.Is(err, operator.ErrDenied) {
+		t.Fatal(err)
+	}
+	if _, err := op.Invoke(ctx, object{"limit": -1}); !errors.Is(err, operator.ErrArguments) {
+		t.Fatal(err)
+	}
+}
+
+func TestExplicitRefresh(t *testing.T) {
+	_, _ = fixture(t)
+	var calls int
+	var publications []string
+	var status string
+	var cancel context.CancelFunc
+	collect := operator.Operation{ID: "unit.collect", Effect: "collect", InputSchema: object{"type": "object", "additionalProperties": false, "properties": object{"select": object{}, "exclude": object{}, "max-age": object{}, "native-only": object{}}}, OutputSchema: operator.ResultSchema(), Invoke: func(ctx context.Context, input object) (object, error) {
+		calls++
+		if input["native-only"] != true || input["max-age"] != "0s" || !slices.Equal(input["select"].([]string), []string{"site=lab"}) || !slices.Equal(input["exclude"].([]string), []string{"id=one"}) {
+			t.Fatalf("collector arguments %v", input)
+		}
+		evidence.Published(ctx, "elsewhere", "collection_id", "unrelated")
+		for _, id := range publications {
+			evidence.Published(ctx, "unit", "collection_id", id)
+		}
+		if cancel != nil {
+			cancel()
+			return nil, ctx.Err()
+		}
+		return object{"schema": "unit.collect.v1", "status": status, "result": nil, "issues": []any{}, "next_actions": []any{}, "evidence": []any{}}, nil
+	}}
+	reg, err := operator.NewRegistry(Operations([]operator.Operation{collect}, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _ := reg.Lookup("unit.refresh")
+	input := object{"select": []string{"site=lab"}, "exclude": []string{"id=one"}}
+	if _, err := reg.Call(t.Context(), op.ID, input, nil); !errors.Is(err, operator.ErrDenied) {
+		t.Fatal(err)
+	}
+	for _, args := range []object{nil, {"select": []string{}}, {"select": []string{" "}}, {"select": []string{"role=edge"}, "environment": "other"}, {"select": []string{"site=lab"}, "max_age_seconds": 1}} {
+		if _, err := op.Invoke(t.Context(), args); !errors.Is(err, operator.ErrArguments) {
+			t.Fatalf("invalid direct input %v: %v", args, err)
+		}
+	}
+	if calls != 0 {
+		t.Fatal("rejected request was dispatched")
+	}
+	for _, tc := range []struct {
+		published        []string
+		status, want, id string
+	}{
+		{nil, "ok", "partial", ""},
+		{[]string{"first", "other"}, "ok", "partial", ""},
+		{[]string{"first", "first"}, "ok", "ok", "first"},
+		{[]string{"second"}, "failed", "partial", "second"},
+	} {
+		publications, status = tc.published, tc.status
+		doc, err := reg.Call(t.Context(), op.ID, input, operator.Grants{"collect": true})
+		if err != nil || doc["status"] != tc.want || doc["result"].(publication).CollectionID != tc.id {
+			t.Fatalf("output %v %v", doc, err)
+		}
+	}
+	var received string
+	ctx := evidence.ObservePublications(t.Context(), func(module, field, id string) {
+		if module == "unit" && field == "collection_id" {
+			received = id
+		}
+	})
+	ctx, cancel = context.WithCancel(ctx)
+	defer cancel()
+	publications = []string{"third"}
+	if _, err := reg.Call(ctx, op.ID, input, operator.Grants{"collect": true}); !errors.Is(err, context.Canceled) || received != "third" {
+		t.Fatal(received, err)
+	}
+}
+
+func TestModelRejectsUnboundEvidence(t *testing.T) {
+	root, m := fixture(t)
+	if err := environment.Publish(t.Context(), root, "lab", environment.Collection{ID: "sample", Module: "unit", Devices: []environment.Member{m}}); err != nil {
+		t.Fatal(err)
+	}
+	op := Model("unit", "test", "lab", true, []string{"facts"}, func(context.Context, Request) (Page[string], error) {
+		return Page[string]{Rows: []string{"private"}, Total: 1, Evidence: []string{"not-a-proof"}}, nil
+	})
+	args := object{"collection_id": "sample", "device_key": m.Receipt.DeviceKey()}
+	if doc, err := op.Invoke(t.Context(), args); !errors.Is(err, operator.ErrResult) || doc != nil {
+		t.Fatal(doc, err)
+	}
+	args["table"] = "raw"
+	if _, err := op.Invoke(t.Context(), args); !errors.Is(err, operator.ErrArguments) {
+		t.Fatal(err)
+	}
+}
+
+func TestLegacyCaptureWithoutProof(t *testing.T) {
+	root, m := fixture(t)
+	m.Receipt.Source = cache.SourceStored
+	m.Receipt.Dimensions[0].Commands = nil
+	if err := environment.Publish(t.Context(), root, "lab", environment.Collection{ID: "legacy", Module: "unit", Devices: []environment.Member{m}}); err != nil {
+		t.Fatal(err)
+	}
+	op := Model("unit", "legacy", "lab", true, []string{"facts"}, func(context.Context, Request) (Page[string], error) {
+		t.Fatal("decoded a body without a command witness")
+		return Page[string]{}, nil
+	})
+	doc, err := op.Invoke(t.Context(), object{"collection_id": "legacy", "device_key": m.Receipt.DeviceKey()})
+	if err != nil || doc["status"] != "partial" || doc["issues"].([]object)[0]["code"] != "receipt_unverified" || len(doc["evidence"].([]string)) != 0 {
+		t.Fatalf("legacy replay %v %v", doc, err)
+	}
+}

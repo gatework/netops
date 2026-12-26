@@ -28,11 +28,12 @@ type Collection struct {
 
 // Member preserves selection even when acquisition failed.
 type Member struct {
-	Device    device.Device
-	Capture   capture.Capture
-	Receipt   cache.Receipt
-	Locations []Location
-	Findings  []Finding
+	Projection []byte `json:",omitempty"` // Versioned private domain facts, tied to this receipt.
+	Device     device.Device
+	Capture    capture.Capture
+	Receipt    cache.Receipt
+	Locations  []Location
+	Findings   []Finding
 }
 
 // Location is a sourced endpoint claim from a domain projection.
@@ -200,6 +201,14 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 	if err = exec(ctx, tx, "INSERT INTO private_members VALUES(?,?,?,?,?)", run, key, string(dev), string(receipt), m.Capture.Prompt); err != nil {
 		return err
 	}
+	if len(m.Projection) != 0 {
+		if _, err := MatchCommands(m.Receipt, m.Capture); err != nil {
+			return err
+		}
+		if err := saveProjection(ctx, tx, c, key, receipt, m.Projection); err != nil {
+			return err
+		}
+	}
 	for i, o := range m.Capture.Outputs {
 		if err = saveOutput(ctx, tx, run, key, i, o); err != nil {
 			return err
@@ -310,10 +319,14 @@ func (m *Member) SourceObservation(collection string, refs []evidence.SourceRef)
 	if len(refs) != 1 {
 		return ""
 	}
+	var id string
 	for i, o := range m.Capture.Outputs {
 		if o.Command == refs[0].Command && o.Digest() == refs[0].Digest {
-			return ObservationID(collection, cache.DeviceKey(m.Device, m.Device.Labels["view"]), i)
+			if id != "" || !o.OK() {
+				return ""
+			}
+			id = ObservationID(collection, cache.DeviceKey(m.Device, m.Device.Labels["view"]), i)
 		}
 	}
-	return ""
+	return id
 }

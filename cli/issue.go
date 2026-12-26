@@ -39,6 +39,8 @@ func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []str
 			issue = term.Issue{Code: "invalid_arguments", Field: missingValue.GetFlag().Name, Reason: "required"}
 		case unknown != nil:
 			issue = term.Issue{Code: "invalid_arguments", Reason: "unknown_field"}
+		case errors.Is(err, context.DeadlineExceeded):
+			issue.Code = "timeout"
 		case errors.Is(err, context.Canceled):
 			issue.Code = "interrupted"
 		case errors.Is(err, bootstrap.ErrConfig):

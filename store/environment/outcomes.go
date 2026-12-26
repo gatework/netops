@@ -1,0 +1,134 @@
+package environment
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/gatework/netops/assess"
+)
+
+// Object identities and policy fingerprints belong only in private backups.
+// Installation on first use allows reading earlier v1 environments unchanged.
+const outcomeTable = `CREATE TABLE IF NOT EXISTS private_outcomes(
+ collection_id TEXT NOT NULL, device_key TEXT NOT NULL, rule TEXT NOT NULL, subject TEXT NOT NULL,
+ policy TEXT NOT NULL, status TEXT NOT NULL, severity TEXT NOT NULL, observation_id TEXT, observed_at TEXT NOT NULL,
+ PRIMARY KEY(collection_id,device_key,rule,subject),
+ FOREIGN KEY(collection_id,device_key) REFERENCES members,
+ FOREIGN KEY(collection_id,device_key,observation_id) REFERENCES observations(collection_id,device_key,observation_id)
+) WITHOUT ROWID`
+
+// PublishOutcomes attaches object-level outcomes to the collection used for assessment.
+// Repeating a write is safe only for the identical outcome and policy.
+func PublishOutcomes(ctx context.Context, root, name, id string, rows []assess.Observation) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	return PublishEvaluation(ctx, root, name, id, nil, rows)
+}
+
+func recordOutcomes(ctx context.Context, tx *sql.Tx, id string, rows []assess.Observation) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	if err := exec(ctx, tx, outcomeTable); err != nil {
+		return err
+	}
+	var previous int
+	if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM private_outcomes WHERE collection_id=?", id).Scan(&previous); err != nil {
+		return fmt.Errorf("environment: count outcomes: %w", err)
+	}
+	if previous != 0 && previous != len(rows) {
+		return errors.New("environment: changed evaluation size")
+	}
+	seen := make(map[[3]string]bool, len(rows))
+	for _, o := range rows {
+		k := [3]string{o.DeviceKey, o.Rule, o.Subject}
+		if seen[k] {
+			return errors.New("environment: duplicate evaluation object")
+		}
+		seen[k] = true
+		if o.Rule == "" || o.DeviceKey == "" || o.Subject == "" || o.Status == "" || id == "" {
+			return errors.New("environment: missing outcome identity or status")
+		}
+		r, err := tx.ExecContext(ctx, `INSERT INTO private_outcomes SELECT ?,?,?,?,?,?,?,nullif(?,''),?
+     WHERE ?=0 OR EXISTS(SELECT 1 FROM private_outcomes WHERE collection_id=? AND device_key=? AND rule=? AND subject=?)
+     ON CONFLICT(collection_id,device_key,rule,subject) DO UPDATE SET status=excluded.status
+     WHERE policy=excluded.policy AND status=excluded.status AND severity=excluded.severity AND observation_id IS excluded.observation_id AND observed_at=excluded.observed_at`,
+			id, o.DeviceKey, o.Rule, o.Subject, o.Policy, o.Status, o.Severity, o.ObservationID, utc(o.ObservedAt), previous, id, o.DeviceKey, o.Rule, o.Subject)
+		if err != nil {
+			return fmt.Errorf("environment: store outcome: %w", err)
+		}
+		if n, err := r.RowsAffected(); err != nil || n != 1 {
+			return errors.New("environment: conflicting outcome")
+		}
+	}
+	return nil
+}
+
+// Outcomes reads a single assessment. Missing private evidence never means pass.
+func Outcomes(ctx context.Context, path string, ref CollectionRef) ([]assess.Observation, error) {
+	return OutcomesFor(ctx, path, ref, nil)
+}
+
+// OutcomesFor restricts replay to pinned device keys. A nil slice selects the
+// whole evaluation. An empty non-nil slice never broadens to all devices.
+func OutcomesFor(ctx context.Context, path string, ref CollectionRef, keys []string) ([]assess.Observation, error) {
+	if keys != nil && len(keys) == 0 {
+		return nil, ErrReplayUnavailable
+	}
+	var out []assess.Observation
+	err := Read(ctx, path, func(db *sql.DB) error {
+		var ok bool
+		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata,collections WHERE private=1 AND environment=? AND module=? AND collection_id=?)
+   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='private_outcomes')`, ref.Environment, ref.Module, ref.ID).Scan(&ok); err != nil {
+			return fmt.Errorf("environment: assessment source: %w", err)
+		}
+		if !ok {
+			return ErrReplayUnavailable
+		}
+		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at FROM private_outcomes WHERE collection_id=?`
+		args := []any{ref.ID}
+		if keys != nil {
+			raw, err := json.Marshal(keys)
+			if err != nil {
+				return fmt.Errorf("environment: assessment identities: %w", err)
+			}
+			query += " AND device_key IN (SELECT value FROM json_each(?))"
+			args = append(args, string(raw))
+		}
+		rows, err := db.QueryContext(ctx, query+" ORDER BY device_key,rule,subject", args...)
+		if err != nil {
+			return fmt.Errorf("environment: outcomes: %w", err)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var o assess.Observation
+			var at string
+			if err := rows.Scan(&o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &o.Severity, &o.ObservationID, &at); err != nil {
+				return fmt.Errorf("environment: outcome: %w", err)
+			}
+			if at != "" {
+				o.ObservedAt, err = time.Parse(time.RFC3339Nano, at)
+				if err != nil {
+					return errors.New("environment: invalid observation time")
+				}
+			}
+			out = append(out, o)
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("environment: outcomes: %w", err)
+		}
+		if len(out) == 0 {
+			return ErrReplayUnavailable
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}

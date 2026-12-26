@@ -1,0 +1,54 @@
+package cli
+
+import (
+	"io"
+
+	"github.com/gatework/netops/term"
+)
+
+// Delivery owns a single command's output, including the final JSON footer.
+// Create one per invocation and defer Finish with the named exit code.
+type Delivery struct {
+	Output  *term.CommandOutput
+	writer  *OutputWriter
+	diag    io.Writer
+	sent    bool
+	attempt string
+}
+
+// NewDelivery detects failed and short writes even in legacy text renderers.
+func NewDelivery(out, diag io.Writer) *Delivery {
+	w := CheckedWriter(out)
+	return &Delivery{Output: term.NewCommandOutput(w), writer: w, diag: diag}
+}
+
+// Sent records a durable attempt whose result must be checked before retry.
+// Only the generated attempt ID is safe to use here.
+func (d *Delivery) Sent(attempt string) {
+	if d != nil {
+		d.sent = true
+		d.attempt = attempt
+	}
+}
+
+// WasSent reports whether an execution reached a device.
+func (d *Delivery) WasSent() bool { return d != nil && d.sent }
+
+// Err reports the first output failure.
+func (d *Delivery) Err() error { return d.writer.Err() }
+
+// Finish preserves an uncertain execution even if the last write also fails.
+func (d *Delivery) Finish(code *int) {
+	uncertain := *code == term.ExitUndecided
+	d.Output.Finish(code)
+	lost := d.Err() != nil
+	switch {
+	case uncertain || lost && d.sent:
+		*code = term.ExitUndecided
+		if lost && d.sent && d.diag != nil {
+			_ = term.Printf(d.diag, "回执输出失败，请先复核执行 ID %s，勿重复下发\n", term.SingleLine(d.attempt))
+		}
+	case lost:
+		*code = term.ExitError
+	}
+}

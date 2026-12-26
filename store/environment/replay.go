@@ -93,13 +93,13 @@ func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error)
 		return m, errors.New("environment: replay identity mismatch")
 	}
 	m.Capture.Host, m.Capture.DeviceKey = m.Device.Mgmt, key
-	rows, err := db.QueryContext(ctx, `SELECT o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body FROM observations o LEFT JOIN private_outputs p USING(observation_id) LEFT JOIN bodies b ON b.digest=p.digest WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`, id, key)
+	rows, err := db.QueryContext(ctx, `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body FROM observations o LEFT JOIN private_outputs p USING(observation_id) LEFT JOIN bodies b ON b.digest=p.digest WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`, id, key)
 	if err != nil {
 		return m, fmt.Errorf("environment: replay commands: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		o, err := loadOutput(rows, len(m.Capture.Outputs))
+		o, err := loadOutput(rows, id, key, len(m.Capture.Outputs))
 		if err != nil {
 			return m, err
 		}
@@ -108,15 +108,19 @@ func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error)
 	return m, errors.Join(rows.Err())
 }
 
-func loadOutput(rows *sql.Rows, pos int) (capture.Output, error) {
+func loadOutput(rows *sql.Rows, id, key string, pos int) (capture.Output, error) {
 	var o capture.Output
 	var n, size int
-	var cmdDigest, digest, at string
+	var observation, status, cmdDigest, digest, at string
 	var before, after *string
-	if err := rows.Scan(&n, &cmdDigest, &at, &digest, &size, &o.Command, &o.Prompt, &before, &after, &o.Duration, &o.Failure, &o.Raw); err != nil {
+	if err := rows.Scan(&observation, &status, &n, &cmdDigest, &at, &digest, &size, &o.Command, &o.Prompt, &before, &after, &o.Duration, &o.Failure, &o.Raw); err != nil {
 		return o, fmt.Errorf("environment: read command: %w", err)
 	}
-	if n != pos || size != len(o.Raw) || string(o.Digest()) != digest || string(evidence.DigestString(o.Command)) != cmdDigest || (before == nil) != (after == nil) {
+	expected := "complete"
+	if !o.OK() {
+		expected = "failed"
+	}
+	if observation != ObservationID(id, key, pos) || status != expected || n != pos || size != len(o.Raw) || string(o.Digest()) != digest || string(evidence.DigestString(o.Command)) != cmdDigest || (before == nil) != (after == nil) {
 		return o, errors.New("environment: observation integrity mismatch")
 	}
 	if before != nil {
