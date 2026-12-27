@@ -114,6 +114,10 @@ func DecodeFile(body []byte) ([]device.Device, error) {
 	}
 	out := make([]device.Device, len(f.Devices))
 	for i, d := range f.Devices {
+		if f.Defaults.ExecutionOwner != "" && d.ExecutionOwner != "" && d.ExecutionOwner != f.Defaults.ExecutionOwner {
+			return nil, fmt.Errorf("%w: conflicting execution_owner at devices[%d]", ErrInvalid, i)
+		}
+		d.ExecutionOwner = cmpOr(d.ExecutionOwner, f.Defaults.ExecutionOwner)
 		d.Platform = cmpOr(d.Platform, f.Defaults.Platform)
 		d.Vendor = cmpOr(d.Vendor, f.Defaults.Vendor)
 		d.Role = cmpOr(d.Role, f.Defaults.Role)

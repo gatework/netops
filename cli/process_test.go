@@ -192,3 +192,75 @@ func TestOperationLoggerUsesRequestScope(t *testing.T) {
 		}
 	}
 }
+
+func TestPanicBeforeOutcomeIsCorrelatedAndPrivate(t *testing.T) {
+	t.Parallel()
+	for _, sent := range []bool{false, true} {
+		var body, diag bytes.Buffer
+		d := NewDelivery(&body, &diag)
+		root := &cobra.Command{Use: "tool"}
+		root.AddCommand(&cobra.Command{Use: "read", Run: func(*cobra.Command, []string) {
+			if sent {
+				d.Sent("attempt")
+			}
+			panic("private payload")
+		}})
+		root.SetOut(d.Output)
+		root.SetArgs([]string{"read", "--json"})
+		Configure(root)
+		ctx := term.WithRequestID(t.Context(), "request")
+		code := func() (code int) {
+			defer d.Finish(&code)
+			_, _ = Execute(ctx, root)
+			return 0
+		}()
+		want, status := term.ExitError, "failed"
+		if sent {
+			want, status = term.ExitUndecided, "needs_review"
+		}
+		if code != want || strings.Contains(body.String()+diag.String(), "private") {
+			t.Fatalf("unsafe panic outcome %d %s %s", code, &body, &diag)
+		}
+		for _, data := range [][]byte{body.Bytes(), diag.Bytes()} {
+			var doc map[string]any
+			if err := json.Unmarshal(data, &doc); err != nil || doc["request_id"] != "request" || doc["operation"] != "tool.read" {
+				t.Fatalf("lost panic context: %s %v", data, err)
+			}
+		}
+		if !strings.Contains(body.String(), "internal_error") || !strings.Contains(body.String(), status) {
+			t.Fatalf("outcome: %s", &body)
+		}
+	}
+}
+
+func TestOperationLoggerUsesOnlyProcessContext(t *testing.T) {
+	t.Parallel()
+	if OperationLogger(t.Context()).Enabled(t.Context(), slog.LevelError) {
+		t.Fatal("linked caller should own its logging policy")
+	}
+	for _, level := range []string{"off", "info"} {
+		var buf bytes.Buffer
+		ctx := term.WithRequestID(t.Context(), "review-42")
+		code := runLogged(ctx, &buf, level, func(ctx context.Context) int {
+			OperationLogger(ctx).With("module", "fabric", "operation", "fabric.change.apply").InfoContext(ctx, "deployment", "stage", "switch_finished")
+			recordCommand(ctx, "fabric.change.apply", nil)
+			return term.ExitOK
+		})
+		if code != term.ExitOK || level == "off" && buf.Len() != 0 {
+			t.Fatalf("level=%s code=%d logs=%s", level, code, &buf)
+		}
+		if level == "off" {
+			continue
+		}
+		lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte{'\n'})
+		if len(lines) != 2 {
+			t.Fatalf("expected stage and completion: %s", &buf)
+		}
+		for i, line := range lines {
+			var row map[string]any
+			if json.Unmarshal(line, &row) != nil || row["operation"] != "fabric.change.apply" || row["module"] != "fabric" || row["request_id"] != "review-42" || bytes.Count(line, []byte(`"request_id"`)) != 1 || row["stage"] != []string{"switch_finished", "finished"}[i] {
+				t.Fatalf("invalid correlation: %s", line)
+			}
+		}
+	}
+}

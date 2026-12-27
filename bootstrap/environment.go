@@ -18,6 +18,8 @@ import (
 // Environment describes the common sources and connection settings for one network.
 type Environment struct {
 	Name string `yaml:"-"`
+	// ExecutionOwner is the environment's explicit device-write authority.
+	ExecutionOwner string `yaml:"execution_owner,omitempty" json:"execution_owner,omitempty"`
 	// NameSource and Path identify the selection and the profile that was read.
 	NameSource string        `yaml:"-" json:"-"`
 	Path       string        `yaml:"-" json:"-"`
@@ -28,6 +30,20 @@ type Environment struct {
 	ConfigTTL  time.Duration `yaml:"config_ttl"`
 	// RuntimeTTL controls reuse of runtime observations. Unset inherits ConfigTTL.
 	RuntimeTTL time.Duration `yaml:"runtime_ttl"`
+}
+
+// OwnerFor resolves the sole execution owner. A disagreement is never
+// resolved by precedence. Missing or invalid declarations are read-only.
+func (e Environment) OwnerFor(deviceOwner string) string {
+	if e.ExecutionOwner != "" && deviceOwner != "" && e.ExecutionOwner != deviceOwner {
+		return ""
+	}
+	switch owner := cmp.Or(deviceOwner, e.ExecutionOwner); owner {
+	case "cli", "motor":
+		return owner
+	default:
+		return ""
+	}
 }
 
 // SSHSettings controls the transport and device command deadlines.

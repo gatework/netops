@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [2.3.0] - 2026-12-26
+
+- 环境和设备清单新增 `execution_owner`。`Environment.OwnerFor` 仅在声明唯一且有效时返回执行方。接入变更流程时应显式处理空值，见[执行方规则](docs/mcp-readiness.md#设备变更执行方)。
+- `environment.CurrentMembersFor` 按设备和维度读取同一代缓存，分别报告损坏成员。原 `CurrentMembers` 保持严格语义。新增 `v2_locations` 视图，公开可选的区域、VRF 和 VNI，旧视图保留。详见[存储与升级说明](docs/observation-storage.md#reading-a-subset-of-the-current-cache)。
+- 批量任务发生 panic 时按内部失败处理并停止重试该任务。CLI 异常回执关联操作和请求 ID，不输出原始异常内容。已发送操作在回执不确定时继续返回退出码 4。
+
 ## [2.2.0] - 2026-12-26
 
 - 新增 `cli.RunBoundCommandProcess`，启动失败也能返回具体操作与结果版本。`cli.OperationLogger` 将采集及变更日志关联到请求，不改变全局日志设置。

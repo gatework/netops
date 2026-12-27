@@ -23,6 +23,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+//go:embed location_schema.sql
+var locationSchema string
+
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // Path resolves the environment database without touching the filesystem.
@@ -160,6 +163,17 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
 		}
 		if existing != name || !private {
 			return errors.New("environment: destination is a different environment or public export")
+		}
+	}
+	// Preserve the original public view for unscoped consumers and archives.
+	// Upgrade existing private stores atomically on the next authorized write.
+	var scoped bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v2_locations')`).Scan(&scoped); err != nil {
+		return fmt.Errorf("environment: inspect location scope: %w", err)
+	}
+	if !scoped {
+		if _, err = tx.ExecContext(ctx, locationSchema); err != nil {
+			return fmt.Errorf("environment: install location scope: %w", err)
 		}
 	}
 	// Install this additive index on first write to existing private stores.

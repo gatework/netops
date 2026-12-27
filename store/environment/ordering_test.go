@@ -75,6 +75,10 @@ func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
 	checkSelected("", "0")
 	checkSelected("z", "z")
 	checkSelected("none", "")
+	rows, err := environment.CurrentMembersFor(ctx, path, "backup", []device.Device{d}, []evidence.Dimension{"configuration"})
+	if err != nil || len(rows) != 1 || rows[0].Err != nil || rows[0].CollectionID != "0" || rows[0].Receipt.Failure != failure.CodeIncomplete || len(rows[0].Capture.Outputs) > 0 {
+		t.Fatalf("scoped replay returned stale success: %+v, %v", rows, err)
+	}
 	if got, err := environment.CurrentMembers(ctx, path, "backup", nil); err != nil || len(got) != 1 || got[0].Receipt.Failure != failure.CodeIncomplete {
 		t.Fatalf("failure hidden by stale success: %+v, %v", got, err)
 	}

@@ -372,7 +372,10 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 			return v, n, errors.Join(ctx.Err(), err)
 		}
 		n++
-		v, err = r.o.Task(ctx, d.Clone())
+		v, err = callTask(ctx, d.Clone(), r.o.Task)
+		if errors.Is(err, errWorker) {
+			return v, n, err
+		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
 			return v, n, errors.Join(ctx.Err(), err)
 		}
@@ -443,4 +446,16 @@ func (r Report[T]) Succeeded() []Result[T] { return r.SuccessfulResults() }
 // Failed reports whether any device failed or was skipped.
 func (r Report[T]) Failed() bool {
 	return slices.ContainsFunc(r.Results, func(x Result[T]) bool { return x.State != StateSucceeded })
+}
+
+var errWorker = failure.New(failure.CodeInternal, "batch")
+
+// Treat a panic as an internal failure, never as a transient device error.
+func callTask[T any](ctx context.Context, d device.Device, task func(context.Context, device.Device) (T, error)) (value T, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errWorker
+		}
+	}()
+	return task(ctx, d)
 }
