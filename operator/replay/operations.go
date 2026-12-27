@@ -61,7 +61,7 @@ func (s scope) resolve(ctx context.Context, input object) (query, error) {
 			return q, err
 		}
 	}
-	path, err := environment.Path(env.DataRoot(), q.Environment)
+	path, err := environment.Path(env.DatabaseTarget(q.Environment), q.Environment)
 	q.path = path
 	return q, err
 }

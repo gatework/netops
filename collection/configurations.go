@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
-	"path/filepath"
+
 	"slices"
 	"time"
 
@@ -25,7 +25,7 @@ import (
 type Configurations struct {
 	inventory       *device.Inventory
 	dialer          ops.Dialer
-	cacheDir        string
+	paths           bootstrap.StoragePaths
 	database        string
 	ttl             time.Duration
 	requireIdentity bool
@@ -53,7 +53,7 @@ func OpenConfigurationsWithOptions(ctx context.Context, env bootstrap.Env, profi
 		return nil, err
 	}
 	var db string
-	if root := env.DataRoot(); root != "" {
+	if root := env.DatabaseTarget(env.EnvironmentName(&profile)); root != "" {
 		db, err = environment.Path(root, env.EnvironmentName(&profile))
 		if err != nil {
 			return nil, err
@@ -62,7 +62,7 @@ func OpenConfigurationsWithOptions(ctx context.Context, env bootstrap.Env, profi
 	c := &Configurations{
 		inventory: inv,
 		dialer:    dialer,
-		cacheDir:  profile.CacheDir,
+		paths:     profile.Storage(),
 		database:  db,
 		ttl:       profile.ConfigTTL,
 	}
@@ -121,7 +121,7 @@ func (c *Configurations) Collect(ctx context.Context, d device.Device, probe fun
 	if len(out.Outputs) > 0 {
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
-		raw, saveErr := snapshot.OpenDevice(c.cacheDir, d)
+		raw, saveErr := snapshot.OpenDevice(c.paths.Cache, d)
 		if saveErr == nil {
 			saveErr = raw.MergeCommands(persist, out)
 		}
@@ -141,7 +141,7 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		obs, err := c.offline(ctx, member)
 		return obs, capture.Capture{}, err
 	}
-	a, err := archive.Open(filepath.Join(c.cacheDir, "configurations"))
+	a, err := archive.Open(c.paths.Configurations)
 	if err != nil {
 		return archive.Observation{}, capture.Capture{}, err
 	}
@@ -179,8 +179,14 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 // ReadVerified reads one standalone session with the same configuration
 // and identity requirements as a managed acquisition. It performs no writes.
 func ReadVerified(ctx context.Context, d device.Device, s ops.Session) (archive.ReadResult, error) {
-	result, _, err := readSession(ctx, d, s, true)
+	result, _, err := ReadVerifiedCapture(ctx, d, s)
 	return result, err
+}
+
+// ReadVerifiedCapture follows the same checks as ReadVerified and also returns
+// the originating command evidence. Both results refer to a single session read.
+func ReadVerifiedCapture(ctx context.Context, d device.Device, s ops.Session) (archive.ReadResult, capture.Capture, error) {
+	return readSession(ctx, d, s, true)
 }
 
 func readSession(ctx context.Context, d device.Device, s ops.Session, required bool) (archive.ReadResult, capture.Capture, error) {
@@ -254,7 +260,7 @@ func (c *Configurations) offline(ctx context.Context, d device.Device) (archive.
 }
 
 func (c *Configurations) legacyObservation(ctx context.Context, d device.Device) (archive.Observation, error) {
-	a, err := archive.OpenExisting(filepath.Join(c.cacheDir, "configurations"))
+	a, err := archive.OpenExisting(c.paths.Configurations)
 	if errors.Is(err, fs.ErrNotExist) {
 		return archive.Observation{}, archive.ErrNotFound
 	}

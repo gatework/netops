@@ -20,25 +20,17 @@
 
 ## 配置和证据目录
 
-共用环境清单、SSH 设置和有效期在 `~/.gatework/netops.yml` 的 `environments.<环境>` 中声明。模块设置位于 `~/.gatework/<工具>.yml`。读旧配置时也支持 `~/.gatework/environments/<环境>.yml`。环境引用清单、连接策略和凭据文件，工具设置引用本领域的策略、意图和显示选项。相对路径以声明它的文件为基准。进程环境覆盖凭据文件中的同名值。查看帮助或回放证据时无需加载凭据。
+根设置保存在 `$GATEWORK_HOME/gatework.yml`，未设置根时使用 `~/.gatework`。新目录先运行 `netops settings init --environment lab`。旧配置用 `netops settings migrate --from-config DIR --dry-run` 预览。布局版本与操作结果版本分开管理。
 
-每个环境使用数据根目录下的 `<环境>.sqlite` 存储带来源的采集与结构化投影。通过 `netops export -o FILE` 导出版本化 SQL 视图，通过 `netops export --private -o FILE` 备份完整数据库。设备原文文件使用 `.txt` 扩展名，单条导出需提供能核对字节和摘要的观测 ID。
+环境目录为 `environments/<环境>/`。共享设置、清单和模块 YAML 归入 `config/`，凭据单独存放于 `secrets/`。环境数据库为 `data/environment.sqlite`，持久文件使用 `data/<用途>/<模块>/`。设备租约在根级 `shared/leases/`。完整目录见[布局 v3](layout-v3.md)。
 
-v2 的默认数据根为 `~/.local/share/gatework/v2`。文件归档位于其下的 `environments/lab` 目录。旧版私有数据仅供旧版工具查看。
-
-| 相对位置 | 用途 |
-|---|---|
-| `cache/` | 可刷新的设备配置和运行观测 |
-| `snapshots/<ID>/` | 固定证据、设备身份、观测时间及缺失记录 |
-| `tools/<工具>/` | 台账、历史、变更计划、批次和执行回执 |
-
-`GATEWORK_CONFIG_HOME` 和 `GATEWORK_DATA_HOME` 分别覆盖设置根和数据根的父目录。`GATEWORK_DATA_HOME=/srv/gatework` 会使用 `/srv/gatework/v2`。跨工具的设备变更租约位于数据根的 `leases/`，继续使用同一租约根协调在线写设备。清理缓存时只处理可重建资料，快照、数据库、录像和执行记录各自管理。设置导入支持预览。升级时先停止旧版写入者，再用新版重新采集。
+`netops export -o FILE` 导出版本化 SQL 视图，`netops export --private -o FILE` 备份完整数据库。设备原文文件使用 `.txt` 扩展名，单条导出需提供能核对字节和摘要的观测 ID。
 
 ## 参数和默认值
 
-- `--settings FILE` 指工具设置。使用 `--no-settings` 跳过自动发现。设置中的相对资源路径以设置文件所在目录解析。
-- 环境的选择顺序是显式参数、`GATEWORK_ENVIRONMENT`、工具设置的 `environment`、共享设置的 `environment`、`default`。环境清单内用稳定设备 ID、管理地址、平台及视图区分目标。
-- `--env-file FILE` 指凭据文件。帮助、版本、设置校验和固定快照回放可在没有设备凭据时运行。
+- `--settings FILE` 指环境 config 内的工具设置。`--no-settings` 只跳过可选模块配置。环境设置与设备凭据来源保持有效。设置中的相对资源路径以设置文件所在目录解析。
+- 环境的选择顺序是显式参数、`GATEWORK_ENVIRONMENT`、根设置的 `default_environment`、`default`。环境清单内用稳定设备 ID、管理地址、平台及视图区分目标。
+- `--env-file FILE` 指环境 secrets 内的凭据文件。帮助、版本、设置校验和固定快照回放可在没有设备凭据时运行。
 - 外部目录只在导入或明确的导出操作中出现。查询中的 `--snapshot` 接受 ID。`--live` 与显式快照、`--offline` 互斥，冲突在连接前返回。
 - 普通查询使用当前环境最近的本地证据。显式采集通过 `collect`、`--collect` 或 `--live` 发起。按时间复核时，保留实际来源、观测时间、缺口和刷新失败原因。
 - 使用完整的长参数编写脚本。保留 `-h` 给帮助、`--version` 给版本、`-o` 给输出。避免跨工具复用相同短参数来表达不同概念。

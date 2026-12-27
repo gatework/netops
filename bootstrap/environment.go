@@ -21,16 +21,22 @@ type Environment struct {
 	// ExecutionOwner is the environment's explicit device-write authority.
 	ExecutionOwner string `yaml:"execution_owner,omitempty" json:"execution_owner,omitempty"`
 	// NameSource and Path identify the selection and the profile that was read.
-	NameSource string        `yaml:"-" json:"-"`
-	Path       string        `yaml:"-" json:"-"`
-	CacheDir   string        `yaml:"-"`
-	Inventory  string        `yaml:"inventory"`
-	EnvFile    string        `yaml:"env_file"`
-	SSH        SSHSettings   `yaml:"ssh"`
-	ConfigTTL  time.Duration `yaml:"config_ttl"`
+	NameSource string           `yaml:"-" json:"-"`
+	Path       string           `yaml:"-" json:"-"`
+	CacheDir   string           `yaml:"-"`
+	Paths      EnvironmentPaths `yaml:"-" json:"-"`
+	Inventory  string           `yaml:"inventory"`
+	EnvFile    string           `yaml:"env_file"`
+	SSH        SSHSettings      `yaml:"ssh"`
+	ConfigTTL  time.Duration    `yaml:"config_ttl"`
 	// RuntimeTTL controls reuse of runtime observations. Unset inherits ConfigTTL.
-	RuntimeTTL time.Duration `yaml:"runtime_ttl"`
+	RuntimeTTL          time.Duration `yaml:"runtime_ttl"`
+	knownHostsDefaulted bool
 }
+
+// KnownHostsDefaulted distinguishes the managed fallback from explicit trust
+// when an application applies policy overrides after loading the profile.
+func (e Environment) KnownHostsDefaulted() bool { return e.knownHostsDefaulted }
 
 // OwnerFor resolves the sole execution owner. A disagreement is never
 // resolved by precedence. Missing or invalid declarations are read-only.
@@ -78,6 +84,9 @@ func (e Env) selectEnvironment(explicit, configured string) (name, source string
 
 // SuiteProfile resolves the selected environment from the shared configuration.
 func (e Env) SuiteProfile(ctx context.Context, explicit, configured string) (string, string, *Environment, error) {
+	if e.Managed() {
+		return e.managedProfile(ctx, explicit, configured)
+	}
 	return e.readSuite(ctx, explicit, configured, SettingsFile{})
 }
 
@@ -196,6 +205,10 @@ func (e Env) ReadEnvironmentFrom(ctx context.Context, explicit, configured strin
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if e.Managed() {
+		_, _, p, err := e.managedProfile(ctx, explicit, configured)
+		return p, err
+	}
 	name, source, suite, err := e.readSuite(ctx, explicit, configured, doc)
 	if err != nil || suite != nil {
 		return suite, err
@@ -224,11 +237,11 @@ func (e Env) ReadEnvironmentFrom(ctx context.Context, explicit, configured strin
 
 func (e Env) decodeEnvironment(body []byte, name, source, path string) (*Environment, error) {
 	dir := filepath.Dir(path)
-	dataDir := e.EnvironmentDir(name)
-	if dataDir == "" {
-		return nil, fmt.Errorf("%w: environment requires a data directory", ErrConfig)
+	profile, err := e.StorageProfile(name)
+	if err != nil {
+		return nil, err
 	}
-	profile := Environment{Name: name, NameSource: source, Path: path, CacheDir: filepath.Join(dataDir, "cache"), ConfigTTL: 24 * time.Hour}
+	profile.NameSource, profile.Path, profile.ConfigTTL = source, path, 24*time.Hour
 	if err := DecodeYAML(body, &profile); err != nil {
 		// A YAML decoder error can include the rejected value from an SSH field.
 		return nil, fmt.Errorf("%w: invalid environment settings in %s", ErrConfig, path)
@@ -243,6 +256,20 @@ func (e Env) decodeEnvironment(body []byte, name, source, path string) (*Environ
 	profile.Inventory = ResolvePath(profile.Inventory, dir, e.Home)
 	profile.EnvFile = ResolvePath(profile.EnvFile, dir, e.Home)
 	profile.SSH.KnownHosts = ResolvePath(profile.SSH.KnownHosts, dir, e.Home)
+	if e.Managed() {
+		p := profile.Paths
+		if err = e.checkUnder(p.Config(), profile.Inventory); err != nil {
+			return nil, err
+		}
+		profile.knownHostsDefaulted = profile.SSH.KnownHosts == ""
+		profile.SSH.KnownHosts, err = e.knownHosts(p.Config(), profile.SSH.KnownHosts)
+		if err != nil {
+			return nil, err
+		}
+		if err = e.checkUnder(p.Secrets(), profile.EnvFile); err != nil {
+			return nil, FieldError("env_file")
+		}
+	}
 	return &profile, nil
 }
 

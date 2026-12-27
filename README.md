@@ -4,7 +4,7 @@
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。
 
-当前模块路径为 `github.com/gatework/netops/v2`。升级请阅读 [v2 实施与切换](docs/v2.md)、[CLI 与 MCP 的 JSON 契约](docs/operation-v2.md)和[六仓迁移清单](docs/consumer-migration.md)。
+当前模块路径为 `github.com/gatework/netops/v2`。托管入口升级请阅读 [目录布局 v3](docs/layout-v3.md)、[CLI 与 MCP 的 JSON 契约](docs/operation-v2.md)和[六仓迁移清单](docs/consumer-migration.md)。
 
 开发网络运维命令行工具时，请遵循[运维 CLI 契约](docs/cli-contract.md)。
 
@@ -75,11 +75,11 @@ return journal.SavePlan(ctx, envelope, actor)
 
 ## 多个工具共用设备环境
 
-将网络环境保存为 `~/.gatework/environments/lab.yml`。清单、凭据文件和 SSH 主机密钥文件的相对路径均从这个目录解析。
+先运行 `netops settings init --environment lab`，将网络环境保存为 `~/.gatework/environments/lab/config/environment.yml`。清单、凭据文件和 SSH 主机密钥文件的相对路径均从这个目录解析。
 
 ```yaml
 inventory: lab-inventory.yml
-env_file: lab.env
+env_file: ../secrets/devices.env
 config_ttl: 24h
 ssh:
   known_hosts: lab-known-hosts
@@ -96,6 +96,6 @@ devices:
   - {id: ac1, mgmt: 192.0.2.12, platform: h3c_wireless, site: lab}
 ```
 
-支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/v2/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
+支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、根配置的 `default_environment` 和 `default`。用 `netops settings paths --json` 核对各用途路径。目录规范、变更记录、轮转日志与历史处理见[布局 v3](docs/layout-v3.md)。
 
-例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。v2 首次使用需要重新采集，旧版私有数据只用旧版工具查看。
+例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。布局 v3 首次使用需要重新采集，旧版私有数据只用旧版工具查看。

@@ -3,6 +3,8 @@ package environment_test
 import (
 	"database/sql"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -157,5 +159,28 @@ func TestRepeatedProofsWithoutProjection(t *testing.T) {
 		if got.Receipt.Stored || !got.Receipt.BatchStored || c.Devices[0].Receipt.BatchStored {
 			t.Fatal("batch commit confused with snapshot or uncommitted receipt")
 		}
+	}
+}
+
+func TestManagedSpoolLifetime(t *testing.T) {
+	t.Parallel()
+	base := filepath.Join(t.TempDir(), "run", "wireless", "tmp")
+	spool := environment.NewCaptureSpool(base)
+	if _, err := os.Stat(base); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	m := handoffMember(t)
+	if err := spool.Put(t.Context(), m.Capture); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil || len(entries) != 1 || !entries[0].IsDir() {
+		t.Fatal(entries, err)
+	}
+	if err := spool.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if entries, err = os.ReadDir(base); err != nil || len(entries) != 0 {
+		t.Fatal(entries, err)
 	}
 }

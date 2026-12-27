@@ -27,7 +27,7 @@ func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		ids, err := snapshot.SetIDs(s.Profile.CacheDir)
+		ids, err := snapshot.SetIDsAt(s.Profile.Storage().Snapshots)
 		if err != nil {
 			return err
 		}
@@ -51,7 +51,7 @@ func Snapshots(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 		if err != nil {
 			return err
 		}
-		set, err := snapshot.OpenSet(cmd.Context(), s.Profile.CacheDir, args[0])
+		set, err := snapshot.OpenSetAt(cmd.Context(), s.Profile.Storage().Snapshots, args[0])
 		if errors.Is(err, fs.ErrNotExist) {
 			return fmt.Errorf("%w: 找不到快照 %s", cli.ErrNoData, args[0])
 		}
@@ -128,5 +128,5 @@ func Pinned(ctx context.Context, env bootstrap.Env, selected, configured, id str
 	if err != nil {
 		return nil, err
 	}
-	return snapshot.OpenBoundSet(ctx, profile.CacheDir, profile.Name, id, members)
+	return snapshot.OpenBoundSetAt(ctx, profile.Storage().Snapshots, profile.Name, id, members)
 }

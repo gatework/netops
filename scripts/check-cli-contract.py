@@ -30,17 +30,26 @@ def operation_document(output, operation, status):
 def check(binary, home):
     env = {"HOME": home, "PATH": os.defpath, "TERM": "dumb", "NO_COLOR": "1"}
 
-    def run(*args, code=0, failure_operation=None):
+    root = Path(home) / ".gatework"
+    root.mkdir(mode=0o700)
+    marker = root / "gatework.yml"
+    marker.write_text("layout_version: 3\n", encoding="utf-8")
+    marker.chmod(0o600)
+
+    def run(*args, code=0, failure_operation=None, config_field=None):
         p = subprocess.run([binary.name, *args], executable=str(binary), stdin=subprocess.DEVNULL, capture_output=True,
                            cwd=home, env=env, encoding="utf-8", timeout=10)
         if p.returncode != code or (code == 0 and p.stderr) or (code == 2 and failure_operation is None and p.stdout):
             raise ValueError(f"{binary.name} {' '.join(args)}: exit {p.returncode}, stderr {p.stderr[:240]!r}")
         if failure_operation:
             status, issue = ("invalid", "invalid_arguments") if code == 2 else ("failed", "operation_failed")
+            if config_field:
+                issue = "invalid_config"
             doc = operation_document(p.stdout, failure_operation, status)
             issues = doc["issues"]
             if (doc["result"] is not None or not issues or not isinstance(issues[0], dict)
-                    or issues[0].get("code") != issue or issues[0].get("exit_code") != code):
+                    or issues[0].get("code") != issue or issues[0].get("exit_code") != code
+                    or (config_field and issues[0].get("field") != config_field)):
                 raise ValueError(f"{binary.name}: missing structured error for {failure_operation}")
         return p.stdout
 
@@ -162,7 +171,7 @@ def check(binary, home):
         raise ValueError(f"{name}: closed output pipe returned {broken.returncode}")
     command = "config" if name == "bam" else "settings"
     if name == "bam":
-        config = Path(home) / ".gatework" / "bam.yml"
+        config = root / "environments" / "default" / "config" / "bam.yml"
         config.parent.mkdir(parents=True, exist_ok=True)
         config.write_text("bam: {url: https://bam.example.test, configuration_id: 1}\n", encoding="utf-8")
     operation = f"{name}.{command}.show"
@@ -170,6 +179,10 @@ def check(binary, home):
         data = operation_document(run(command, "show", *flags), operation, "ok")
         if data["result"] is None or data["issues"]:
             raise ValueError(f"{name}: invalid settings result")
+    operation_document(run("--format", "json", command, "show"), operation, "ok")
+    for empty in (("--environment=",), ("--environment", "")):
+        run(command, "show", *empty, "--json", code=2, failure_operation=operation,
+            config_field="environment")
     run(command, "show", "--format", "text", "--json", code=2, failure_operation=operation)
     run(command, "show", "--json", "--not-an-option", code=2, failure_operation=operation)
     run(command, "show", "--not-an-option", code=2)
@@ -180,9 +193,9 @@ def check(binary, home):
     run("cache", "unknown-subcommand", "--help", code=2)
     run("snapshot", "show", "invalid-id", code=2)
     run("cache", "import", str(Path(home) / "missing"), code=2)
-    profiles = Path(home) / ".gatework" / "environments"
+    profiles = root / "environments" / "lab" / "config"
     profiles.mkdir(parents=True, exist_ok=True)
-    (profiles / "lab.yml").write_text("inventory: devices.yml\n", encoding="utf-8")
+    (profiles / "environment.yml").write_text("inventory: devices.yml\n", encoding="utf-8")
     (profiles / "devices.yml").write_text("devices: []\n", encoding="utf-8")
     run("snapshot", "show", "a" * 64, "--environment", "lab", code=1)
     return len(paths)

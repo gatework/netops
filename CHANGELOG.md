@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-27
+
+- 新增布局 v3、环境选择、用途目录和显式证据存储接口。设备租约在安装根共享，清理活动缓存保留快照和配置归档。未选择托管模式的 SDK 调用保留原有目录约定。
+- 统一日志与启动选项。文件日志按需开启并独立轮转，设置诊断和版本查询不创建日志。托管 SSH 默认使用当前环境的 `config/known_hosts`，替换策略仍要求显式指定文件。
+- 增加配置与目录类型检查、相对批次引用、CLI 契约和跨模块搬迁演练。Go 模块路径保持 `github.com/gatework/netops/v2`。
+
+**目录切换要求**：默认根为 `~/.gatework`，可通过 `GATEWORK_HOME` 选择全新绝对路径。先停止旧写入者并保留只读副本。用新版 NetOps CLI 执行 `netops settings migrate --from-config DIR --dry-run --json` 预览配置。重新部署凭据并重建缓存，旧记录只用原工具查看。参阅[布局和迁移步骤](docs/layout-v3.md)。
+
 ## [2.3.0] - 2026-12-26
 
 - 环境和设备清单新增 `execution_owner`。`Environment.OwnerFor` 仅在声明唯一且有效时返回执行方。接入变更流程时应显式处理空值，见[执行方规则](docs/mcp-readiness.md#设备变更执行方)。

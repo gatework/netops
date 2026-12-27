@@ -85,9 +85,33 @@ func DescribeResolved(env bootstrap.Env, doc bootstrap.SettingsFile, profile *bo
 		}
 		l.ToolDir, l.ToolDirSource = env.ToolDir(profile.Name), "environment"
 		l.CacheDir, l.CacheDirSource = profile.CacheDir, "environment"
-		l.SnapshotsDir, l.SnapshotsDirSource = filepath.Join(env.EnvironmentDir(profile.Name), "snapshots"), "environment"
+		l.SnapshotsDir, l.SnapshotsDirSource = profile.Storage().Snapshots, "environment"
 	}
-	if l.DataRoot != "" {
+	if env.Managed() {
+		if l.Environment == "" {
+			l.Environment, l.EnvironmentSource = env.EnvironmentName(nil), "default"
+			if env.Environ["GATEWORK_ENVIRONMENT"] != "" {
+				l.EnvironmentSource = "GATEWORK_ENVIRONMENT"
+			}
+		}
+		m := env.Paths(l.Environment)
+		l.DataRootSource = "GATEWORK_HOME"
+		l.ConfigDirSource = "layout"
+		l.Database = m.Database()
+		l.CacheDir, l.CacheDirSource = m.Cache(), "layout"
+		if profile != nil {
+			l.CacheDir, l.CacheDirSource = m.SharedCache(), "environment"
+		}
+		l.SnapshotsDir, l.SnapshotsDirSource = m.SharedSnapshots(), "layout"
+		// There is no module-wide directory in a purpose-first layout.
+		// Retain tool_dir for clients that used it as the batch root.
+		switch env.App {
+		case "netops", "baseline", "fabric", "swtele", "firemon":
+			l.ToolDir, l.ToolDirSource = m.Collections(), "layout"
+		default:
+			l.ToolDir, l.ToolDirSource = "", "unavailable"
+		}
+	} else if l.DataRoot != "" {
 		l.Database = filepath.Join(l.DataRoot, cmp.Or(l.Environment, "default")+".sqlite")
 	}
 	return l

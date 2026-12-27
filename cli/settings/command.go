@@ -79,7 +79,7 @@ func ResolvedCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 	if resolve != nil {
 		check.Flags().BoolVar(&syntaxOnly, "syntax-only", false, "仅校验设置文件，不解析环境和运行时覆盖项")
 	}
-	imp := &cobra.Command{Use: "import FILE", Short: "将源设置文件链接为用户默认设置", Args: cobra.ExactArgs(1)}
+	imp := &cobra.Command{Use: "import FILE", Short: "校验并安装当前环境的模块设置", Args: cobra.ExactArgs(1)}
 	imp.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并显示目标路径")
 	imp.Flags().BoolVar(&replace, "replace", false, "替换现有默认设置")
 	run := func(cmd *cobra.Command, args []string) error {
@@ -107,7 +107,7 @@ func ResolvedCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 			_, err = fmt.Fprintln(out, "设置有效", doc.Path)
 		case imp:
 			dest := env.ConfigPath()
-			if err := install(doc.Path, dest, dryRun, replace); err != nil {
+			if err := installSettings(cmd.Context(), env, doc, dest, dryRun, replace); err != nil {
 				return err
 			}
 			if jsonOutput {
@@ -169,12 +169,16 @@ func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate
 		}
 		path = args[0]
 	}
-	doc, err := env.ReadSettings(cmd.Context(), path, disabled)
+	doc, err := sourceDocument(cmd, env, path, disabled, len(args) > 0)
 	if err != nil {
 		return bootstrap.SettingsFile{}, err
 	}
 	if doc.Path != "" {
-		if err := validate(cmd.Context(), doc); err != nil {
+		candidate := doc
+		if env.Managed() && cmd.Name() == "import" {
+			candidate.Path = env.ConfigPath()
+		}
+		if err := validate(cmd.Context(), candidate); err != nil {
 			if ctxErr := cmd.Context().Err(); ctxErr != nil {
 				return bootstrap.SettingsFile{}, ctxErr
 			}
@@ -224,4 +228,33 @@ func install(source, dest string, dryRun, replace bool) error {
 		return renameio.Symlink(source, dest)
 	}
 	return os.Symlink(source, dest)
+}
+
+func sourceDocument(cmd *cobra.Command, env bootstrap.Env, path string, disabled, explicit bool) (bootstrap.SettingsFile, error) {
+	var doc bootstrap.SettingsFile
+	var err error
+	if env.Managed() && explicit && cmd.Name() == "import" {
+		if disabled {
+			return doc, bootstrap.ErrConfig
+		}
+		doc.Path = bootstrap.ResolvePath(path, ".", env.Home)
+		doc.Body, _, err = bootstrap.ReadFile(cmd.Context(), doc.Path, false)
+		if err == nil {
+			err = bootstrap.CheckModuleSettings(doc.Body)
+		}
+	} else {
+		doc, err = env.ReadSettings(cmd.Context(), path, disabled)
+	}
+
+	return doc, err
+}
+
+func installSettings(ctx context.Context, env bootstrap.Env, doc bootstrap.SettingsFile, dest string, dryRun, replace bool) error {
+	if !env.Managed() {
+		return install(doc.Path, dest, dryRun, replace)
+	}
+	if err := env.CheckConfigPath(dest); err != nil {
+		return err
+	}
+	return InstallCopy(ctx, dest, doc.Body, dryRun, replace)
 }

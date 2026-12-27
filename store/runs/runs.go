@@ -15,14 +15,22 @@ const DefaultKeep = 100
 
 // History keeps job runs under a root.
 type History struct {
-	st   *store.Store
-	keep int
+	st     *store.Store
+	keep   int
+	prefix string
 }
 
 var _ job.History = (*History)(nil)
 
 // Open opens or creates the history root; keep <= 0 uses DefaultKeep.
 func Open(root string, keep int) (*History, error) {
+	return open(root, "runs/", keep)
+}
+
+// OpenDir accepts the final per-module job directory.
+func OpenDir(dir string, keep int) (*History, error) { return open(dir, "", keep) }
+
+func open(root, prefix string, keep int) (*History, error) {
 	st, err := store.Open(root)
 	if err != nil {
 		return nil, err
@@ -30,10 +38,8 @@ func Open(root string, keep int) (*History, error) {
 	if keep <= 0 {
 		keep = DefaultKeep
 	}
-	return &History{st: st, keep: keep}, nil
+	return &History{st: st, keep: keep, prefix: prefix}, nil
 }
-
-func rel(name string) string { return "runs/" + store.Name(name) + ".json" }
 
 // Record appends a run and trims the oldest beyond the limit.
 func (h *History) Record(ctx context.Context, r job.Run) error {
@@ -50,7 +56,7 @@ func (h *History) Record(ctx context.Context, r job.Run) error {
 	if len(runs) > h.keep {
 		runs = runs[len(runs)-h.keep:]
 	}
-	if _, err := h.st.WriteJSON(ctx, rel(r.Job), runs); err != nil {
+	if _, err := h.st.WriteJSON(ctx, h.prefix+store.Name(r.Job)+".json", runs); err != nil {
 		return fmt.Errorf("runs: %w", err)
 	}
 	return nil
@@ -71,7 +77,7 @@ func (h *History) Last(ctx context.Context, name string, n int) ([]job.Run, erro
 
 func (h *History) load(ctx context.Context, name string) ([]job.Run, error) {
 	var runs []job.Run
-	err := h.st.ReadJSON(ctx, rel(name), 16<<20, &runs)
+	err := h.st.ReadJSON(ctx, h.prefix+store.Name(name)+".json", 16<<20, &runs)
 	if errors.Is(err, store.ErrNotFound) {
 		return nil, nil
 	}

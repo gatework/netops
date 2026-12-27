@@ -9,6 +9,9 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/gatework/netops/v2/internal/layout"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // InputKind specifies exactly which filesystem object an operation accepts.
@@ -73,7 +76,19 @@ func (w *Workspace) EnsureWork() error {
 	if !filepath.IsAbs(w.root) || !ValidRef(w.producer) || strings.Contains(w.producer, "/") {
 		return errors.New("invalid artifact workspace")
 	}
-	dir, err := os.MkdirTemp("", w.producer+"-operation-")
+	var base string
+	if e, ok := layout.FromArea(w.root, "artifacts"); ok {
+		m := layout.Module{Environment: e, Name: w.producer}
+		base = filepath.Join(m.Run(), "tmp")
+		// Linked artifact staging can precede the native module preflight.
+		// Check each component before descending into it.
+		for _, dir := range []string{e.Dir, filepath.Dir(m.Run()), m.Run(), base} {
+			if err := disk.PrepareDir(dir); err != nil {
+				return err
+			}
+		}
+	}
+	dir, err := os.MkdirTemp(base, w.producer+"-operation-")
 	if err == nil {
 		w.work = dir
 	}

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/gatework/netops/v2/store"
@@ -86,7 +85,7 @@ func Command(resolve func(*cobra.Command) (Scope, error)) *cobra.Command {
 
 // Import merges runtime evidence and reports the result using the command's output settings.
 func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
-	result, set, importErr := snapshot.ImportSet(cmd.Context(), s.Profile.CacheDir, s.Profile.Name, s.Members, src, preview)
+	result, set, importErr := snapshot.ImportSetAt(cmd.Context(), s.Profile.Storage(), s.Profile.Name, s.Members, src, preview)
 	if set == nil {
 		return importErr
 	}
@@ -198,4 +197,4 @@ func renderStatus(w io.Writer, environment string, rows []deviceStatus) error {
 	return err
 }
 
-func (s Scope) configRoot() string { return filepath.Join(s.Profile.CacheDir, "configurations") }
+func (s Scope) configRoot() string { return s.Profile.Storage().Configurations }

@@ -81,10 +81,18 @@ func Environ(pairs []string) map[string]string {
 	return out
 }
 
-// Discover returns the configuration path, or "" when none exists:
+// Discover looks only in the selected environment for managed invocations.
+// The legacy SDK searches the following locations:
 // $<APP>_CONFIG, ./<app>.yml, then ConfigPath. An explicit $<APP>_CONFIG is
 // returned even when missing, so that the read reports it.
 func (e Env) Discover() string {
+	if e.Managed() {
+		p := e.ConfigPath()
+		if _, err := os.Lstat(p); !errors.Is(err, fs.ErrNotExist) {
+			return p
+		}
+		return ""
+	}
 	if p := e.Environ[strings.ToUpper(e.App)+"_CONFIG"]; p != "" {
 		return ResolvePath(p, ".", e.Home)
 	}
@@ -100,12 +108,26 @@ func (e Env) Discover() string {
 	return ""
 }
 
-// ConfigDir returns GATEWORK_CONFIG_HOME or ~/.gatework without creating it.
-func (e Env) ConfigDir() string { return e.root("GATEWORK_CONFIG_HOME", ConfigHome) }
+// ConfigDir returns the selected configuration directory without creating it.
+func (e Env) ConfigDir() string {
+	if e.Managed() {
+		if dir := e.EnvironmentDir(""); dir != "" {
+			return filepath.Join(dir, "config")
+		}
+		return ""
+	}
+	return e.root("GATEWORK_CONFIG_HOME", ConfigHome)
+}
 
 // DataRoot isolates all runtime data from the earlier storage formats.
-// Configuration and credential paths are independent of this directory.
-func (e Env) DataRoot() string { return VersionedDir(e.root("GATEWORK_DATA_HOME", DataHome)) }
+// It is the installation root in managed mode and the data root in legacy mode.
+func (e Env) DataRoot() string {
+	if e.Managed() {
+		l, _ := ResolveLayout(e)
+		return l.Root()
+	}
+	return VersionedDir(e.root("GATEWORK_DATA_HOME", DataHome))
+}
 
 // VersionedDir resolves a caller-supplied private data root for netops v2.
 // Pass the original setting, never the result of Env.DataRoot or Env.ToolDir.
@@ -136,6 +158,9 @@ func (e Env) EnvironmentDir(name string) string {
 
 // ToolDir returns this tool's private directory in the given environment.
 func (e Env) ToolDir(environment string) string {
+	if e.Managed() {
+		return e.Paths(environment).Collections()
+	}
 	if dir := e.EnvironmentDir(environment); dir != "" && environmentName.MatchString(e.App) {
 		return filepath.Join(dir, "tools", e.App)
 	}
@@ -148,6 +173,9 @@ func (e Env) DataDir() string { return e.ToolDir("") }
 // CollectionDir returns DataDir unless GATEWORK_COLLECTIONS_DIR specifies
 // a different parent for every tool's collections.
 func (e Env) CollectionDir() string {
+	if e.Managed() {
+		return e.Paths("").Collections()
+	}
 	if !environmentName.MatchString(e.App) {
 		return ""
 	}
@@ -168,6 +196,28 @@ const LeaseArea = "leases"
 // SharedDir returns a shared area under DataRoot. Cache and snapshots belong
 // to the selected environment. GATEWORK_LEASES_DIR can override the common leases.
 func (e Env) SharedDir(name string) string {
+	if e.Managed() {
+		l, err := ResolveLayout(e)
+		if err != nil {
+			return ""
+		}
+		if name == LeaseArea {
+			return l.LeaseRoot()
+		}
+		p, err := l.Environment(e.EnvironmentName(nil))
+		if err != nil {
+			return ""
+		}
+		switch name {
+		case "cache":
+			return p.SharedCache()
+		case "snapshots":
+			return p.SharedSnapshots()
+		case "configurations":
+			return p.SharedConfigurations()
+		}
+		return ""
+	}
 	if !environmentName.MatchString(name) {
 		return ""
 	}
@@ -258,14 +308,25 @@ func ReadYAML(ctx context.Context, path string, missingOK bool, v any) (found bo
 }
 
 // LoadEnv reads the credentials file and overlays the process environment.
-// The file is explicit, or ".env" beside the configuration when it exists.
+// Managed credentials default to secrets/devices.env. Legacy SDK invocations
+// can load .env beside the configuration.
 // It must not be accessible to group or others.
 func LoadEnv(ctx context.Context, explicit, configPath string, process map[string]string) (map[string]string, error) {
 	if env, ok := ctx.Value(credentialSourceKey{}).(map[string]string); ok {
 		return maps.Clone(env), nil
 	}
 	path := explicit
-	if path == "" && configPath != "" {
+	if process["GATEWORK_HOME"] != "" {
+		e := Env{App: "netops", Environ: process, Home: process["HOME"]}
+		if path == "" && configPath != "" {
+			path = filepath.Join(e.Paths("").Secrets(), "devices.env")
+		}
+		if path != "" {
+			if err := e.checkUnder(e.Paths("").Secrets(), path); err != nil {
+				return nil, FieldError("env_file")
+			}
+		}
+	} else if path == "" && configPath != "" {
 		path = filepath.Join(filepath.Dir(configPath), ".env")
 	}
 	merged := map[string]string{}
