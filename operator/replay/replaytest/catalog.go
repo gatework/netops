@@ -63,12 +63,16 @@ func Catalog(t *testing.T, open, bound []operator.Operation, count int) {
 func Access(t *testing.T, r *operator.Registry, module, modelPermission string) {
 	t.Helper()
 	for _, rule := range []struct{ name, effect, permission string }{
-		{"collections", "read", "read"}, {"members", "read", "read"},
+		{"current", "read", "read"}, {"collections", "read", "read"}, {"members", "read", "read"},
 		{"model", "read", modelPermission}, {"refresh", "collect", "collect"},
 	} {
 		item, ok := r.Lookup(module + "." + rule.name)
 		permission, resource := item.ManagedAccess()
-		if !ok || permission != rule.permission || item.Effect != rule.effect || resource != "environment" || len(item.Route) != 0 {
+		want := "environment"
+		if rule.name == "refresh" {
+			want = "observation"
+		}
+		if !ok || permission != rule.permission || item.Effect != rule.effect || resource != want || len(item.Route) != 0 {
 			t.Fatalf("unexpected access for %s: %v %s/%s/%s %q", rule.name, ok, item.Effect, permission, resource, item.Route)
 		}
 	}

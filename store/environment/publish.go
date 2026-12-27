@@ -14,6 +14,7 @@ import (
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/backup"
 )
 
@@ -230,4 +231,19 @@ func PublishBackup(ctx context.Context, dataRoot, name, module, batchDir string,
 		return "", err
 	}
 	return c.ID, nil
+}
+
+// PublishLatest advances the relative link only for the newest committed
+// acquisition. Last completion, with collection ID as the tie-breaker, wins.
+func PublishLatest(ctx context.Context, path, name, module, id, root, batchDir string) (bool, error) {
+	var current bool
+	err := store.PublishBatchLinkIf(ctx, root, "latest", batchDir, func() (bool, error) {
+		rows, err := ListBatches(ctx, path, CollectionRef{Environment: name, Module: module}, 1)
+		if err != nil {
+			return false, err
+		}
+		current = len(rows) == 1 && rows[0].ID == id
+		return current, nil
+	})
+	return current && err == nil, err
 }

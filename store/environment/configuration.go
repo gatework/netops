@@ -42,6 +42,9 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 			return err
 		}
 		result, err = storedConfiguration(m, d, key)
+		if err == nil {
+			result.BatchID = id
+		}
 		if err == nil && failed.Failed() && !failed.LastAttempt.Before(result.RecordedAt) {
 			failed.LastSuccess = result.RecordedAt
 			result.Attempt = &failed

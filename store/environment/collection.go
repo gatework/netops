@@ -99,6 +99,7 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 		return fmt.Errorf("environment: collection metadata: %w", err)
 	}
 	h := evidence.NewHasher("environment-collection-v1").String("collection", string(header))
+	job, _ := ctx.Value(jobKey{}).(*jobHolds)
 	err = s.Write(ctx, func(tx *sql.Tx) error {
 		var old string
 		err := tx.QueryRowContext(ctx, "SELECT digest FROM collection_hash WHERE collection_id=?", c.ID).Scan(&old)
@@ -107,6 +108,11 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 		}
 		if old == "" {
 			if err := exec(ctx, tx, "INSERT INTO collections VALUES(?,?,?,?)", c.ID, c.Module, utc(c.Started), utc(c.Finished)); err != nil {
+				return err
+			}
+		}
+		if job != nil {
+			if err := changeHolds(ctx, tx, []Hold{job.hold(c.ID)}, true); err != nil {
 				return err
 			}
 		}
@@ -126,6 +132,9 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 		return exec(ctx, tx, "INSERT INTO collection_hash VALUES(?,?)", c.ID, digest)
 	})
 	if err == nil {
+		if job != nil {
+			job.committed(s, c.ID)
+		}
 		evidence.Published(ctx, c.Module, "collection_id", c.ID)
 	}
 	return err

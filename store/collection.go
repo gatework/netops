@@ -92,6 +92,12 @@ func isBatchName(name string) bool {
 // PublishBatchLink publishes a named view into a mixed collection store (for
 // example, the last configuration backup next to the runtime snapshots).
 func PublishBatchLink(ctx context.Context, root, view, batchDir string) error {
+	return PublishBatchLinkIf(ctx, root, view, batchDir, nil)
+}
+
+// PublishBatchLinkIf resolves an authoritative ordering under the view lock.
+// Passing nil preserves the standalone directory name ordering.
+func PublishBatchLinkIf(ctx context.Context, root, view, batchDir string, current func() (bool, error)) error {
 	if !isBatchName(filepath.Base(batchDir)) || !filepath.IsLocal(view) || filepath.Base(view) != view || view == "." {
 		return ErrUnsafe
 	}
@@ -113,8 +119,14 @@ func PublishBatchLink(ctx context.Context, root, view, batchDir string) error {
 		if !isBatchName(filepath.Base(old)) {
 			return ErrUnsafe
 		}
-		if filepath.Base(old) > filepath.Base(batchDir) {
+		if current == nil && filepath.Base(old) > filepath.Base(batchDir) {
 			return nil
+		}
+	}
+	if current != nil {
+		ok, err := current()
+		if err != nil || !ok {
+			return err
 		}
 	}
 	rel, err := filepath.Rel(s.Root(), batchDir)

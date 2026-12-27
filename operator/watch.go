@@ -22,9 +22,20 @@ func WatchSession(ops []Operation) ([]Operation, func()) {
 	for i, op := range ops {
 		if op.Effect == "watch" && op.Invoke != nil {
 			run := op.Invoke
+			properties, _ := op.OutputSchema["properties"].(map[string]any)
+			declared, _ := properties["result_version"].(map[string]any)
+			version, _ := declared["const"].(int)
+			if version < 1 {
+				version = 1
+			}
 			ops[i].OutputSchema = ResultSchemaFor[watchRun]()
+			ops[i] = ops[i].WithResultVersions(version)
 			ops[i].Invoke = func(ctx context.Context, input map[string]any) (map[string]any, error) {
-				return w.start(ctx, op.ID, input, run)
+				ticket, err := w.start(ctx, op.ID, input, run)
+				if err == nil {
+					ticket["result_version"] = version
+				}
+				return ticket, err
 			}
 		}
 	}

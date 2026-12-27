@@ -62,6 +62,28 @@ func TestBoundDirectory(t *testing.T) {
 		}
 		return doc
 	}
+	current := call("current", object{"dimension": []string{"sample"}, "device_key": m.Receipt.DeviceKey()}, "ok")
+	if rows := current["result"].(currentResult).Rows; len(rows) != 1 || rows[0].AttemptID != "b" || rows[0].ObservedSource != cache.SourceCollected {
+		t.Fatal(rows)
+	}
+	call("current", object{"dimension": []string{"missing"}}, "partial")
+	call("current", object{"dimension": []string{"sample", "missing"}}, "partial")
+	failed := m
+	failed.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "unavailable", Status: evidence.StatusFailed, Source: cache.SourceUnavailable}}
+	failed.Receipt.Source = cache.SourceUnavailable
+	failed.Capture.Outputs = nil
+	if err := environment.Publish(ctx, root, "lab", environment.Collection{ID: "failed-page", Module: "paging", Started: at, Devices: []environment.Member{failed}}); err != nil {
+		t.Fatal(err)
+	}
+	publish("observed-page", "paging")
+	pages, err := operator.NewRegistry(Operations(nil, "paging", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := pages.Call(ctx, "paging.current", object{"limit": 1}, nil)
+	if err != nil || page["status"] != "partial" || page["result"].(currentResult).NextOffset != 1 {
+		t.Fatal(page, err)
+	}
 	first := call("collections", object{"limit": 1}, "ok")
 	if first["result"].(batches).NextBefore != "b" {
 		t.Fatal(first)
@@ -98,15 +120,16 @@ func TestExplicitRefresh(t *testing.T) {
 	var publications []string
 	var status string
 	var cancel context.CancelFunc
-	collect := operator.Operation{ID: "unit.collect", Effect: "collect", InputSchema: object{"type": "object", "additionalProperties": false, "properties": object{"select": object{}, "exclude": object{}, "max-age": object{}, "native-only": object{}}}, OutputSchema: operator.ResultSchema(), Invoke: func(ctx context.Context, input object) (object, error) {
+	collect := operator.Operation{ID: "unit.collect", Effect: "collect", InputSchema: object{"type": "object", "additionalProperties": false, "properties": object{"select": object{}, "exclude": object{}, "max-age": object{}, "native-only": object{}, "dimension": object{"type": "array", "minItems": 1, "items": object{"type": "string"}}}}, OutputSchema: operator.ResultSchema(), Invoke: func(ctx context.Context, input object) (object, error) {
 		calls++
 		if !IsRefresh(ctx, "unit") || IsRefresh(ctx, "other") {
 			t.Fatal("refresh context lost")
 		}
-		if input["native-only"] != true || input["max-age"] != "0s" || !slices.Equal(input["select"].([]string), []string{"site=lab"}) || !slices.Equal(input["exclude"].([]string), []string{"id=one"}) {
+		if !slices.Equal(input["dimension"].([]string), []string{"cpu"}) || input["native-only"] != true || input["max-age"] != "0s" || !slices.Equal(input["select"].([]string), []string{"site=lab"}) || !slices.Equal(input["exclude"].([]string), []string{"id=one"}) {
 			t.Fatalf("collector arguments %v", input)
 		}
 		evidence.Published(ctx, "elsewhere", "collection_id", "unrelated")
+		evidence.Published(ctx, "unit", "ledger_batch", "batch-1")
 		for _, id := range publications {
 			evidence.Published(ctx, "unit", "collection_id", id)
 		}
@@ -121,7 +144,7 @@ func TestExplicitRefresh(t *testing.T) {
 		t.Fatal(err)
 	}
 	op, _ := reg.Lookup("unit.refresh")
-	input := object{"select": []string{"site=lab"}, "exclude": []string{"id=one"}}
+	input := object{"select": []string{"site=lab"}, "exclude": []string{"id=one"}, "dimension": []string{"cpu"}}
 	if _, err := reg.Call(t.Context(), op.ID, input, nil); !errors.Is(err, operator.ErrDenied) {
 		t.Fatal(err)
 	}
@@ -144,7 +167,7 @@ func TestExplicitRefresh(t *testing.T) {
 	} {
 		publications, status = tc.published, tc.status
 		doc, err := reg.Call(t.Context(), op.ID, input, operator.Grants{"collect": true})
-		if err != nil || doc["status"] != tc.want || doc["result"].(publication).CollectionID != tc.id {
+		if err != nil || doc["status"] != tc.want || doc["result"].(publication).CollectionID != tc.id || (tc.id != "") != (doc["result"].(publication).LedgerBatch == "batch-1") {
 			t.Fatalf("output %v %v", doc, err)
 		}
 	}
@@ -207,5 +230,33 @@ func TestLegacyCaptureWithoutProof(t *testing.T) {
 	doc, err := op.Invoke(t.Context(), object{"collection_id": "legacy", "device_key": m.Receipt.DeviceKey()})
 	if err != nil || doc["status"] != "partial" || doc["issues"].([]object)[0]["code"] != "receipt_unverified" || len(doc["evidence"].([]string)) != 0 {
 		t.Fatalf("legacy replay %v %v", doc, err)
+	}
+}
+
+func TestCurrentDimensionsAreCompletePerDevice(t *testing.T) {
+	root, one := fixture(t)
+	ctx := t.Context()
+	second := one.Receipt
+	second.Device.ID = "two"
+	second.Device.Mgmt = netip.MustParseAddr("192.0.2.12")
+	second.Dimensions = slices.Clone(second.Dimensions)
+	second.Dimensions[0].Dimension = "other"
+	two, err := environment.AttestedMember(second, capture.Capture{Host: second.Device.Mgmt, Outputs: one.Capture.Outputs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := environment.Collection{ID: "disjoint", Module: "unit", Started: time.Now(), Devices: []environment.Member{one, two}}
+	if err := environment.Publish(ctx, root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int{0, 1} {
+		doc, err := reg.Call(ctx, "unit.current", object{"dimension": []string{"sample", "other"}, "limit": 1, "offset": offset}, nil)
+		if err != nil || doc["status"] != "partial" || doc["result"].(currentResult).Total != 2 {
+			t.Fatalf("offset %d: status=%v err=%v", offset, doc["status"], err)
+		}
 	}
 }

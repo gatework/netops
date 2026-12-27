@@ -35,11 +35,17 @@ func Published(ctx context.Context, module, field, id string) {
 // Repeated notifications of the same commit are harmless. The returned
 // function reports an empty ID if publication was missing or ambiguous.
 func TrackCollection(ctx context.Context, module string) (context.Context, func() string) {
+	return TrackPublication(ctx, module, "collection_id")
+}
+
+// TrackPublication tracks one unambiguous committed identifier for a field.
+// Use it for producer-specific receipts alongside the shared collection ID.
+func TrackPublication(ctx context.Context, module, key string) (context.Context, func() string) {
 	var mu sync.Mutex
 	var id string
 	var ambiguous bool
 	ctx = ObservePublications(ctx, func(mod, field, value string) {
-		if mod != module || field != "collection_id" || value == "" {
+		if mod != module || field != key || key == "" || value == "" {
 			return
 		}
 		mu.Lock()
