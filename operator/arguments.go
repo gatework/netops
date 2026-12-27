@@ -12,6 +12,12 @@ import (
 	"github.com/gatework/netops/v2/term"
 )
 
+// RevisionChanged signals that a client must restart its paged query.
+// Avoid echoing either the stale or the replacement revision.
+func RevisionChanged() error {
+	return term.WithIssue(ErrArguments, term.Issue{Code: "revision_changed", Field: "revision"})
+}
+
 func argumentIssue(field, reason string) error {
 	return term.WithIssue(ErrArguments, term.Issue{Code: "invalid_arguments", Field: field, Reason: reason})
 }

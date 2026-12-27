@@ -65,3 +65,36 @@ func TestEncodingFailureProducesSingleSafeResult(t *testing.T) {
 		}
 	}
 }
+
+type oversizedResult struct{}
+
+func (oversizedResult) ResultLimitAction() map[string]any {
+	return map[string]any{"kind": "local_export"}
+}
+
+type limitedSink struct{ bytes.Buffer }
+
+func (sink *limitedSink) WriteOutcome(doc map[string]any) error {
+	if doc["result"] != nil {
+		return term.ErrResultLimit
+	}
+	return term.WriteOutcome(&sink.Buffer, doc)
+}
+func TestLimitActionOnlyBeforeDelivery(t *testing.T) {
+	t.Parallel()
+	for _, sent := range []bool{true, false} {
+		var sink limitedSink
+		w := term.NewCommandOutput(&sink)
+		if sent {
+			w.MarkSent()
+		}
+		if err := w.WriteDocument(term.Document{Schema: "probe.v1", Result: oversizedResult{}}); err != nil {
+			t.Fatal(err)
+		}
+		code := 0
+		w.Finish(&code)
+		if code == 0 || !json.Valid(sink.Bytes()) || !bytes.Contains(sink.Bytes(), []byte("limit_exceeded")) || sent == bytes.Contains(sink.Bytes(), []byte("local_export")) {
+			t.Fatal(sink.String())
+		}
+	}
+}

@@ -17,6 +17,8 @@ import (
 
 // Observation identifies the bytes a configuration read actually used.
 type Observation struct {
+	// Version is available only for a verified file archive read.
+	Version *config.Version `json:"-"`
 	// BatchID identifies the containing environment batch, distinct from a command's session.
 	BatchID string `json:"-"`
 	// Receipt describes the evidence used by this read.
@@ -95,17 +97,58 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 // invalidates its text. A close or storage failure accompanies the verified
 // observation as an error in live mode and as RefreshError in auto mode.
 func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
-	return a.observe(ctx, d, scope, mode, ttl, fetch, false)
+	return a.observe(ctx, d, scope, mode, ttl, fetch, false, nil)
 }
 
 // ObserveVerified permits automatic reuse only with a successful identity
 // witness and refuses to publish a live observation without one. Historical
 // offline reads remain available for review.
 func (a *Archive) ObserveVerified(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
-	return a.observe(ctx, d, scope, mode, ttl, fetch, true)
+	return a.observe(ctx, d, scope, mode, ttl, fetch, true, nil)
 }
 
-func (a *Archive) observe(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error), required bool) (Observation, error) {
+// ObserveWithin refreshes only if a verified observation is still missing
+// after acquiring the per-device lock. Lookup must read only local stores.
+// Like a live read, a failed refresh never substitutes an older configuration.
+func ObserveWithin(ctx context.Context, root string, d device.Device, scope string, maxAge time.Duration, lookup func(context.Context) (Observation, error), fetch func(context.Context) (ReadResult, error)) (Observation, error) {
+	d = d.Normalize()
+	if err := d.Validate(); err != nil {
+		return Observation{}, err
+	}
+	if lookup == nil || maxAge <= 0 || d.Platform == "" {
+		return Observation{}, errors.New("archive: invalid configuration lookup")
+	}
+	reuse := func(ctx context.Context) (Observation, error) {
+		if err := ctx.Err(); err != nil {
+			return Observation{}, err
+		}
+		current, err := lookup(ctx)
+		if errors.Is(err, ErrNotFound) {
+			return Observation{}, nil
+		}
+		if err != nil {
+			return Observation{}, err
+		}
+		if !current.Reusable(time.Now(), maxAge) {
+			return Observation{}, nil
+		}
+		if current.Receipt.DeviceKey() != store.DeviceKey(d, scope) || !strings.EqualFold(current.Receipt.Device.Name, d.Name) {
+			return Observation{}, failure.New(failure.CodeDrifted, "configuration identity").Because("identity_mismatch")
+		}
+		return current.withSource(cache.SourceReused, nil), nil
+	}
+	// A hit must not require write permissions or create a legacy archive.
+	if current, err := reuse(ctx); err != nil || current.Cached {
+		return current, err
+	}
+	a, err := Open(root)
+	if err != nil {
+		return Observation{}, err
+	}
+	return a.observe(ctx, d, scope, cache.ModeLive, maxAge, fetch, true, reuse)
+}
+
+func (a *Archive) observe(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error), required bool, lookup func(context.Context) (Observation, error)) (Observation, error) {
 	d = d.Normalize()
 	if err := d.Validate(); err != nil {
 		return Observation{}, err
@@ -133,6 +176,11 @@ func (a *Archive) observe(ctx context.Context, d device.Device, scope string, mo
 		return Observation{}, err
 	}
 	defer lock.Close()
+	if lookup != nil {
+		if current, err := lookup(ctx); err != nil || current.Cached {
+			return current, err
+		}
+	}
 	idx, err := a.index(ctx, key)
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return Observation{}, err
@@ -367,5 +415,5 @@ func (a *Archive) readObservation(ctx context.Context, idx index, d device.Devic
 		}
 		return Observation{Attempt: idx.Attempt}, failure.New(failure.CodeDrifted, "configuration identity").Because("identity_mismatch")
 	}
-	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true, Receipt: configReceipt(d, cache.SourceStored, idx.Checked, nil, proof), Attempt: idx.Attempt}, nil
+	return Observation{Version: &v, Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true, Receipt: configReceipt(d, cache.SourceStored, idx.Checked, nil, proof), Attempt: idx.Attempt}, nil
 }

@@ -80,9 +80,31 @@ func (c *Configurations) Inventory() *device.Inventory {
 	return c.inventory
 }
 
+// WithOfflineView groups offline reads under one checked environment
+// generation. The callback must not retain its context or publish results
+// before the generation check succeeds.
+func (c *Configurations) WithOfflineView(ctx context.Context, targets []device.Device, fn func(context.Context) error) error {
+	if c.database == "" {
+		return fn(ctx)
+	}
+	return environment.WithConfigurationView(ctx, c.database, targets, fn)
+}
+
 // Read resolves one inventory member under the selected policy.
 func (c *Configurations) Read(ctx context.Context, d device.Device, mode cache.Mode) (archive.Observation, error) {
-	obs, _, err := c.read(ctx, d, mode, nil)
+	obs, _, err := c.read(ctx, d, mode, 0, nil)
+	return obs, err
+}
+
+// ReadWithin performs a verified live acquisition unless a successful
+// observation can still be reused under maxAge. A zero age always refreshes.
+func (c *Configurations) ReadWithin(ctx context.Context, d device.Device, maxAge time.Duration) (archive.Observation, error) {
+	if c == nil || maxAge < 0 {
+		return archive.Observation{}, failure.New(failure.CodeInvalid, "configuration age")
+	}
+	strict := *c
+	strict.requireIdentity = true
+	obs, _, err := strict.read(ctx, d, cache.ModeLive, maxAge, nil)
 	return obs, err
 }
 
@@ -90,7 +112,7 @@ func (c *Configurations) Read(ctx context.Context, d device.Device, mode cache.M
 // the verified text before archival. An annotation error invalidates this
 // observation. The callback must not retain the session.
 func (c *Configurations) ReadAnnotated(ctx context.Context, d device.Device, annotate func(context.Context, ops.Session, string) (string, error)) (archive.Observation, error) {
-	obs, _, err := c.read(ctx, d, cache.ModeLive, annotate)
+	obs, _, err := c.read(ctx, d, cache.ModeLive, 0, annotate)
 	return obs, err
 }
 
@@ -101,7 +123,7 @@ func (c *Configurations) Collect(ctx context.Context, d device.Device, probe fun
 	d = d.Clone()
 	var rest capture.Capture
 	var probeErr error
-	obs, out, err := c.read(ctx, d, cache.ModeLive, func(ctx context.Context, s ops.Session, text string) (string, error) {
+	obs, out, err := c.read(ctx, d, cache.ModeLive, 0, func(ctx context.Context, s ops.Session, text string) (string, error) {
 		if probe != nil {
 			rest, probeErr = probe(ctx, s, text)
 			rest, probeErr = ops.BindCapture(d, rest, probeErr)
@@ -132,7 +154,7 @@ func (c *Configurations) Collect(ctx context.Context, d device.Device, probe fun
 	return out, err
 }
 
-func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.Mode, annotate func(context.Context, ops.Session, string) (string, error)) (archive.Observation, capture.Capture, error) {
+func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.Mode, maxAge time.Duration, annotate func(context.Context, ops.Session, string) (string, error)) (archive.Observation, capture.Capture, error) {
 	member, ok := c.Inventory().ByAddr(d.Mgmt)
 	if !ok || member.ID != d.ID || member.Platform != d.Platform || member.Labels["view"] != d.Labels["view"] {
 		return archive.Observation{}, capture.Capture{}, failure.New(failure.CodeInvalid, "read configuration").Because("member_outside_inventory_view")
@@ -141,16 +163,8 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		obs, err := c.offline(ctx, member)
 		return obs, capture.Capture{}, err
 	}
-	a, err := archive.Open(c.paths.Configurations)
-	if err != nil {
-		return archive.Observation{}, capture.Capture{}, err
-	}
 	var raw capture.Capture
-	observe := a.ObserveSession
-	if c.requireIdentity {
-		observe = a.ObserveVerified
-	}
-	obs, err := observe(ctx, member, member.Labels["view"], mode, c.ttl, func(ctx context.Context) (archive.ReadResult, error) {
+	fetch := func(ctx context.Context) (archive.ReadResult, error) {
 		if c.dialer == nil {
 			return archive.ReadResult{}, failure.New(failure.CodeInvalid, "read configuration").Because("missing_dialer")
 		}
@@ -172,7 +186,22 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		})
 		result.CloseErr = closeErr
 		return result, opErr
-	})
+	}
+	if maxAge > 0 {
+		obs, err := archive.ObserveWithin(ctx, c.paths.Configurations, member, member.Labels["view"], maxAge, func(ctx context.Context) (archive.Observation, error) {
+			return c.offline(ctx, member)
+		}, fetch)
+		return obs, raw, err
+	}
+	a, err := archive.Open(c.paths.Configurations)
+	if err != nil {
+		return archive.Observation{}, capture.Capture{}, err
+	}
+	observe := a.ObserveSession
+	if c.requireIdentity {
+		observe = a.ObserveVerified
+	}
+	obs, err := observe(ctx, member, member.Labels["view"], mode, c.ttl, fetch)
 	return obs, raw, err
 }
 
@@ -246,7 +275,7 @@ func (c *Configurations) offline(ctx context.Context, d device.Device) (archive.
 	stored.Attempt, previous.Attempt = attempt, attempt
 	if stored.Cached && previous.Cached && previous.RecordedAt.Equal(stored.RecordedAt) {
 		if previous.Digest != stored.Digest {
-			return archive.Observation{}, failure.New(failure.CodeStorage, "read configuration").Because("conflicting_observations")
+			return archive.Observation{Attempt: attempt}, failure.New(failure.CodeStorage, "read configuration").Because("conflicting_observations")
 		}
 		// Republishing the same bytes via a legacy batch cannot remove the proof.
 		if previous.Receipt.Identity == cache.IdentityMatched && stored.Receipt.Identity != cache.IdentityMatched {

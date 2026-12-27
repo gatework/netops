@@ -24,6 +24,7 @@ type scope struct {
 type query struct {
 	environment.CollectionRef
 	path, changesRoot string
+	Revision          string   `json:"revision"`
 	Before            string   `json:"before"`
 	DeviceKey         string   `json:"device_key"`
 	Table             string   `json:"table"`

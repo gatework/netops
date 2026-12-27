@@ -1,6 +1,7 @@
 package environment_test
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/netip"
@@ -102,5 +103,46 @@ func TestLegacyEnvironmentRejectedWithoutMigration(t *testing.T) {
 	if writer, err := environment.OpenWriter(ctx, path, "lab"); err == nil {
 		_ = writer.Close()
 		t.Fatal("opened old timestamps for writing")
+	}
+}
+
+func TestConfigurationViewRejectsConcurrentPublication(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "lab.sqlite")
+	db, err := environment.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	d := device.Device{ID: "sw", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	save := func(id string, at time.Time) error {
+		c := historyFixture(d, at, id, id, "configuration")
+		c.Devices[0].Capture.Outputs[0].Command = "running-config"
+		c.Devices[0].Receipt.Dimensions[0].Commands[0].Command = "running-config"
+		return db.Save(ctx, c)
+	}
+	at := time.Now().UTC()
+	if err = save("first", at); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	err = environment.WithConfigurationView(ctx, path, []device.Device{d}, func(view context.Context) error {
+		calls++
+		obs, err := environment.Configuration(view, path, d)
+		if err != nil || obs.BatchID != "first" {
+			t.Fatalf("initial view: %v", err)
+		}
+		if err := save("second", at.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		return nil
+	})
+	if !errors.Is(err, environment.ErrGenerationChanged) || calls != 1 {
+		t.Fatalf("commit was not detected: %v (calls %d)", err, calls)
+	}
+	obs, err := environment.Configuration(ctx, path, d)
+	if err != nil || obs.BatchID != "second" {
+		t.Fatalf("new generation not visible: %v", err)
 	}
 }

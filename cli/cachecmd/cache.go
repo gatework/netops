@@ -9,16 +9,19 @@ import (
 	"os"
 	"time"
 
-	"github.com/gatework/netops/v2/store"
-	"github.com/gatework/netops/v2/store/archive"
-
 	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
 	"github.com/gatework/netops/v2/store/snapshot"
 	"github.com/gatework/netops/v2/term"
 )
@@ -30,6 +33,7 @@ var ErrPartial = fmt.Errorf("%w: 部分设备证据不可用或缓存更新失�
 type Scope struct {
 	Profile bootstrap.Environment
 	Members *device.Inventory
+	configs *collection.Configurations
 }
 
 // Open reads the local inventory and limits it to the operator selection and supported devices.
@@ -38,6 +42,22 @@ func Open(ctx context.Context, profile bootstrap.Environment, selection device.S
 	if err != nil {
 		return Scope{}, err
 	}
+	return selectedScope(profile, inv, selection, supports), nil
+}
+
+// OpenEnvironment binds status to the same database and archive as offline
+// inspection. Inventory is opened once and no live dialer is constructed.
+func OpenEnvironment(ctx context.Context, env bootstrap.Env, profile bootstrap.Environment, selection device.Selector, supports func(device.Device) bool) (Scope, error) {
+	configs, err := collection.OpenConfigurations(ctx, env, profile, nil)
+	if err != nil {
+		return Scope{}, err
+	}
+	scope := selectedScope(profile, configs.Inventory(), selection, supports)
+	scope.configs = configs
+	return scope, nil
+}
+
+func selectedScope(profile bootstrap.Environment, inv *device.Inventory, selection device.Selector, supports func(device.Device) bool) Scope {
 	var targets []device.Device
 	for _, d := range inv.Select(selection) {
 		if supports == nil || supports(d) {
@@ -45,7 +65,7 @@ func Open(ctx context.Context, profile bootstrap.Environment, selection device.S
 		}
 	}
 	selected, _ := device.New(targets)
-	return Scope{Profile: profile, Members: selected}, nil
+	return Scope{Profile: profile, Members: selected}
 }
 
 // Command uses the application's settings and selectors to resolve its local cache.
@@ -113,61 +133,136 @@ func (s Scope) Import(cmd *cobra.Command, src string, preview bool) error {
 
 func jsonOutput(cmd *cobra.Command) bool { enabled, _ := cmd.Flags().GetBool("json"); return enabled }
 
-type deviceStatus struct {
-	ConfigurationAttempt *cache.Status `json:"configuration_attempt,omitempty"`
-	Configuration        *archive.Head `json:"configuration,omitempty"`
-	ID                   string        `json:"device"`
-	Answers              int           `json:"answers"`
-	RecordedAt           time.Time     `json:"recorded_at,omitzero"`
-	Attempt              *cache.Status `json:"attempt,omitempty"`
+// ConfigurationStatus identifies the verified configuration chosen for
+// inspection. Only a file archive has a version sequence.
+type ConfigurationStatus struct {
+	Proof        *cache.CommandReceipt `json:"proof,omitempty"`
+	Version      *config.Version       `json:"version,omitempty"`
+	Checked      time.Time             `json:"checked"`
+	CollectionID string                `json:"collection_id,omitempty"`
+	Digest       evidence.Digest       `json:"digest,omitempty"`
+	Source       cache.Source          `json:"source,omitempty"`
+}
+
+// DeviceStatus separates runtime coverage, configuration and refresh outcomes.
+type DeviceStatus struct {
+	ConfigurationAttempt *cache.Status        `json:"configuration_attempt,omitempty"`
+	Configuration        *ConfigurationStatus `json:"configuration,omitempty"`
+	ConfigurationError   failure.Code         `json:"configuration_error,omitempty"`
+	ConfigurationReason  string               `json:"configuration_reason,omitempty"`
+	ID                   string               `json:"device"`
+	Answers              int                  `json:"answers"`
+	RecordedAt           time.Time            `json:"recorded_at,omitzero"`
+	Attempt              *cache.Status        `json:"attempt,omitempty"`
+}
+
+// StatusResult is the structured output of environment cache status.
+type StatusResult struct {
+	Environment string         `json:"environment"`
+	Devices     []DeviceStatus `json:"devices"`
 }
 
 // Status reports cached command coverage and last acquisition attempts.
 func (s Scope) Status(cmd *cobra.Command) error {
+	ctx := cmd.Context()
+	devices := s.Members.All()
+	rows := make([]DeviceStatus, len(devices))
 	f := snapshot.NewFleet(s.Profile.CacheDir, s.Members)
-	a, err := archive.OpenExisting(s.configRoot())
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	rows := make([]deviceStatus, 0)
-	for _, d := range s.Members.All() {
-		c, _, err := f.Load(cmd.Context(), d.Mgmt)
+	for i, d := range devices {
+		c, _, err := f.Load(ctx, d.Mgmt)
 		if err != nil {
 			return err
 		}
-		row := deviceStatus{ID: d.ID, RecordedAt: c.RecordedAt()}
-		if a != nil {
-			head, attempt, err := a.Status(cmd.Context(), store.DeviceKey(d, d.Labels["view"]))
-			if err == nil {
-				row.Configuration, row.ConfigurationAttempt = head, cache.StatusForReport(attempt)
-			} else if !errors.Is(err, archive.ErrNotFound) {
-				return err
-			}
-		}
+		rows[i] = DeviceStatus{ID: d.ID, RecordedAt: c.RecordedAt()}
 		for _, out := range c.Outputs {
 			if out.OK() {
-				row.Answers++
+				rows[i].Answers++
 			}
 		}
-		st, ok, err := f.Status(cmd.Context(), d.Mgmt)
+		st, ok, err := f.Status(ctx, d.Mgmt)
 		if err != nil {
 			return err
 		}
 		if ok {
-			row.Attempt = cache.StatusForReport(&st)
+			rows[i].Attempt = cache.StatusForReport(&st)
 		}
-		rows = append(rows, row)
+	}
+	err := s.configurationStatus(ctx, devices, rows)
+	if err != nil && !errors.Is(err, ErrPartial) {
+		return err
 	}
 	if jsonOutput(cmd) {
-		return cli.WriteCommandResult(cmd, struct {
-			Environment string         `json:"environment"`
-			Devices     []deviceStatus `json:"devices"`
-		}{s.Profile.Name, rows}, nil)
+		return errors.Join(err, cli.WriteCommandResult(cmd, StatusResult{Environment: s.Profile.Name, Devices: rows}, nil))
 	}
-	return renderStatus(cmd.OutOrStdout(), s.Profile.Name, rows)
+	return errors.Join(err, renderStatus(cmd.OutOrStdout(), s.Profile.Name, rows))
 }
 
-func renderStatus(w io.Writer, environment string, rows []deviceStatus) error {
+func (s Scope) configurationStatus(ctx context.Context, devices []device.Device, rows []DeviceStatus) error {
+	if s.configs == nil {
+		return s.archiveStatus(ctx, devices, rows)
+	}
+	return s.configs.WithOfflineView(ctx, devices, func(ctx context.Context) error {
+		var partial error
+		for i, d := range devices {
+			obs, err := s.configs.Read(ctx, d, cache.ModeOffline)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			row := &rows[i]
+			row.ConfigurationAttempt = cache.StatusForReport(obs.Attempt)
+			if errors.Is(err, archive.ErrNotFound) {
+				continue
+			}
+			if err == nil && obs.Receipt.Identity == cache.IdentityUnavailable {
+				err = failure.New(failure.CodeIncomplete, "configuration identity").Because("identity_unavailable")
+			}
+			if err != nil {
+				row.ConfigurationError, row.ConfigurationReason = failure.Primary(err), failure.Reason(err)
+				partial = ErrPartial
+				continue
+			}
+			row.Configuration = &ConfigurationStatus{Proof: obs.Proof(), Version: publicVersion(obs.Version), Checked: obs.RecordedAt, Digest: obs.Digest, CollectionID: obs.BatchID, Source: obs.Receipt.Source}
+		}
+		return partial
+	})
+}
+
+// Legacy scopes have no environment database or configuration reader.
+func (s Scope) archiveStatus(ctx context.Context, devices []device.Device, rows []DeviceStatus) error {
+	a, err := archive.OpenExisting(s.configRoot())
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	for i, d := range devices {
+		head, attempt, err := a.Status(ctx, store.DeviceKey(d, d.Labels["view"]))
+		if errors.Is(err, archive.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		rows[i].ConfigurationAttempt = cache.StatusForReport(attempt)
+		if head != nil {
+			rows[i].Configuration = &ConfigurationStatus{Proof: head.Proof, Version: publicVersion(&head.Version), Checked: head.Checked}
+		}
+	}
+	return nil
+}
+
+// Source and Note are free-form archive annotations, not public provenance.
+func publicVersion(v *config.Version) *config.Version {
+	if v == nil {
+		return nil
+	}
+	safe := *v
+	safe.Source, safe.Note = "", ""
+	return &safe
+}
+
+func renderStatus(w io.Writer, environment string, rows []DeviceStatus) error {
 	if err := term.Printf(w, "环境 %s，设备 %d 台\n", environment, len(rows)); err != nil {
 		return err
 	}
@@ -181,6 +276,9 @@ func renderStatus(w io.Writer, environment string, rows []deviceStatus) error {
 			reason = string(row.Attempt.Failure)
 		}
 		configAt := "—"
+		if row.ConfigurationError != "" {
+			configAt = string(row.ConfigurationError)
+		}
 		if row.Configuration != nil {
 			configAt = row.Configuration.Checked.Format(time.RFC3339)
 		}
