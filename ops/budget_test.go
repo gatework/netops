@@ -58,7 +58,7 @@ func TestCollectorBudget(t *testing.T) {
 				t.Fatal(err)
 			}
 			ctx := t.Context()
-			collector := &nativeCollector{legacyCollector: legacyCollector{host: d.Mgmt, nested: name == "nested" || name == "native"}}
+			collector := &nativeCollector{host: d.Mgmt, nested: name == "nested" || name == "native"}
 			var s ops.Session = collector.legacyCollector
 			if name == "native" || name == "unlimited" {
 				s = collector
