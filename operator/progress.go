@@ -3,8 +3,8 @@ package operator
 import (
 	"context"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // WithCollectionProgress attaches request-local observers for native device

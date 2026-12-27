@@ -51,7 +51,7 @@ cmd → internal/cli → internal/bootstrap ──装配──▶ net-connector 
 3. 门禁：`governance.Gate` 一次性列出全部拒绝原因（窗口、封网、单号、审批、设备数上限）；紧急变更须填写理由，绕过记录在决定中。
 4. `rollout.Schedule` 按层级和分区成波，同一反亲和组的设备分开执行。金丝雀设备先执行，必要时也拆成多波。部署会逐波预检管理地址，发现同波重复地址时，整批不会打开会话。已审批的显式波次保持原顺序。
 5. `apply.Begin` 在打开会话前持久化计划状态。`Attempt.Execute` 在现场复核后执行已审批命令，检查点、逐条命令和保存都先记录意图。健康门禁通过后才允许保存。关闭会话后调用 `Attempt.Finalize`。
-6. 调用方显式选择 `apply.ModeDryRun` 或 `apply.ModeExecute`。可能已写入后的失败归为 `uncertain`，禁止自动重试或回滚。`ops.NewRollback` 根据原计划和完整回执创建独立的恢复计划，`ops.Rollback` 校验新审批、授权、租约和现场指纹。详见[切换与恢复手册](v1.md)。
+6. 调用方显式选择 `apply.ModeDryRun` 或 `apply.ModeExecute`。可能已写入后的失败归为 `uncertain`，禁止自动重试或回滚。`ops.NewRollback` 根据原计划和完整回执创建独立的恢复计划，`ops.Rollback` 校验新审批、授权、租约和现场指纹。详见[切换与恢复手册](v2.md)。
 
 ### 拓扑与接口描述
 `net-connector/profiles` 提供平台模板，`neighbor` 通过注入的规则解析邻居输出，并用独立计数核对行数，解析不全即报错；`iface` 统一接口名的比较键、缩写与配置全名；`describe` 用 `Profile` 采集邻居与运行配置，`Policy.Audit` 给出逐端口结论（证据不足的端口只报告不修改），`Audit.Change` 生成 `change.Change`，经 `ops.Deploy` 复核、下发、回读、可回滚。

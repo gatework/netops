@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/store"
 )
 
 func TestStore(t *testing.T) {

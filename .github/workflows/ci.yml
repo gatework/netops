@@ -28,6 +28,8 @@ jobs:
           cache: false
       - name: Check (STANDARD.md MOD-5)
         run: make check
+      - name: Test isolated builds, dependency reports and release guards
+        run: python3 -B scripts/test-consumers.py -v
       - name: Fuzz integer and IP sets
         run: make fuzz-set
       - name: Fuzz core parsers and schedules

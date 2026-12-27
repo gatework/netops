@@ -4,8 +4,8 @@ import (
 	"context"
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // ConfigCapturer is an optional Session capability for reading a verified

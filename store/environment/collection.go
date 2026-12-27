@@ -11,10 +11,10 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Collection binds observed facts to one acquisition.
@@ -132,6 +132,8 @@ func consumeMembers(ctx context.Context, tx *sql.Tx, c Collection, h *evidence.H
 		if err != nil {
 			return err
 		}
+		// The transaction publishes this copy only if every member commits.
+		m.Receipt.BatchStored = true
 		if err := hashMember(h, m); err != nil {
 			return err
 		}
@@ -172,8 +174,11 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 		return err
 	}
 	key := cache.DeviceKey(d, d.Labels["view"])
-	if m.Capture.Host.IsValid() && m.Capture.Host.Unmap() != d.Mgmt || m.Capture.DeviceKey != "" && m.Capture.DeviceKey != key || m.Receipt.Device.Mgmt.IsValid() && m.Receipt.DeviceKey() != key {
+	if m.Capture.Host.IsValid() && m.Capture.Host.Unmap() != d.Mgmt || m.Capture.DeviceKey != "" && m.Capture.DeviceKey != key || m.Receipt.DeviceKey() != key {
 		return errors.New("environment: device identity mismatch")
+	}
+	if _, err := MatchCommands(m.Receipt, m.Capture); err != nil {
+		return err
 	}
 	seen := c.Finished
 	if seen.IsZero() {
@@ -198,13 +203,11 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 	if err != nil {
 		return fmt.Errorf("environment: receipt: %w", err)
 	}
-	if err = exec(ctx, tx, "INSERT INTO private_members VALUES(?,?,?,?,?)", run, key, string(dev), string(receipt), m.Capture.Prompt); err != nil {
+	witness := memberDigest(run, key, dev, receipt, m.Capture.Prompt)
+	if err = exec(ctx, tx, "INSERT INTO private_members VALUES(?,?,?,?,?,?)", run, key, string(dev), string(receipt), m.Capture.Prompt, witness); err != nil {
 		return err
 	}
 	if len(m.Projection) != 0 {
-		if _, err := MatchCommands(m.Receipt, m.Capture); err != nil {
-			return err
-		}
 		if err := saveProjection(ctx, tx, c, key, receipt, m.Projection); err != nil {
 			return err
 		}
@@ -215,6 +218,14 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 		}
 	}
 	return saveFacts(ctx, tx, Collection{ID: run, Locations: m.Locations, Findings: m.Findings})
+}
+
+// memberDigest detects incidental corruption of private metadata, including
+// provenance claims that cannot be inferred from the raw command bytes.
+func memberDigest(run, key string, device, receipt []byte, prompt string) evidence.Digest {
+	return evidence.NewHasher("environment-member-v2").
+		String("run", run).String("key", key).String("device", string(device)).
+		String("receipt", string(receipt)).String("prompt", prompt).Sum()
 }
 
 func saveDevice(ctx context.Context, tx *sql.Tx, key string, d device.Device, at time.Time) error {

@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func TestPrivateReplayScopeAndIntegrity(t *testing.T) {

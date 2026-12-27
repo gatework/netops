@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 // ErrInvalid reports an invalid strategy.

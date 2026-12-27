@@ -6,8 +6,8 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/gatework/netops/authz"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/authz"
+	"github.com/gatework/netops/v2/device"
 )
 
 const policy = `

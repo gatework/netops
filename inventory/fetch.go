@@ -8,16 +8,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // ErrSource reports a failed inventory fetch. Its message carries a stable
@@ -26,20 +29,50 @@ import (
 var ErrSource = errors.New("inventory: source failed")
 
 func sourceError(code string, cause error) error {
-	if cause == nil {
-		return fmt.Errorf("%w: %s", ErrSource, code)
-	}
 	return &fetchError{code: code, cause: cause}
 }
 
 type fetchError struct {
-	code  string
-	cause error
+	code        string
+	cause       error
+	unavailable bool
 }
 
-func (e *fetchError) Error() string    { return ErrSource.Error() + ": " + e.code }
-func (e *fetchError) GoString() string { return e.Error() }
-func (e *fetchError) Unwrap() []error  { return []error{ErrSource, e.cause} }
+func (e *fetchError) Error() string        { return ErrSource.Error() + ": " + e.code }
+func (e *fetchError) GoString() string     { return e.Error() }
+func (e *fetchError) Unwrap() error        { return e.cause }
+func (e *fetchError) Is(target error) bool { return target == ErrSource }
+
+// Permit historical fallback only for known transport and service failures.
+// A rejected request, a TLS or configuration error and an invalid response
+// must not enlarge the caller's inventory.
+func transient(err error) bool {
+	e, ok := errors.AsType[*fetchError](err)
+	if !ok || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if e.unavailable {
+		return true
+	}
+	if e.code != "connection_failed" && e.code != "query_failed" {
+		return false
+	}
+	if pg, ok := errors.AsType[*pgconn.PgError](err); ok {
+		switch pg.Code {
+		case "57P01", "57P02", "57P03", "53300":
+			return true
+		}
+		return false
+	}
+	if ne, ok := errors.AsType[net.Error](err); ok && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EHOSTUNREACH) || errors.Is(err, syscall.ENETUNREACH)
+}
+
+func statusError(status int) error {
+	return &fetchError{code: "http_" + strconv.Itoa(status), unavailable: status == http.StatusRequestTimeout || status >= 500 && status < 600}
+}
 
 // Limits bound one fetch.
 type Limits struct {
@@ -167,19 +200,19 @@ func (h *httpSource) Rows(ctx context.Context) ([]Row, error) {
 		if err != nil {
 			return nil, err
 		}
-		if status == http.StatusBadRequest && strings.Contains(string(body), "Missing query") {
+		if page == 0 && status == http.StatusBadRequest && strings.Contains(string(body), "Missing query") {
 			// Older Netdisco needs a query and returns everything at once.
 			body, status, err = h.request(ctx, http.MethodGet, httpEndpoint, url.Values{"q": {"%"}, "seeallcolumns": {"true"}}, key, &total)
 			if err != nil {
 				return nil, err
 			}
-			if status/100 != 2 {
-				return nil, sourceError("http_"+strconv.Itoa(status), nil)
+			if status != http.StatusOK {
+				return nil, statusError(status)
 			}
 			return decodeRows(body, h.o.Limits.MaxDevices, nil, map[Row]bool{})
 		}
-		if status/100 != 2 {
-			return nil, sourceError("http_"+strconv.Itoa(status), nil)
+		if status != http.StatusOK {
+			return nil, statusError(status)
 		}
 		before := len(ips)
 		got := 0
@@ -208,7 +241,10 @@ func (h *httpSource) login(ctx context.Context) (string, error) {
 	var data struct {
 		APIKey string `json:"api_key"`
 	}
-	if status/100 != 2 || json.Unmarshal(body, &data) != nil || data.APIKey == "" || strings.ContainsAny(data.APIKey, "\r\n\x00") {
+	if status != http.StatusOK {
+		return "", statusError(status)
+	}
+	if json.Unmarshal(body, &data) != nil || data.APIKey == "" || strings.ContainsAny(data.APIKey, "\r\n\x00") {
 		return "", sourceError("authentication_failed", nil)
 	}
 	return data.APIKey, nil
@@ -233,6 +269,9 @@ func (h *httpSource) request(ctx context.Context, method, endpoint string, q url
 		return nil, 0, sourceError("connection_failed", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode/100 != 2 && resp.StatusCode != http.StatusBadRequest {
+		return nil, resp.StatusCode, nil
+	}
 	left := h.o.Limits.MaxBytes - *total
 	body, err := io.ReadAll(io.LimitReader(resp.Body, left+1))
 	if err != nil {
@@ -253,9 +292,6 @@ func decodeRows(body []byte, maxDevices int, rows []Row, seen map[Row]bool) ([]R
 // decodeRowsInto appends the distinct rows of one JSON page. A null field
 // decodes as empty; a row without ip is invalid.
 func decodeRowsInto(body []byte, maxDevices int, rows []Row, seen map[Row]bool, ips map[string]bool, got *int) ([]Row, error) {
-	if strings.TrimSpace(string(body)) == "" {
-		return rows, nil
-	}
 	if !utf8.Valid(body) {
 		return nil, sourceError("invalid_json", nil)
 	}
@@ -321,7 +357,11 @@ func (p *pgSource) Rows(ctx context.Context) (rows []Row, err error) {
 	if err != nil {
 		return nil, sourceError("query_failed", err)
 	}
-	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	defer func() {
+		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer stop()
+		_ = tx.Rollback(cleanup)
+	}()
 	// The extended protocol refuses multiple statements in the query.
 	args := append([]any{pgx.QueryExecModeExec}, p.params...)
 	if _, err := tx.Exec(ctx, "DECLARE netops_inventory NO SCROLL CURSOR FOR\n"+p.query, args...); err != nil {

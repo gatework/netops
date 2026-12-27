@@ -8,8 +8,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/gatework/netops/iface"
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/iface"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 // ErrInvalid reports an invalid policy, description or change.

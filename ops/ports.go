@@ -6,27 +6,28 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Session is an open device session. *connector.Session implements it.
 type Session interface {
-	// Collect runs read commands; a rejected command is a failed output, not
-	// an error.
-	Collect(ctx context.Context, commands []string) (capture.Capture, error)
+	// Collect charges each response to b before retaining it (nil disables
+	// the explicit limit). An existing request budget always takes precedence.
+	// Rejections are failed outputs. A session or budget error stops collection
+	// and preserves preceding outputs.
+	Collect(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error)
 }
 
-// BoundedSession charges each command response against the request budget
-// before retaining it. Implementations return earlier completed outputs if a
-// later command exceeds the budget.
-type BoundedSession interface {
-	CollectBounded(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error)
+// IdentityReporter exposes the session's inventory check, including on read-only
+// devices where lack of positive identity forbids changes but permits diagnostics.
+type IdentityReporter interface {
+	Identity() cache.IdentityStatus
 }
 
 // Writer issues reviewed configuration commands.
@@ -35,10 +36,23 @@ type Writer interface {
 	Write(ctx context.Context, cmd change.Command) error
 }
 
-// Saver persists a verified configuration.
-type Saver interface {
-	// Save persists the running configuration.
-	Save(ctx context.Context) error
+// SaveReceipt separates the command write, positive vendor acknowledgement
+// and independent verification of the persisted configuration. A receipt must
+// be examined even on error. An uncertain outcome must never be retried blindly.
+type SaveReceipt struct {
+	Attempted       bool `json:"attempted"`
+	Sent            bool `json:"sent"`
+	Confirmed       bool `json:"confirmed"`
+	StartupVerified bool `json:"startup_verified"`
+	Uncertain       bool `json:"uncertain"`
+}
+
+// ReviewedSaver verifies a procedure before the first configuration write
+// and rechecks it at dispatch. The implementation must synchronously call
+// beforeSend once immediately before entering the transport and abort on error.
+type ReviewedSaver interface {
+	CheckSave(ctx context.Context, approved evidence.Digest) error
+	SaveReviewed(ctx context.Context, approved evidence.Digest, beforeSend func(context.Context) error) (SaveReceipt, error)
 }
 
 // Checkpointer manages platform checkpoints and approved restoration.
@@ -54,14 +68,14 @@ type Dialer interface {
 	// Open runs fn with a session on d and reports the operation error and
 	// the session close error separately.
 	Open(ctx context.Context, d device.Device, fn func(context.Context, Session) error) (opErr, closeErr error)
-	// CanConnect reports whether credentials exist for d.
-	CanConnect(ctx context.Context, d device.Device) bool
+	// CheckCredentials validates access without dialing and preserves provider errors.
+	CheckCredentials(ctx context.Context, d device.Device) error
 }
 
 // Snapshots stores captures. store/snapshot.Store implements it.
 type Snapshots interface {
 	Load(ctx context.Context, host netip.Addr) (capture.Capture, bool, error)
-	Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error)
+	MergeReport(ctx context.Context, fresh capture.Capture) (capture.Capture, cache.MergeReport, error)
 	Status(ctx context.Context, host netip.Addr) (cache.Status, bool, error)
 	SetStatus(ctx context.Context, host netip.Addr, st cache.Status) error
 }
@@ -102,7 +116,9 @@ func (t ProbeTable) ProbeCommands(_ device.Device, dims []evidence.Dimension) []
 	return out
 }
 
-// Commands returns the distinct commands of dims for d, in dims order.
+// Commands returns distinct command strings in first-requested order. A
+// logical probe shared across dimensions is executed once. To sample at
+// different times, run separate rounds and retain the receipt from each.
 func Commands(p Probes, d device.Device, dims []evidence.Dimension) []string {
 	// The built-in tables only read the dimensions. Other providers can
 	// retain both slices and labels, so isolate those callbacks.

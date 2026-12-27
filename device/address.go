@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // ParseAddressRange parses a management address, CIDR, or inclusive first-last

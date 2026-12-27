@@ -3,9 +3,13 @@ package bootstrap
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -38,7 +42,10 @@ type SSHSettings struct {
 	Legacy         bool          `yaml:"legacy"`
 }
 
-var environmentName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+// EnvironmentNamePattern is the shared grammar for 1–64 character environment names.
+const EnvironmentNamePattern = "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
+
+var environmentName = regexp.MustCompile(EnvironmentNamePattern)
 
 func (e Env) selectEnvironment(explicit, configured string) (name, source string) {
 	switch {
@@ -55,19 +62,57 @@ func (e Env) selectEnvironment(explicit, configured string) (name, source string
 
 // SuiteProfile resolves the selected environment from the shared configuration.
 func (e Env) SuiteProfile(ctx context.Context, explicit, configured string) (string, string, *Environment, error) {
-	var conf struct {
-		Default      string               `yaml:"environment"`
-		Environments map[string]yaml.Node `yaml:"environments"`
+	return e.readSuite(ctx, explicit, configured, SettingsFile{})
+}
+
+// Resolve a linked suite relative to its resolved document, consistently with
+// ReadSettings. If the invocation has already selected it, use that snapshot.
+func (e Env) readSuite(ctx context.Context, explicit, configured string, doc SettingsFile) (string, string, *Environment, error) {
+	if err := ctx.Err(); err != nil {
+		return "", "", nil, err
 	}
 	dir := e.ConfigDir()
-	if dir != "" {
-		body, _, err := ReadFile(ctx, filepath.Join(dir, "netops.yml"), true)
-		if err != nil {
-			return "", "", nil, err
-		}
-		if err := yaml.Unmarshal(body, &conf); err != nil {
-			return "", "", nil, fmt.Errorf("%w: invalid netops.yml", ErrConfig)
-		}
+	if dir == "" {
+		return e.suiteProfile(explicit, configured, SettingsFile{})
+	}
+	path := filepath.Join(dir, "netops.yml")
+	if doc.Path == path || (doc.Source == "home" && e.App == "netops" && doc.Path != "") {
+		return e.suiteProfile(explicit, configured, doc)
+	}
+	resolved, err := documentPath(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return e.suiteProfile(explicit, configured, SettingsFile{})
+	}
+	if err != nil {
+		return "", "", nil, err
+	}
+	if resolved == doc.Path {
+		return e.suiteProfile(explicit, configured, doc)
+	}
+	body, _, err := ReadFile(ctx, resolved, false)
+	if err != nil {
+		return "", "", nil, err
+	}
+	return e.suiteProfile(explicit, configured, SettingsFile{Path: resolved, Body: body})
+}
+
+func (e Env) suiteProfile(explicit, configured string, doc SettingsFile) (string, string, *Environment, error) {
+	var conf struct {
+		Default string `yaml:"environment"`
+		// netops.yml also contains the standalone CLI profile. Only that
+		// application interprets these fields.
+		Snapshot     yaml.Node            `yaml:"snapshot"`
+		Inventory    yaml.Node            `yaml:"inventory"`
+		Netdisco     yaml.Node            `yaml:"netdisco"`
+		Directory    yaml.Node            `yaml:"directory"`
+		Parallel     yaml.Node            `yaml:"parallel"`
+		Timeout      yaml.Node            `yaml:"timeout"`
+		SSH          yaml.Node            `yaml:"ssh"`
+		TFTP         yaml.Node            `yaml:"tftp"`
+		Environments map[string]yaml.Node `yaml:"environments"`
+	}
+	if err := DecodeYAML(doc.Body, &conf); err != nil {
+		return "", "", nil, fmt.Errorf("%w: invalid netops.yml", ErrConfig)
 	}
 	name, source := e.selectEnvironment(explicit, cmp.Or(configured, conf.Default))
 	if !environmentName.MatchString(name) {
@@ -77,18 +122,65 @@ func (e Env) SuiteProfile(ctx context.Context, explicit, configured string) (str
 	if !ok {
 		return name, source, nil, nil
 	}
-	body, err := yaml.Marshal(node)
+	selected, err := yaml.Marshal(node)
 	if err != nil {
 		return "", "", nil, err
 	}
-	p, err := e.decodeEnvironment(body, name, source, filepath.Join(dir, "netops.yml"))
+	p, err := e.decodeEnvironment(selected, name, source, doc.Path)
 	return name, source, p, err
+}
+
+// DeclaredEnvironments validates profiles in one local document without
+// consulting active deployment settings or resolving credentials. The caller
+// first validates the outer document against its application schema.
+func (e Env) DeclaredEnvironments(ctx context.Context, doc SettingsFile) ([]Environment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	var conf struct {
+		Default      string               `yaml:"environment"`
+		Environments map[string]yaml.Node `yaml:"environments"`
+	}
+	if yaml.Unmarshal(doc.Body, &conf) != nil {
+		return nil, ErrConfig
+	}
+	if _, ok := conf.Environments[conf.Default]; conf.Default != "" && !ok {
+		return nil, FieldError("environment")
+	}
+	profiles := make([]Environment, 0, len(conf.Environments))
+	for _, name := range slices.Sorted(maps.Keys(conf.Environments)) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !environmentName.MatchString(name) {
+			return nil, FieldError("environment")
+		}
+		body, err := yaml.Marshal(conf.Environments[name])
+		if err != nil {
+			return nil, ErrConfig
+		}
+		profile, err := e.decodeEnvironment(body, name, "declaration", doc.Path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: environment %s: %w", ErrConfig, name, err)
+		}
+		profiles = append(profiles, *profile)
+	}
+	return profiles, nil
 }
 
 // ReadEnvironment resolves a named network without opening its cache or credentials.
 // A nil result means there is no configured default environment.
 func (e Env) ReadEnvironment(ctx context.Context, explicit, configured string) (*Environment, error) {
-	name, source, suite, err := e.SuiteProfile(ctx, explicit, configured)
+	return e.ReadEnvironmentFrom(ctx, explicit, configured, SettingsFile{})
+}
+
+// ReadEnvironmentFrom reuses the already selected netops.yml when it is the
+// shared suite file. Local tool settings cannot replace a deployment profile.
+func (e Env) ReadEnvironmentFrom(ctx context.Context, explicit, configured string, doc SettingsFile) (*Environment, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	name, source, suite, err := e.readSuite(ctx, explicit, configured, doc)
 	if err != nil || suite != nil {
 		return suite, err
 	}
@@ -126,7 +218,10 @@ func (e Env) decodeEnvironment(body []byte, name, source, path string) (*Environ
 		return nil, fmt.Errorf("%w: invalid environment settings in %s", ErrConfig, path)
 	}
 	profile.RuntimeTTL = cmp.Or(profile.RuntimeTTL, profile.ConfigTTL)
-	if profile.RuntimeTTL < 0 || profile.ConfigTTL <= 0 || profile.SSH.Port < 0 || profile.SSH.Port > 65535 || profile.SSH.ConnectRetries < 0 || profile.SSH.LoginTimeout < 0 || profile.SSH.CommandTimeout < 0 {
+	if err := profile.SSH.Validate(); err != nil {
+		return nil, err
+	}
+	if profile.RuntimeTTL < 0 || profile.ConfigTTL <= 0 {
 		return nil, fmt.Errorf("%w: invalid TTL, port, retry count or timeout in %s", ErrConfig, path)
 	}
 	profile.Inventory = ResolvePath(profile.Inventory, dir, e.Home)
@@ -141,4 +236,22 @@ func (e Env) EnvironmentName(profile *Environment) string {
 		return profile.Name
 	}
 	return cmp.Or(e.Environ["GATEWORK_ENVIRONMENT"], "default")
+}
+
+// Validate enforces the transport's policy and retry limits before any I/O.
+func (s SSHSettings) Validate() error {
+	if s.LoginTimeout < 0 || s.CommandTimeout < 0 || s.ConnectRetries < 0 || s.ConnectRetries > 5 || s.Port < 0 || s.Port > 65535 {
+		return fmt.Errorf("%w: invalid ssh port, retry count or timeout", ErrConfig)
+	}
+	switch s.HostKeyPolicy {
+	case "", "strict", "accept-new":
+		return nil
+	case "replace":
+		if s.KnownHosts != "" {
+			return nil
+		}
+	case "accept_new":
+		return fmt.Errorf("%w: use accept-new instead of accept_new", ErrConfig)
+	}
+	return fmt.Errorf("%w: invalid ssh host key settings", ErrConfig)
 }

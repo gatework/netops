@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestCachePrincipalMatchesAuthentication(t *testing.T) {

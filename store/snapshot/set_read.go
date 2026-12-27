@@ -9,10 +9,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
 )
 
 // ReadConfig reads one configuration body by the original device identity.

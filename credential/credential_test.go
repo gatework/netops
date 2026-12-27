@@ -7,8 +7,8 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/gatework/netops/credential"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/credential"
+	"github.com/gatework/netops/v2/device"
 )
 
 func TestEnv_Lookup(t *testing.T) {

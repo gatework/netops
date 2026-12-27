@@ -7,12 +7,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store"
 )
 
 // Observation identifies the bytes a configuration read actually used.

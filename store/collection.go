@@ -13,7 +13,7 @@ import (
 
 	"github.com/google/renameio/v2"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // LatestDir is the stable entry for a tool's collected configuration and

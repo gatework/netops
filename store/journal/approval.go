@@ -5,13 +5,14 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/store"
 )
 
 func validApproval(a governance.Approval) bool {
@@ -62,15 +63,36 @@ func (j *Journal) Approvals(ctx context.Context, planID string) ([]governance.Ap
 	return j.readApprovals(rows, planID)
 }
 
-// ApproveSet records consent for the exact set used by ops.Deploy. Every
+// ApproveSet records consent for a deployment without saving. Every
 // member must be a stored plan. A single-plan set also has its own digest.
 func (j *Journal) ApproveSet(ctx context.Context, planIDs []string, a governance.Approval) error {
+	return j.approveSet(ctx, planIDs, nil, a)
+}
+
+// ApproveSaveSet checks the reviewed plan IDs against their stored envelopes
+// and binds the save procedure for each target ID. A plain change-set approval
+// cannot authorize persistence. Both variants are read through SetApprovals.
+func (j *Journal) ApproveSaveSet(ctx context.Context, planIDs []string, procedures map[string]evidence.Digest, a governance.Approval) error {
+	if len(procedures) == 0 || len(procedures) != len(planIDs) {
+		return errors.New("journal: invalid save procedure set")
+	}
+	return j.approveSet(ctx, planIDs, maps.Clone(procedures), a)
+}
+
+func (j *Journal) approveSet(ctx context.Context, planIDs []string, procedures map[string]evidence.Digest, a governance.Approval) error {
 	if len(planIDs) == 0 || !validApproval(a) {
 		return errors.New("journal: invalid change set approval")
 	}
 	ids := slices.Clone(planIDs)
 	slices.Sort(ids)
-	members, err := encode(ids)
+	var reviewed any = ids
+	if procedures != nil {
+		reviewed = struct {
+			Plans      []string                   `json:"plans"`
+			Procedures map[string]evidence.Digest `json:"procedures"`
+		}{ids, procedures}
+	}
+	members, err := encode(reviewed)
 	if err != nil {
 		return err
 	}
@@ -89,6 +111,14 @@ func (j *Journal) ApproveSet(ctx context.Context, planIDs []string, a governance
 				return errors.New("journal: approval predates change set")
 			}
 			digests[i] = plan.Digest
+			if procedures != nil {
+				target := plan.Target.ID
+				digests[i], err = change.SaveMemberDigest(plan.Digest, target, procedures[target])
+				if err != nil {
+					return err
+				}
+				delete(procedures, target)
+			}
 		}
 		digest, err := change.SetDigest(digests)
 		if err != nil || a.Plan != digest {

@@ -5,10 +5,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestDimensionMatchesCommand(t *testing.T) {
@@ -72,5 +72,29 @@ func TestApplyAttemptIsolatesDeviceAndCommand(t *testing.T) {
 	n.Dimensions[0].Commands[0].Command = "mutated"
 	if attempt.Dimensions[0].Commands[0].Command != "shared" {
 		t.Fatal("attempt commands alias merged receipt")
+	}
+}
+
+func TestAttemptCountsPerDimensionRepetitions(t *testing.T) {
+	t.Parallel()
+	d := device.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.3")}
+	old := cache.CommandReceipt{Command: "read", Digest: evidence.DigestString("same"), ObservedAt: now, Source: cache.SourceReused}
+	current := old
+	current.Source = cache.SourceCollected
+	current.ObservedAt = now.In(time.FixedZone("office", 3600))
+	dim := func(name evidence.Dimension, cmds ...cache.CommandReceipt) cache.DimensionReceipt {
+		return cache.DimensionReceipt{Dimension: name, Status: evidence.StatusComplete, Source: cmds[0].Source, Commands: cmds}
+	}
+	attempt := cache.Receipt{Device: d, Source: current.Source, Dimensions: []cache.DimensionReceipt{dim("a", current), dim("b", current)}}
+	selected := cache.Receipt{Device: d, Source: old.Source, Dimensions: []cache.DimensionReceipt{dim("a", old, old), dim("b", old)}}
+	selected.ApplyAttempt(attempt)
+	if selected.Dimensions[0].Commands[0].Source != cache.SourceCollected || selected.Dimensions[1].Commands[0].Source != cache.SourceCollected || selected.Dimensions[0].Commands[1].Source != cache.SourceReused {
+		t.Fatal("shared observation promoted another occurrence")
+	}
+	selected.Dimensions = []cache.DimensionReceipt{dim("a", old, old)}
+	attempt.Dimensions = []cache.DimensionReceipt{dim("a", old, current)}
+	selected.ApplyAttempt(attempt)
+	if selected.Dimensions[0].Commands[0].Source != cache.SourceReused || selected.Dimensions[0].Commands[1].Source != cache.SourceCollected {
+		t.Fatal("historical prefix shifted a live claim")
 	}
 }

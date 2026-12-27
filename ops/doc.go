@@ -2,7 +2,8 @@
 // offers: batch collection, cache-aware refresh, configuration backup and
 // comparison, compliance, and governed, waved deployment with health gates,
 // checkpoints and independently approved recovery. Deploy never attempts
-// rollback. NewRollback binds a recovery to a confirmed receipt. Rollback
+// rollback. Execute mode requires Authorize, Governance and Leases before
+// opening any device. NewRollback binds a recovery to a confirmed receipt. Rollback
 // rechecks authorization, approval, lease and live state before restoration.
 //
 // The package depends on ports (Dialer, Session, Snapshots, Archive,

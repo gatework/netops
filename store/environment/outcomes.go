@@ -8,7 +8,7 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 )
 
 // Object identities and policy fingerprints belong only in private backups.

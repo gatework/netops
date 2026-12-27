@@ -4,9 +4,9 @@ import (
 	"context"
 	"sync"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
 )
 
 type publication struct {

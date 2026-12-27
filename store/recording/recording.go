@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 var (
@@ -25,7 +25,7 @@ var (
 
 // Target selects the application's versioned data root. A nonempty Module
 // selects the environment database unless EXPECT_RECORD_DIR is set.
-// Explicit directories are unversioned settings and receive a v1 subdirectory.
+// Explicit directories are unversioned settings and receive a v2 subdirectory.
 type Target struct {
 	Root, Home          string
 	Module, Environment string
@@ -84,7 +84,7 @@ func (t Target) destination(env map[string]string, age time.Duration) (sink, err
 		}
 		dir = filepath.Join(home, strings.TrimPrefix(strings.TrimPrefix(dir, "~"), "/"))
 	}
-	return files(filepath.Join(dir, "v1"), age), nil
+	return files(filepath.Join(dir, "v2"), age), nil
 }
 
 func parseSwitch(value string) (bool, error) {

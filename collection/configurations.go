@@ -7,16 +7,16 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 // Configurations reads verified running configurations using one network profile.

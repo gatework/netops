@@ -10,16 +10,19 @@ package fake
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // ShowConfig is the command that prints the configuration.
@@ -118,8 +121,13 @@ func (f *Dialer) Opens() int {
 	return f.opens
 }
 
-// CanConnect reports whether credentials exist.
-func (f *Dialer) CanConnect(_ context.Context, d device.Device) bool { return !f.NoCredentials[d.ID] }
+// CheckCredentials checks simulated credential availability.
+func (f *Dialer) CheckCredentials(ctx context.Context, d device.Device) error {
+	if f.NoCredentials[d.ID] {
+		return failure.New(failure.CodeNoCreds, "fake: credentials")
+	}
+	return ctx.Err()
+}
 
 // Open runs fn with a session on the device.
 func (f *Dialer) Open(ctx context.Context, d device.Device, fn func(context.Context, ops.Session) error) (opErr, closeErr error) {
@@ -140,19 +148,21 @@ func (f *Dialer) Open(ctx context.Context, d device.Device, fn func(context.Cont
 	if err := ctx.Err(); err != nil {
 		return err, nil
 	}
-	return fn(ctx, &Session{dev: dev, now: now}), f.CloseErr
+	return fn(ctx, &Session{dev: dev, now: now, host: d.Mgmt}), f.CloseErr
 }
 
 // Session is a session on a fake device.
 type Session struct {
-	dev *Device
-	now func() time.Time
+	dev  *Device
+	host netip.Addr
+	now  func() time.Time
 }
 
 var _ ops.Session = (*Session)(nil)
 
 // Collect answers each command; unknown commands are rejected.
-func (s *Session) Collect(ctx context.Context, commands []string) (capture.Capture, error) {
+func (s *Session) Collect(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error) {
+	b = budget.FromContext(budget.WithContext(ctx, b))
 	c := capture.Capture{Prompt: s.prompt()}
 	for _, cmd := range commands {
 		if err := ctx.Err(); err != nil {
@@ -164,6 +174,11 @@ func (s *Session) Collect(ctx context.Context, commands []string) (capture.Captu
 			o.Failure = failure.CodeRejected
 		} else {
 			o.Raw = cmd + "\r\n" + body + "\r\n" + s.prompt()
+		}
+		if b != nil {
+			if err := b.Charge(ctx, s.host, int64(len(o.Raw))); err != nil {
+				return c, err
+			}
 		}
 		c.Outputs = append(c.Outputs, o)
 	}
@@ -199,12 +214,34 @@ func (s *Session) Write(ctx context.Context, cmd change.Command) error {
 	return nil
 }
 
+// SaveDigest identifies the in-memory save procedure.
+func SaveDigest() evidence.Digest { return evidence.DigestOf([]byte("fake/save/v1")) }
+
+// CheckSave validates the reviewed procedure before any write.
+func (s *Session) CheckSave(ctx context.Context, approved evidence.Digest) error {
+	if approved != SaveDigest() {
+		return failure.New(failure.CodeDrifted, "fake: save")
+	}
+	return ctx.Err()
+}
+
+// SaveReviewed emulates the real procedure and its before-send guard.
+func (s *Session) SaveReviewed(ctx context.Context, approved evidence.Digest, beforeSend func(context.Context) error) (ops.SaveReceipt, error) {
+	if err := s.CheckSave(ctx, approved); err != nil {
+		return ops.SaveReceipt{}, err
+	}
+	if err := beforeSend(ctx); err != nil {
+		return ops.SaveReceipt{}, err
+	}
+	return s.Save(ctx)
+}
+
 // Save copies the configuration to the saved one.
-func (s *Session) Save(context.Context) error {
+func (s *Session) Save(context.Context) (ops.SaveReceipt, error) {
 	s.dev.mu.Lock()
 	defer s.dev.mu.Unlock()
 	s.dev.saved = slices.Clone(s.dev.config)
-	return nil
+	return ops.SaveReceipt{Attempted: true, Sent: true, Confirmed: true}, nil
 }
 
 // CanCheckpoint reports the device's checkpoint support.
@@ -235,7 +272,7 @@ func (s *Session) Rollback(_ context.Context, name string) error {
 
 // ConfigCapture reads the synthetic running configuration.
 func (s *Session) ConfigCapture(ctx context.Context) (string, capture.Capture, error) {
-	raw, err := s.Collect(ctx, []string{ShowConfig})
+	raw, err := s.Collect(ctx, []string{ShowConfig}, nil)
 	body, _ := s.body(ShowConfig)
 	if body == "" && err == nil {
 		err = failure.New(failure.CodeUnsupported, "empty fake configuration")

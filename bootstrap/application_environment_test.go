@@ -5,7 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestApplicationEnvironmentPrecedence(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // RuleID names a rule: dot-separated lowercase segments such as

@@ -6,13 +6,13 @@ import (
 	"regexp"
 	"testing"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/parse"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 func TestSyncVerifiesBaselineUnderCurrentDialect(t *testing.T) {

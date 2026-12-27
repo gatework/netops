@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // ErrSyntax reports text that is not a valid range list.

@@ -8,14 +8,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // CollectRequest collects dimensions from devices into the snapshot store.
@@ -153,16 +153,17 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	defer cancel()
 	merged := fresh
 	var hookErr, saveErr error
+	var report cache.MergeReport
 	if !fresh.Empty() {
 		if r.OnCapture != nil {
 			hookErr = r.OnCapture(ctx, d.Clone(), cloneCapture(fresh))
 		}
 		if scoped, ok := r.Snapshots.(interface {
-			MergeCommands(ctx context.Context, fresh capture.Capture) error
+			MergeCommandsReport(ctx context.Context, fresh capture.Capture) (cache.MergeReport, error)
 		}); ok && currentOnly {
-			saveErr = scoped.MergeCommands(persistCtx, fresh)
+			report, saveErr = scoped.MergeCommandsReport(persistCtx, fresh)
 		} else {
-			merged, saveErr = r.Snapshots.Merge(persistCtx, fresh)
+			merged, report, saveErr = r.Snapshots.MergeReport(persistCtx, fresh)
 		}
 	}
 	source := cache.SourceCollected
@@ -173,7 +174,8 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	// have their own fields as well as entries in the batch codes.
 	err := errors.Join(opErr, hookErr, closeErr, storageError(saveErr))
 	receipt := Receipt(d, r.Probes, r.Dimensions, fresh, source, err)
-	receipt.Stored = !fresh.Empty() && saveErr == nil
+	receipt.Snapshot = report
+	receipt.Stored = saveErr == nil && len(report) == len(fresh.Outputs) && report.Stored()
 	receipt.CloseFailure = failure.Primary(closeErr)
 	receipt.StorageFailure = failure.Primary(storageError(saveErr))
 	st, _, readErr := r.Snapshots.Status(persistCtx, d.Mgmt)

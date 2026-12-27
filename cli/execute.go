@@ -8,13 +8,17 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Execute runs a configured command tree once. Help is subject to the same
 // path and writer checks as normal output, including when Cobra handles -h.
 func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
+	output, _ := root.OutOrStdout().(*term.CommandOutput)
+	if output != nil {
+		output.SetRequestID(term.RequestID(ctx))
+	}
 	out := CheckedWriter(root.OutOrStdout())
 	root.SetOut(out)
 	var helpErr error
@@ -39,7 +43,11 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 	})
 	cmd, err := root.ExecuteContextC(ctx)
 	if cmd != nil {
-		recordCommand(ctx, cmd.CommandPath())
+		id := resultSchema(cmd)
+		if i := strings.LastIndex(id, ".v"); i > 0 {
+			id = id[:i]
+		}
+		recordCommand(ctx, id, output)
 	}
 	if writeErr := out.Err(); writeErr != nil {
 		return cmd, fmt.Errorf("写入标准输出失败: %w", writeErr)

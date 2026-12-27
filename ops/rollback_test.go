@@ -6,14 +6,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/ops"
 )
 
 func TestRollbackRequiresIndependentReviewAndMatchingState(t *testing.T) {
@@ -28,7 +28,7 @@ func TestRollbackRequiresIndependentReviewAndMatchingState(t *testing.T) {
 			j := &journals{}
 			ps := plans(t, 1, "ntp 1", devs)
 			now := func() time.Time { return t0 }
-			rep, err := ops.Deploy(ctx, ops.DeployRequest[fake.Config]{Plans: ps, Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read, Journal: j.For, Checkpoint: true, Now: now})
+			rep, err := deployForTest(ctx, ops.DeployRequest[fake.Config]{Plans: ps, Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read, Journal: j.For, Checkpoint: true, Now: now})
 			if err != nil || !rep.Succeeded() {
 				t.Fatal(rep, err)
 			}

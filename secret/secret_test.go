@@ -2,13 +2,14 @@ package secret_test
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func TestSecret_neverRenders(t *testing.T) {
@@ -55,5 +56,34 @@ func TestRedactorFormatting(t *testing.T) {
 	r := secret.NewRedactor(1, secret.New("private-marker"))
 	if strings.Contains(fmt.Sprintf("%+v %#v %s", r, r, r), "private-marker") {
 		t.Fatal("formatted redactor disclosed a pattern")
+	}
+}
+
+// Keep byte-identical literal vectors in expect/internal/redact and netops/secret.
+// Each module tests independently, without a cross-module dependency.
+//
+//go:embed testdata/literal.json
+var literalVectors []byte
+
+func TestLiteralVectors(t *testing.T) {
+	t.Parallel()
+	var vectors []struct {
+		Input    string
+		Patterns []string
+		Want     string
+	}
+	if err := json.Unmarshal(literalVectors, &vectors); err != nil {
+		t.Fatal(err)
+	}
+	for i, v := range vectors {
+
+		var patterns []secret.Secret
+		for _, pattern := range v.Patterns {
+			patterns = append(patterns, secret.New(pattern))
+		}
+		want := strings.ReplaceAll(v.Want, "{}", secret.Mask)
+		if got := secret.NewRedactor(0, patterns...).Redact(v.Input); got != want {
+			t.Fatalf("vector %d: got %q, want %q", i, got, want)
+		}
 	}
 }

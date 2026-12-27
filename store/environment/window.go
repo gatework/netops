@@ -3,7 +3,7 @@ package environment
 import (
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Observations selects the final response per command, as Capture.Output does.

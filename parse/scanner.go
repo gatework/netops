@@ -1,7 +1,7 @@
 package parse
 
 import (
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // IssueUnparsed is the issue code for lines no parser consumed.

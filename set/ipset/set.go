@@ -7,8 +7,8 @@ import (
 	"slices"
 	"sort"
 
-	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // ErrInvalidAddress reports an invalid address, prefix, range or list item.

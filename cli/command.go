@@ -50,6 +50,11 @@ func configureCommand(cmd *cobra.Command, run *Invocation) {
 	validate := cmd.Args
 	cmd.Args = func(cmd *cobra.Command, args []string) error {
 		run.command = cmd
+		// Cobra only invokes Args once all flags are successfully parsed.
+		if cmd.Annotations == nil {
+			cmd.Annotations = make(map[string]string)
+		}
+		cmd.Annotations[parsedFlags] = "true"
 		if validate != nil {
 			if err := validate(cmd, args); err != nil {
 				if errors.Is(err, ErrUsage) {

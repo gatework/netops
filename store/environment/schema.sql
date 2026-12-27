@@ -24,7 +24,7 @@ CREATE TABLE private_outputs (
  duration_ns INTEGER NOT NULL, failure TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE private_members (
- collection_id TEXT, device_key TEXT, device_json TEXT NOT NULL, receipt_json TEXT NOT NULL, prompt TEXT NOT NULL,
+ collection_id TEXT, device_key TEXT, device_json TEXT NOT NULL, receipt_json TEXT NOT NULL, prompt TEXT NOT NULL, witness_sha256 TEXT NOT NULL,
  FOREIGN KEY(collection_id,device_key) REFERENCES members, PRIMARY KEY(collection_id,device_key)
 ) WITHOUT ROWID;
 CREATE TABLE collection_hash (collection_id TEXT PRIMARY KEY REFERENCES collections, digest TEXT NOT NULL) WITHOUT ROWID;

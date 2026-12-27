@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 // ErrHeld reports a device leased by another holder; it wraps *HeldError.

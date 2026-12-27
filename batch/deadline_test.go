@@ -7,9 +7,9 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestTimeoutCoversRetryBackoff(t *testing.T) {

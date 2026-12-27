@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/store"
 )
 
 const lockWait = 10 * time.Second

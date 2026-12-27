@@ -10,11 +10,11 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/backup"
 )
 
 // NewCollection assigns an independent acquisition ID, including for concurrent live runs.
@@ -145,9 +145,17 @@ func integrityError(reason string) error {
 }
 
 // ErrUnattestedCommand marks an output without a command-level witness.
-// Legacy imports may have only dimension summaries. Never infer the missing
-// proof from the body that is being verified.
+// Never infer the missing proof from the body being verified.
 var ErrUnattestedCommand = errors.New("environment: unattested command")
+
+func checkCoverage(r cache.Receipt) error {
+	for _, d := range r.Dimensions {
+		if d.Status.Usable() && len(d.Commands) == 0 {
+			return ErrUnattestedCommand
+		}
+	}
+	return nil
+}
 
 // MatchCommands returns one receipt per output, in capture order. Unlike
 // AttestedMember, it rejects any extra bytes not covered by the receipt.
@@ -164,61 +172,41 @@ func MatchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, 
 	return proofs, nil
 }
 
+// The incoming capture must carry its own session evidence. A receipt alone
+// cannot confer an identity on an unbound output at publication time.
+func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
+	proofs, err := alignCommands(r, c)
+	if err != nil {
+		return nil, err
+	}
+	for i, p := range proofs {
+		o := c.Outputs[i]
+		if p.Digest != "" && (o.CollectionID != p.CollectionID || o.Identity != p.Identity) {
+			return nil, integrityError("command_identity_mismatch")
+		}
+	}
+	return proofs, nil
+}
+
 // A probe shared by dimensions can have several references. Within one
 // procedure each repeated invocation consumes its own output, even when
 // the clock and bytes are identical.
-func matchCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
+func alignCommands(r cache.Receipt, c capture.Capture) ([]cache.CommandReceipt, error) {
 	if !c.Empty() && (c.Host != r.Device.Mgmt || c.DeviceKey != "" && c.DeviceKey != r.DeviceKey()) {
 		return nil, integrityError("capture_identity_mismatch")
 	}
-	type identity struct {
-		command string
-		digest  evidence.Digest
-		at      time.Time
-		failure failure.Code
+	if err := checkCoverage(r); err != nil {
+		return nil, err
 	}
-	positions := make(map[identity][]int, len(c.Outputs))
+	raw := make([]cache.CommandReceipt, len(c.Outputs))
 	for i, o := range c.Outputs {
-		key := identity{o.Command, o.Digest(), o.RecordedAt.UTC(), o.Failure}
-		positions[key] = append(positions[key], i)
+		raw[i] = cache.CommandReceipt{CollectionID: o.CollectionID, Identity: o.Identity, Command: o.Command, Digest: o.Digest(), ObservedAt: o.RecordedAt, Failure: o.Failure}
 	}
-	out := make([]cache.CommandReceipt, len(c.Outputs))
-	for _, dim := range r.Dimensions {
-		used := map[identity]int{}
-		last := map[string]int{}
-		for _, cr := range dim.Commands {
-			if cr.Digest == "" {
-				continue
-			}
-			cr.ObservedAt = cr.ObservedAt.UTC()
-			key := identity{cr.Command, cr.Digest, cr.ObservedAt, cr.Failure}
-			n := used[key]
-			if n >= len(positions[key]) {
-				return nil, integrityError("command_receipt_mismatch")
-			}
-			i := positions[key][n]
-			if i < last[cr.Command] {
-				return nil, integrityError("conflicting_command_receipt")
-			}
-			if prior := out[i]; prior.Digest != "" && prior != cr {
-				// The same historical bytes can be within one dimension's
-				// TTL and overdue in another. Keep the stricter source on the
-				// shared proof without rewriting either dimension receipt.
-				if !sharedHistory(prior.Source, cr.Source) {
-					return nil, integrityError("conflicting_command_receipt")
-				}
-				cr.Source = cache.SourceFallback
-			}
-			last[cr.Command] = i + 1
-			used[key]++
-			out[i] = cr
-		}
+	a, err := cache.AlignCommands(r, raw)
+	if err != nil {
+		return nil, integrityError("command_receipt_mismatch")
 	}
-	return out, nil
-}
-
-func sharedHistory(a, b cache.Source) bool {
-	return a == cache.SourceReused && b == cache.SourceFallback || a == cache.SourceFallback && b == cache.SourceReused
+	return a.Proofs, nil
 }
 
 // PublishBackup publishes a finished native-configuration batch and returns its immutable ID.

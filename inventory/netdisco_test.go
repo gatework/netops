@@ -1,19 +1,22 @@
 package inventory_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // classifier is a minimal stand-in for net-connector's driver registry.
@@ -68,7 +71,7 @@ func netdisco(t *testing.T, hits *atomic.Int32, fail *atomic.Bool) *httptest.Ser
 func source(url, dir string, mode inventory.CacheMode, now func() time.Time) inventory.Netdisco {
 	return inventory.Netdisco{
 		Config: inventory.NetdiscoConfig{
-			URL: url, AllowInsecureHTTP: true, CacheDirectory: dir, CacheMode: string(mode),
+			URL: url, CacheNamespace: "test/reader", FallbackMaxAge: 96 * time.Hour, AllowInsecureHTTP: true, CacheDirectory: dir, CacheMode: string(mode),
 			DeviceRules: []inventory.DeviceRule{{Vendor: "cisco", OS: new("nx os"), Platform: "cisco_nxos"}},
 			Site:        "dc1",
 		},
@@ -174,8 +177,90 @@ func TestNetdiscoCache(t *testing.T) {
 		t.Fatalf("cache-only stale: %v %+v", err, rep)
 	}
 	other := source(srv.URL, dir, inventory.CacheOnly, clock)
-	other.Credentials.APIKey = secret.New("k2") // a different account never reads k1's cache
+	other.Config.CacheNamespace = "test/another-reader" // a different account never reads k1's cache
 	if _, _, err := other.Devices(t.Context()); !errors.Is(err, inventory.ErrCacheEmpty) {
 		t.Fatalf("cache leaked across principals: %v", err)
+	}
+}
+
+func TestReadOnlyInventoryCache(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	var fail atomic.Bool
+	srv := netdisco(t, &hits, &fail)
+	dir := t.TempDir()
+	n := source(srv.URL, dir, inventory.CacheRefresh, time.Now)
+	ctx := t.Context()
+	if _, rep, err := n.Devices(ctx); err != nil || rep.WriteErr != nil {
+		t.Fatalf("refresh: %v %+v", err, rep)
+	}
+	first := hits.Load()
+	n.LoadCredentials = func(context.Context) (inventory.NetdiscoCredentials, error) {
+		t.Fatal("cache lookup loaded credentials")
+		return inventory.NetdiscoCredentials{}, nil
+	}
+	n.Config.CacheMode = "only"
+	if _, rep, err := n.Devices(ctx); err != nil || rep.CacheStatus != inventory.CacheFresh || rep.FetchedAt.IsZero() {
+		t.Fatalf("read: %v %+v", err, rep)
+	}
+	n.Environment = "different"
+	if _, _, err := n.Devices(ctx); !errors.Is(err, inventory.ErrCacheEmpty) {
+		t.Fatalf("different environment: %v", err)
+	}
+	n.Environment = ""
+	paths, err := filepath.Glob(filepath.Join(dir, "*.json"))
+	if err != nil || len(paths) != 1 {
+		t.Fatal(paths, err)
+	}
+	body, err := os.ReadFile(paths[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{string(body) + " {}", `{"unknown":0,` + string(body[1:]), `{"schema":3,` + string(body[1:]), "{"} {
+		if err := os.WriteFile(paths[0], []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		for _, mode := range []string{"prefer", "only"} {
+			n.Config.CacheMode = mode
+			if _, _, err := n.Devices(ctx); !errors.Is(err, inventory.ErrCacheCorrupt) {
+				t.Fatalf("%s %v", mode, err)
+			}
+		}
+	}
+	if hits.Load() != first {
+		t.Fatal("unexpected network access")
+	}
+	n.Config.CacheMode = "refresh"
+	n.LoadCredentials = nil
+	if _, rep, err := n.Devices(ctx); err != nil || rep.WriteErr != nil || hits.Load() == first {
+		t.Fatalf("unable to repair: %v %+v", err, rep)
+	}
+}
+
+func TestLiveNeverSubstitutesOldInventory(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	var fail atomic.Bool
+	srv := netdisco(t, &hits, &fail)
+	now := time.Now()
+	n := source(srv.URL, t.TempDir(), inventory.CacheRefresh, func() time.Time { return now })
+	if _, _, err := n.Devices(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	fail.Store(true)
+	for _, tc := range []struct {
+		mode        string
+		age, maxAge time.Duration
+	}{
+		{"refresh", time.Hour, 96 * time.Hour},
+		{"prefer", 73 * time.Hour, 0},
+		{"prefer", 97 * time.Hour, 96 * time.Hour},
+	} {
+		n.Config.CacheMode = tc.mode
+		n.Config.FallbackMaxAge = tc.maxAge
+		n.Now = func() time.Time { return now.Add(tc.age) }
+		if devices, _, err := n.Devices(t.Context()); !errors.Is(err, inventory.ErrSource) || len(devices) > 0 {
+			t.Fatalf("unexpected fallback: %+v %v", tc, err)
+		}
 	}
 }

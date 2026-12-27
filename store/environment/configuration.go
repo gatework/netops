@@ -8,9 +8,9 @@ import (
 	"io/fs"
 	"strings"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 // Configuration returns a verified running configuration for this exact inventory
@@ -33,7 +33,7 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 			return err
 		}
 		out, ok := m.Capture.Answer("running-config")
-		if !ok || !m.Receipt.Stored || m.Receipt.DeviceKey() != key || out.RecordedAt.IsZero() || strings.TrimSpace(out.Raw) == "" {
+		if !ok || !m.Receipt.BatchStored || m.Receipt.DeviceKey() != key || out.RecordedAt.IsZero() || strings.TrimSpace(out.Raw) == "" {
 			return errors.New("environment: invalid stored configuration")
 		}
 		for _, dim := range m.Receipt.Dimensions {

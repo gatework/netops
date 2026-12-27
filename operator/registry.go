@@ -1,17 +1,21 @@
 package operator
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
+
+	"github.com/gatework/netops/v2/term"
 
 	"github.com/google/jsonschema-go/jsonschema"
 
-	"github.com/gatework/netops/budget"
+	"github.com/gatework/netops/v2/budget"
 )
 
 var operationID = regexp.MustCompile(`^[a-z][a-z0-9_-]*(\.[a-z0-9][a-z0-9_-]*)+$`)
@@ -131,6 +135,7 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ctx = term.WithRequest(ctx)
 	op, ok := r.lookup(id)
 	if !ok {
 		return nil, ErrNotFound
@@ -154,6 +159,7 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err != nil {
 		return nil, err
 	}
+	result = term.OperationDocument(id, term.RequestID(ctx), result)
 	if err := r.validateResult(id, result, budget.FromContext(ctx)); err != nil {
 		return nil, err
 	}
@@ -205,5 +211,45 @@ func wireValid(schema *jsonschema.Resolved, value map[string]any) bool {
 
 func validJSON(schema *jsonschema.Resolved, b []byte) bool {
 	var document map[string]any
-	return json.Unmarshal(b, &document) == nil && document != nil && schema.Validate(document) == nil
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.UseNumber()
+	if dec.Decode(&document) != nil || document == nil {
+		return false
+	}
+	_, ok := wireNumbers(document)
+	return ok && schema.Validate(document) == nil
+}
+
+// jsonschema-go dispatches json.Number as a string for type checks.
+// Preserve integral precision by validating native integers, never float64 IDs.
+func wireNumbers(v any) (any, bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			n, ok := wireNumbers(val)
+			if !ok {
+				return nil, false
+			}
+			x[k] = n
+		}
+	case []any:
+		for i, val := range x {
+			n, ok := wireNumbers(val)
+			if !ok {
+				return nil, false
+			}
+			x[i] = n
+		}
+	case json.Number:
+		if i, err := x.Int64(); err == nil {
+			return i, true
+		}
+		if !strings.ContainsAny(string(x), ".eE") {
+			u, err := strconv.ParseUint(string(x), 10, 64)
+			return u, err == nil
+		}
+		f, err := x.Float64()
+		return f, err == nil
+	}
+	return v, true
 }

@@ -11,11 +11,11 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/inventory"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/inventory"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 // ReviewPlanFunc reads the immutable review, inventory targets, and requested action.

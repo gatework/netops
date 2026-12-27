@@ -6,13 +6,14 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 func TestJournal(t *testing.T) {
@@ -159,5 +160,59 @@ func TestChangeSetApprovals(t *testing.T) {
 	})
 	if !gate.Allowed {
 		t.Fatalf("deployment refused: %v", gate.Refusals)
+	}
+}
+
+func TestReviewSaveSet(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	j, err := journal.Open(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = j.Close() })
+	ids := []string{"p1", "p2"}
+	now := time.Now().UTC()
+	r := ops.DeployRequest[fake.Config]{Save: true, SaveProcedures: map[string]evidence.Digest{}}
+	for i, id := range ids {
+		target := "dev-" + id
+		d := device.Device{ID: target, Mgmt: netip.AddrFrom4([4]byte{192, 0, 2, byte(i + 1)})}
+		p, err := fake.NewPlan(change.Meta{ID: id, Created: now, Author: "alice"}, d, fake.Config{}, fake.AddLine{Line: "ready"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		env, err := p.Envelope()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = j.SavePlan(ctx, env, "alice"); err != nil {
+			t.Fatal(err)
+		}
+		r.Plans = append(r.Plans, p)
+		r.SaveProcedures[target] = evidence.DigestString("save " + target)
+	}
+	digest, err := r.ChangeSet()
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := governance.Approval{Plan: digest, By: "bob", At: now}
+	if j.ApproveSet(ctx, ids, a) == nil {
+		t.Fatal("approved save without procedures")
+	}
+	if j.ApproveSaveSet(ctx, ids, nil, a) == nil {
+		t.Fatal("approved missing procedures")
+	}
+	swapped := map[string]evidence.Digest{"dev-p1": r.SaveProcedures["dev-p2"], "dev-p2": r.SaveProcedures["dev-p1"]}
+	if j.ApproveSaveSet(ctx, ids, swapped, a) == nil {
+		t.Fatal("approved swapped procedures")
+	}
+	for range 2 {
+		if err = j.ApproveSaveSet(ctx, []string{"p2", "p1"}, r.SaveProcedures, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approved, err := j.SetApprovals(ctx, digest)
+	if err != nil || len(approved) != 1 || approved[0] != a {
+		t.Fatal("lost exact save approval", err)
 	}
 }

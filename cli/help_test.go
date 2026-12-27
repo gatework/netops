@@ -8,7 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cli"
+	"github.com/gatework/netops/v2/cli"
 )
 
 func TestDomainHelp(t *testing.T) {

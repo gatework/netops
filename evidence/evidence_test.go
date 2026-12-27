@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 func TestNewObservation_invariants(t *testing.T) {

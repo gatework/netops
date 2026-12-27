@@ -9,10 +9,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/describe"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/describe"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 func TestNeighborDrift(t *testing.T) {

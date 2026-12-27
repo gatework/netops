@@ -1,6 +1,6 @@
 package set
 
-import "github.com/gatework/netops/set/internal/interval"
+import "github.com/gatework/netops/v2/set/internal/interval"
 
 // Integer sweeps use the built-in ordering and arithmetic. Invoking an
 // Order method through a type parameter for every endpoint dominates the

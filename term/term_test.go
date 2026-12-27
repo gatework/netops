@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestSanitize(t *testing.T) {

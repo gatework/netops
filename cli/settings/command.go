@@ -16,8 +16,8 @@ import (
 	"github.com/google/renameio/v2"
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cli"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cli"
 )
 
 // Schema validates a document against an application's YAML configuration type.

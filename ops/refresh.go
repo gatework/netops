@@ -9,12 +9,12 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // RefreshRequest returns captures fresh enough for a query, collecting
@@ -216,10 +216,20 @@ func (r RefreshRequest) refresh(ctx context.Context) (Refreshed, error) {
 func (r RefreshRequest) plan(ctx context.Context, d device.Device, at time.Time) (storedDevice, cache.Decision) {
 	entry := r.inspect(ctx, d, at)
 	dims := r.activeDimensions(d)
-	if r.Policy.Mode != cache.ModeOffline && r.Dialer != nil && ctx.Err() == nil && len(r.Policy.Stale(at, entry.Recorded, dims)) > 0 {
-		entry.CanConnect = r.Dialer.CanConnect(ctx, d.Clone())
+	// Decide freshness and backoff first. Neither a cache hit nor a skipped
+	// refresh should load a credential file or call a provider.
+	entry.CanConnect = r.Dialer != nil
+	plan := r.Policy.Decide(at, entry.Entry, dims)
+	if plan.Fetch && ctx.Err() == nil {
+		entry.credentialErr = r.Dialer.CheckCredentials(ctx, d.Clone())
+		if entry.credentialErr != nil {
+			plan.Fetch = false
+			if failure.Primary(entry.credentialErr) == failure.CodeNoCreds {
+				plan.Skip = cache.SkipNoCredentials
+			}
+		}
 	}
-	return entry, r.Policy.Decide(at, entry.Entry, dims)
+	return entry, plan
 }
 
 func notifyPlan(ctx context.Context, notify func(int), groups []cache.Group) {
@@ -270,7 +280,9 @@ func validateDevice(st Snapshots, d device.Device) error {
 // credential provider was configured. No session is opened by this dialer.
 type noCredentials struct{}
 
-func (noCredentials) CanConnect(context.Context, device.Device) bool { return false }
+func (noCredentials) CheckCredentials(context.Context, device.Device) error {
+	return failure.New(failure.CodeNoCreds, "ops: live")
+}
 func (noCredentials) Open(context.Context, device.Device, func(context.Context, Session) error) (error, error) {
 	return failure.New(failure.CodeNoCreds, "ops: live"), nil
 }

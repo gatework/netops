@@ -4,8 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/job"
-	"github.com/gatework/netops/store/runs"
+	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/store/runs"
 )
 
 func TestHistory(t *testing.T) {

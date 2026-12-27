@@ -7,17 +7,18 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/baseline"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/diff"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/baseline"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/diff"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/parse"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // BackupRequest backs up running configurations into the archive.
@@ -60,7 +61,7 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 			}
 			doc, err := config.Parse(ctx, text, r.Dialect(d.Clone()), parse.Limits{})
 			if err != nil {
-				return config.Archived{}, failure.Wrap(failure.CodeLimit, "ops: backup: parse", err)
+				return config.Archived{}, configParseError("ops: backup: parse", err)
 			}
 			return r.Archive.Put(ctx, config.Backup{Device: cache.DeviceKey(d, d.Labels["view"]), Text: text, Normalized: doc.Digest(), At: at, Source: source})
 		},
@@ -76,6 +77,19 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 		return rep, fmt.Errorf("ops: backup: %w", err)
 	}
 	return rep, nil
+}
+
+// Preserve cancellation and deadline classifications. Operation labels
+// are static: configuration names and device text may be sensitive.
+func configParseError(op string, err error) error {
+	code := failure.CodeInvalid
+	switch {
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		code = failure.Primary(err)
+	case errors.Is(err, parse.ErrLimit):
+		code = failure.CodeLimit
+	}
+	return failure.Wrap(code, op, err)
 }
 
 func cloneVersion(v *config.Version) *config.Version {
@@ -126,27 +140,36 @@ type Comparison struct {
 func Compare(ctx context.Context, a, b string, labelA, labelB string, d config.Dialect) (Comparison, error) {
 	da, err := config.Parse(ctx, a, d, parse.Limits{})
 	if err != nil {
-		return Comparison{}, fmt.Errorf("ops: compare %s: %w", labelA, err)
+		return Comparison{}, configParseError("ops: compare: first", err)
 	}
 	db, err := config.Parse(ctx, b, d, parse.Limits{})
 	if err != nil {
-		return Comparison{}, fmt.Errorf("ops: compare %s: %w", labelB, err)
+		return Comparison{}, configParseError("ops: compare: second", err)
 	}
 	script := diff.Lines(da.Normalized(), db.Normalized(), diff.Options{})
 	added, removed := script.Stats()
 	changes := diff.Tree(da, db, diff.TreeOptions{})
-	for i := range changes {
-		for j, l := range changes[i].Path {
-			changes[i].Path[j] = d.Mask(l)
-		}
-		changes[i].Line = d.Mask(changes[i].Line)
-		for j, l := range changes[i].Block {
-			changes[i].Block[j] = d.Mask(l)
+	for i, change := range changes {
+		changes[i].Path = d.MaskPath(change.Path)
+		changes[i].Line = d.MaskAt(change.Path, change.Line)
+		changes[i].Block = d.MaskBlock(change.Path, change.Block)
+	}
+	// Compare the originals, then project each side in its own ancestry.
+	// An equal context line can move into or out of a protected block.
+	left, right := da.Masked(), db.Masked()
+	for i, edit := range script.Edits {
+		switch {
+		case edit.B < 0:
+			script.Edits[i].Text = left[edit.A]
+		case edit.A >= 0 && left[edit.A] != right[edit.B]:
+			script.Edits[i].Text = secret.Mask
+		default:
+			script.Edits[i].Text = right[edit.B]
 		}
 	}
 	return Comparison{
 		Changed: da.Digest() != db.Digest(), Exact: script.Exact, Added: added, Removed: removed,
-		Changes: changes, Unified: diff.Unified(script, labelA, labelB, 3, d.Mask),
+		Changes: changes, Unified: diff.Unified(script, d.Mask(labelA), d.Mask(labelB), 3, nil),
 	}, nil
 }
 
@@ -155,7 +178,7 @@ func Compare(ctx context.Context, a, b string, labelA, labelB string, d config.D
 func Compliance(ctx context.Context, d device.Device, text string, dialect config.Dialect, profile baseline.Profile) ([]assess.Finding, error) {
 	doc, err := config.Parse(ctx, text, dialect, parse.Limits{})
 	if err != nil {
-		return nil, fmt.Errorf("ops: compliance %s: %w", d.ID, err)
+		return nil, configParseError("ops: compliance: parse", err)
 	}
 	resolved, err := profile.Resolve(d)
 	if err != nil {

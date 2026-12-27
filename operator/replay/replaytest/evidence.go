@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator/replay"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator/replay"
 )
 
 // EvidenceFailures checks a single-command dimension in an otherwise valid

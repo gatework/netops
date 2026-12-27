@@ -10,22 +10,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type attributedSession struct{ response capture.Capture }
 
-func (s attributedSession) Collect(context.Context, []string) (capture.Capture, error) {
+func (s attributedSession) Collect(context.Context, []string, *budget.Budget) (capture.Capture, error) {
 	return s.response, nil
 }
-func (s attributedSession) CanConnect(context.Context, device.Device) bool { return true }
+func (s attributedSession) CheckCredentials(context.Context, device.Device) error { return nil }
 func (s attributedSession) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	return fn(ctx, s), nil
 }
@@ -171,7 +172,7 @@ func TestUnrequestedOutputNeverReachesSnapshot(t *testing.T) {
 
 type mutatingSession struct{}
 
-func (mutatingSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+func (mutatingSession) Collect(_ context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	commands[0] = "injected"
 	return capture.Capture{Outputs: []capture.Output{{Command: "injected"}}}, context.Canceled
 }
@@ -198,7 +199,7 @@ func (s supplementalSession) Open(ctx context.Context, _ device.Device, fn func(
 	return fn(ctx, s), nil
 }
 
-func (s supplementalSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+func (s supplementalSession) Collect(_ context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	switch {
 	case slices.Equal(commands, []string{"show clients"}):
 		return capture.Capture{Outputs: []capture.Output{{Command: commands[0], RecordedAt: t0}}}, nil

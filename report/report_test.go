@@ -6,9 +6,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/report"
-	"github.com/gatework/netops/report/render"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/report"
+	"github.com/gatework/netops/v2/report/render"
 )
 
 func doc() report.Document {

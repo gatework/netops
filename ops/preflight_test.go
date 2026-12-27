@@ -4,12 +4,12 @@ import (
 	"context"
 	"testing"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/ops"
 )
 
 type reviewingDialer struct {
@@ -31,7 +31,7 @@ func (d *reviewingDialer) Open(ctx context.Context, target device.Device, run fu
 type writeSession interface {
 	ops.Session
 	ops.Writer
-	ops.Saver
+	Save(ctx context.Context) (ops.SaveReceipt, error)
 	ops.Checkpointer
 }
 type reviewingSession struct {
@@ -59,7 +59,7 @@ func TestDeploymentReviewsBatchBeforeCheckpoint(t *testing.T) {
 		checked = len(cmds) == 1 && cmds[0].Text == "ntp 1" && name != "" && save
 		return failure.New(failure.CodeInvalid, "review").Because("vetoed")
 	}}
-	rep, err := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+	rep, err := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 		Mode: apply.ModeExecute, Plans: ps, Dialer: d, Read: fake.Read, Journal: j.For, Save: true, Checkpoint: true,
 	})
 	if err != nil || rep.Succeeded() || !checked || d.checkpointed || len(devs["sw1"].Writes()) != 0 {

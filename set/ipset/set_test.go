@@ -8,8 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 func mustParse(tb testing.TB, text string) ipset.Set {

@@ -5,7 +5,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // Dialect describes the configuration syntax of a CLI family. Treat compiled
@@ -26,6 +26,8 @@ type Dialect struct {
 	// Sensitive masks the first capture of each match. A nil expression or
 	// a match without a nonempty first capture masks the entire line.
 	Sensitive []*regexp.Regexp
+	// SensitiveBlocks adds context-dependent redaction to document projections.
+	SensitiveBlocks []SensitiveBlock
 }
 
 // Mask replaces the secret values in line with secret.Mask.
@@ -47,6 +49,7 @@ func (d Dialect) clone() Dialect {
 	d.Terminators = slices.Clone(d.Terminators)
 	d.Volatile = slices.Clone(d.Volatile)
 	d.Sensitive = slices.Clone(d.Sensitive)
+	d.SensitiveBlocks = slices.Clone(d.SensitiveBlocks)
 	return d
 }
 

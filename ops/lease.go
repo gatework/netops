@@ -6,11 +6,11 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/lease"
 )
 
 var errLeaseLost = failure.New(failure.CodeUnconfirmed, "ops: wave lost its device lease")

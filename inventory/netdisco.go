@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // NetdiscoSource is "http" or "postgres".
@@ -41,6 +41,7 @@ type NetdiscoConfig struct {
 	CacheMode         string         `yaml:"cache_mode"` // prefer (default), refresh, only
 	CacheTTL          time.Duration  `yaml:"cache_ttl"`  // default 72h
 	CacheDirectory    string         `yaml:"cache_directory"`
+	FallbackMaxAge    time.Duration  `yaml:"fallback_max_age"`
 	CacheNamespace    string         `yaml:"cache_namespace"`
 	MaxDevices        int            `yaml:"max_devices"`
 	Timeout           time.Duration  `yaml:"timeout"`
@@ -84,7 +85,10 @@ func (c NetdiscoConfig) Validate() error {
 	if !slices.Contains([]string{"", "prefer", "refresh", "only"}, c.CacheMode) {
 		return fmt.Errorf("%w: netdisco.cache_mode %q", ErrInvalid, c.CacheMode)
 	}
-	if c.CacheTTL < 0 || c.Timeout < 0 || c.MaxDevices < 0 || c.DBPort < 0 || c.DBPort > 65535 || c.DBConnectTimeout < 0 {
+	if c.CacheDirectory != "" && strings.TrimSpace(c.CacheNamespace) == "" {
+		return fmt.Errorf("%w: netdisco.cache_namespace is required for caching", ErrInvalid)
+	}
+	if c.FallbackMaxAge < 0 || c.CacheTTL < 0 || c.Timeout < 0 || c.MaxDevices < 0 || c.DBPort < 0 || c.DBPort > 65535 || c.DBConnectTimeout < 0 {
 		return fmt.Errorf("%w: netdisco limits", ErrInvalid)
 	}
 	if !slices.Contains([]string{"", "disable", "allow", "prefer", "require", "verify-ca", "verify-full"}, c.DBSSLMode) {
@@ -114,7 +118,11 @@ type NetdiscoCredentials struct {
 type Netdisco struct {
 	Config      NetdiscoConfig
 	Credentials NetdiscoCredentials
-	Classifier  Classifier
+	// LoadCredentials is called only for a live fetch. A cache namespace
+	// identifies the source, authenticated principal and visibility scope.
+	LoadCredentials func(context.Context) (NetdiscoCredentials, error)
+	Environment     string
+	Classifier      Classifier
 	// HTTPClient is borrowed for the HTTP source; nil uses a private one.
 	HTTPClient HTTPDoer
 	// Now is the clock of the cache; nil uses time.Now.
@@ -139,15 +147,12 @@ func (n Netdisco) Devices(ctx context.Context) ([]device.Device, Report, error) 
 	if err != nil {
 		return nil, Report{}, err
 	}
-	fetcher, err := n.fetcher()
-	if err != nil {
-		return nil, Report{}, err
-	}
+	fetcher := scopedSource{n}
 	res, err := c.cache(fetcher, n.Now).fetch(ctx, CacheMode(cmpOr(c.CacheMode, string(CachePrefer))))
 	if err != nil {
 		return nil, Report{}, fmt.Errorf("inventory: netdisco: %w", err)
 	}
-	rep := Report{Rows: len(res.Rows), Stale: res.Status == CacheStale}
+	rep := Report{CacheStatus: res.Status, FetchedAt: res.FetchedAt, RefreshErr: res.RefreshErr, WriteErr: res.WriteErr, Rows: len(res.Rows), Stale: res.Status == CacheStale}
 	out := make([]device.Device, 0, len(res.Rows))
 	for _, row := range res.Rows {
 		d, drop := r.device(row)
@@ -170,6 +175,42 @@ func (n Netdisco) selectionRules() (*rules, error) {
 		return nil, err
 	}
 	return newRules(n.Config, n.Classifier)
+}
+
+// scopedSource delays credential access, DSN creation and HTTP setup until
+// after cache lookup and the refresh lock's second freshness check.
+type scopedSource struct{ n Netdisco }
+
+func (s scopedSource) Limits() Limits {
+	c := s.n.Config
+	return Limits{MaxDevices: c.MaxDevices, Timeout: c.Timeout}.normalize()
+}
+func (s scopedSource) Identity() string {
+	c := s.n.Config
+	return identity("scoped", struct {
+		Environment, Namespace, URL, Query, Fields string
+		Source                                     NetdiscoSource
+		Port                                       int
+		Parameters                                 []string
+	}{s.n.Environment, c.CacheNamespace, c.URL, c.Query, httpFields, c.Source, c.DBPort, c.QueryParams})
+}
+func (s scopedSource) Rows(ctx context.Context) ([]Row, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	n := s.n
+	if n.LoadCredentials != nil {
+		cr, err := n.LoadCredentials(ctx)
+		if err != nil {
+			return nil, err
+		}
+		n.Credentials = cr
+	}
+	f, err := n.fetcher()
+	if err != nil {
+		return nil, err
+	}
+	return f.Rows(ctx)
 }
 
 func (n Netdisco) fetcher() (fetcher, error) {
@@ -200,7 +241,7 @@ func (c NetdiscoConfig) cache(f fetcher, now func() time.Time) *cache {
 	if now == nil {
 		now = time.Now
 	}
-	return &cache{source: f, dir: c.CacheDirectory, ttl: ttl, now: now}
+	return &cache{source: f, dir: c.CacheDirectory, ttl: ttl, now: now, fallbackAge: c.FallbackMaxAge}
 }
 
 // dsn builds a libpq connection string. In cache-only mode the password is

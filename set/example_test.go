@@ -3,7 +3,7 @@ package set_test
 import (
 	"fmt"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 )
 
 func Example() {

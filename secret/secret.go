@@ -52,7 +52,7 @@ type Redactor struct {
 }
 
 // NewRedactor returns a Redactor for the non-empty secrets. Values shorter
-// than minLength characters are ignored to avoid masking ordinary words;
+// than minLength bytes are ignored to avoid masking ordinary words;
 // pass 0 to redact every non-empty value.
 func NewRedactor(minLength int, secrets ...Secret) Redactor {
 	values := make([]string, 0, len(secrets))
@@ -67,12 +67,32 @@ func NewRedactor(minLength int, secrets ...Secret) Redactor {
 	return Redactor{values: values}
 }
 
-// Redact returns text with every known secret replaced by Mask.
+// Redact replaces each connected run of overlapping or adjacent secrets
+// with one Mask. All matches are against the original bytes, never the mask.
 func (r Redactor) Redact(text string) string {
-	for _, v := range r.values {
-		text = strings.ReplaceAll(text, v, Mask)
+	if r.Empty() {
+		return text
 	}
-	return text
+	var out strings.Builder
+	end := 0
+	for i := range len(text) {
+		for _, value := range r.values {
+			if value[0] != text[i] || !strings.HasPrefix(text[i:], value) {
+				continue
+			}
+			if end == 0 || i > end {
+				out.WriteString(text[end:i])
+				out.WriteString(Mask)
+			}
+			end = max(end, i+len(value))
+			break // longest at this offset, still inspect starts inside it
+		}
+	}
+	if end == 0 {
+		return text
+	}
+	out.WriteString(text[end:])
+	return out.String()
 }
 
 // Empty reports whether the redactor knows no secrets.

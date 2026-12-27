@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"testing"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestCommandResultUsesFinalExitAndProvenance(t *testing.T) {
@@ -27,7 +27,7 @@ func TestCommandResultUsesFinalExitAndProvenance(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Status != "incomplete" || got.Evidence["source"] != "unavailable" || len(got.Issues) != 1 || len(got.Next) != 1 || got.Next[0]["operation"] != "probe.collect" {
+	if got.Status != "partial" || got.Evidence["source"] != "unavailable" || len(got.Issues) != 1 || len(got.Next) != 1 || got.Next[0]["operation"] != "probe.collect" {
 		t.Fatalf("result %s", out.Bytes())
 	}
 }

@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/lease"
-	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/v2/lease"
+	filelease "github.com/gatework/netops/v2/store/lease"
 )
 
 type interruptAcquire struct {

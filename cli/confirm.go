@@ -3,7 +3,7 @@ package cli
 import (
 	"fmt"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // ConfirmDigest binds an operator's --confirm argument to the full digest of

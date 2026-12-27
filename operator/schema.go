@@ -33,6 +33,10 @@ func resultSchema(shape map[string]any) map[string]any {
 // ResultSchemaFor derives a result contract from a Go JSON wire type. Types
 // with custom JSON encodings should supply their wire type or WithResultSchema.
 func ResultSchemaFor[T any]() map[string]any {
+	return resultSchema(wireSchema[T]())
+}
+
+func wireSchema[T any]() map[string]any {
 	schema, err := jsonschema.For[T](&jsonschema.ForOptions{TypeSchemas: wireTypes(reflect.TypeFor[T]())})
 	if err != nil {
 		panic(err)
@@ -46,7 +50,7 @@ func ResultSchemaFor[T any]() map[string]any {
 	if err := json.Unmarshal(doc, &shape); err != nil {
 		panic(err)
 	}
-	return resultSchema(shape)
+	return shape
 }
 
 // Copy JSON trees without changing the concrete types used by declarations

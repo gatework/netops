@@ -7,7 +7,8 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
 )
 
 // ErrReplayUnavailable indicates that a public projection has no original member for replay.
@@ -65,6 +66,10 @@ func selectedMemberKeys(ctx context.Context, db *sql.DB, id string, selector dev
 		var d device.Device
 		if err := json.Unmarshal(encoded, &d); err != nil {
 			return nil, fmt.Errorf("environment: decode pinned identity: %w", err)
+		}
+		// A damaged identity must not disappear from a targeted read.
+		if cache.DeviceKey(d, d.Labels["view"]) != key {
+			return nil, integrityError("replay_identity_mismatch")
 		}
 		if selector.Match(d) {
 			keys = append(keys, key)

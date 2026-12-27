@@ -8,17 +8,17 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/health"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/rollout"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/health"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/rollout"
 )
 
 type transientJournal struct {
@@ -58,7 +58,7 @@ func TestDeployFinalJournalRetryDoesNotCompleteSkippedSteps(t *testing.T) {
 			return health.Snapshot{}, nil
 		},
 	}
-	rep, err := ops.Deploy(t.Context(), req)
+	rep, err := deployForTest(t.Context(), req)
 	if err != nil || rep.Succeeded() || !rep.Stopped || len(rep.Waves) != 1 || len(rep.Pending) != 1 {
 		t.Fatalf("journal failure did not stop deployment: %+v, %v", rep, err)
 	}
@@ -111,12 +111,12 @@ func TestDeployRejectsConcurrentAliasesBeforeOpeningAnyWave(t *testing.T) {
 			if tc.reviewed {
 				req.Waves = []rollout.Wave{{Index: 1, Devices: ds[:1]}, {Index: 2, Devices: ds[1:]}}
 			}
-			if _, err := ops.Deploy(t.Context(), req); !errors.Is(err, batch.ErrInvalid) || dial.Opens() != 0 {
+			if _, err := deployForTest(t.Context(), req); !errors.Is(err, batch.ErrInvalid) || dial.Opens() != 0 {
 				t.Fatalf("aliases: err=%v, opens=%d", err, dial.Opens())
 			}
 			req.Waves = nil
 			req.Strategy = rollout.Strategy{WaveSize: 1}
-			if rep, err := ops.Deploy(t.Context(), req); err != nil || !rep.Succeeded() || dial.Opens() != 3 {
+			if rep, err := deployForTest(t.Context(), req); err != nil || !rep.Succeeded() || dial.Opens() != 3 {
 				t.Fatalf("serial access: %+v, %v", rep, err)
 			}
 		})
@@ -132,7 +132,7 @@ func (rejectPlan) Write(context.Context, apply.Record) error {
 func TestDeployPersistsBeforeOpening(t *testing.T) {
 	t.Parallel()
 	dial, devs := lab(1, "hostname sw")
-	rep, err := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+	rep, err := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 		Plans: plans(t, 1, "ntp 1", devs), Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read,
 		Journal: func(*change.Plan[fake.Config]) apply.Journal { return rejectPlan{} },
 		Health: func(context.Context, ops.Session, device.Device) (health.Snapshot, error) {
@@ -152,7 +152,7 @@ func TestDeployValidatesEntireScheduleAndReview(t *testing.T) {
 	req := ops.DeployRequest[fake.Config]{Mode: apply.ModeExecute, Plans: ps, Dialer: dial, Read: fake.Read, Journal: new(journals).For}
 	w := []rollout.Wave{{Index: 1, Devices: []device.Device{ps[0].Target()}}, {Index: 2, Devices: make([]device.Device, batch.MaxWorkers+1)}}
 	req.Waves = w
-	if _, err := ops.Deploy(t.Context(), req); err == nil || dial.Opens() != 0 {
+	if _, err := deployForTest(t.Context(), req); err == nil || dial.Opens() != 0 {
 		t.Fatal("oversized final wave", err)
 	}
 	req.Waves = nil
@@ -163,11 +163,11 @@ func TestDeployValidatesEntireScheduleAndReview(t *testing.T) {
 	req.Governance = &ops.Governance{Policy: governance.Policy{Approvals: map[governance.Class]int{governance.ClassNormal: 1}}, Request: governance.Request{
 		Class: governance.ClassNormal, Author: "bob", Approvals: []governance.Approval{{By: "alice", At: t0, Plan: digest}},
 	}}
-	if rep, err := ops.Deploy(t.Context(), req); !errors.Is(err, ops.ErrDenied) || dial.Opens() != 0 || !slices.Contains(rep.Gate.Refusals, governance.ReasonInvalidAuthor) {
+	if rep, err := deployForTest(t.Context(), req); !errors.Is(err, ops.ErrDenied) || dial.Opens() != 0 || !slices.Contains(rep.Gate.Refusals, governance.ReasonInvalidAuthor) {
 		t.Fatal(rep, err)
 	}
 	req.Governance.Request.Author = ""
-	if rep, err := ops.Deploy(t.Context(), req); !errors.Is(err, ops.ErrDenied) || dial.Opens() != 0 || !slices.Contains(rep.Gate.Refusals, governance.ReasonSelfApproval) {
+	if rep, err := deployForTest(t.Context(), req); !errors.Is(err, ops.ErrDenied) || dial.Opens() != 0 || !slices.Contains(rep.Gate.Refusals, governance.ReasonSelfApproval) {
 		t.Fatal(rep, err)
 	}
 }
@@ -176,7 +176,7 @@ func TestDeployHealthErrorIgnoresFailureBudget(t *testing.T) {
 	t.Parallel()
 	dial, devs := lab(2, "hostname sw")
 	n := 0
-	rep, err := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+	rep, err := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 		Plans: plans(t, 2, "ntp 1", devs), Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read,
 		Journal: new(journals).For, Save: true, Strategy: rollout.Strategy{WaveSize: 1, MaxFailures: 3},
 		Health: func(context.Context, ops.Session, device.Device) (health.Snapshot, error) {
@@ -202,7 +202,7 @@ func TestDeployFreezesReviewedWavesBeforeCallbacks(t *testing.T) {
 	ps := plans(t, 2, "ntp 1", devs)
 	waves := []rollout.Wave{{Index: 1, Devices: []device.Device{ps[0].Target()}}, {Index: 2, Devices: []device.Device{ps[1].Target()}}}
 	devs["sw1"].AfterWrite = func(*fake.Device) { waves[1].Devices[0] = ps[0].Target() }
-	rep, err := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+	rep, err := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 		Plans: ps, Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read, Waves: waves, Journal: new(journals).For,
 	})
 	if err != nil || !rep.Succeeded() || len(devs["sw1"].Writes()) != 1 || len(devs["sw2"].Writes()) != 1 {
@@ -221,7 +221,7 @@ func TestDeployRejectsAffinityBypassInReviewedWaves(t *testing.T) {
 		Waves:    []rollout.Wave{{Index: 1, Devices: ds}},
 		Strategy: rollout.Strategy{AntiAffinity: func(d device.Device) string { return d.Role }},
 	}
-	if _, err := ops.Deploy(t.Context(), req); !errors.Is(err, rollout.ErrInvalid) || dial.Opens() != 0 {
+	if _, err := deployForTest(t.Context(), req); !errors.Is(err, rollout.ErrInvalid) || dial.Opens() != 0 {
 		t.Fatalf("wave overrode plan affinity: err=%v opens=%d", err, dial.Opens())
 	}
 }
@@ -245,7 +245,7 @@ func TestDeployRechecksApprovalBetweenWaves(t *testing.T) {
 		g.Policy.ApprovalTTL = 0
 		g.Request.Approvals[0].At = now
 	}
-	rep, err := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+	rep, err := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 		Plans: ps, Mode: apply.ModeExecute, Dialer: dial, Read: fake.Read, Journal: new(journals).For,
 		Strategy: rollout.Strategy{WaveSize: 1}, Now: func() time.Time { return now },
 		Governance: g,
@@ -271,7 +271,7 @@ func TestDeployRevokedBeforeSaveAndCloseFailure(t *testing.T) {
 			return nil
 		},
 	}
-	rep, err := ops.Deploy(t.Context(), req)
+	rep, err := deployForTest(t.Context(), req)
 	if err != nil || rep.Succeeded() || len(rep.Waves) != 1 || len(rep.Waves[0].Outcomes) != 1 {
 		t.Fatal(rep, err)
 	}
@@ -295,7 +295,7 @@ func TestDeployObserversCannotRewriteOutcome(t *testing.T) {
 			r.Value.Record.Commands[0] = "changed"
 		}},
 	}
-	rep, err := ops.Deploy(t.Context(), req)
+	rep, err := deployForTest(t.Context(), req)
 	if err != nil || !rep.Succeeded() {
 		t.Fatal(err)
 	}

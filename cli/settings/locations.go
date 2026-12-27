@@ -9,8 +9,8 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Locations contains the public paths and their sources for settings show.
@@ -51,7 +51,7 @@ func Describe(ctx context.Context, env bootstrap.Env, doc bootstrap.SettingsFile
 	if err := yaml.Unmarshal(doc.Body, &refs); err != nil {
 		return Locations{}, fmt.Errorf("%w: 设置文件中的环境或清单引用无效", bootstrap.ErrConfig)
 	}
-	profile, err := env.ReadEnvironment(ctx, explicitEnvironment, refs.Environment)
+	profile, err := env.ReadEnvironmentFrom(ctx, explicitEnvironment, refs.Environment, doc)
 	if err != nil {
 		return Locations{}, err
 	}

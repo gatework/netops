@@ -10,8 +10,9 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Attempt owns one durable execution. Copies share the same state.
@@ -25,6 +26,7 @@ type execution[C any] struct {
 	rec                Record
 	commands           []change.Command
 	restore            string
+	saveOnly           evidence.Digest
 	started, finalized bool
 	err                error
 }
@@ -71,9 +73,18 @@ func Begin[C any](ctx context.Context, req Request[C]) (*Attempt[C], error) {
 	if cp, ok := req.Plan.(CheckpointPlan); ok {
 		restore = cp.RestoreCheckpoint()
 	}
+	// A save-only plan binds a reviewed device procedure and has no CLI
+	// commands. Never treat an ordinary empty script as a persistence request.
+	var saveOnly evidence.Digest
+	if p, ok := req.Plan.(interface{ SaveProcedure() evidence.Digest }); ok {
+		saveOnly = p.SaveProcedure()
+	}
 	cmds := slices.Clone(req.Plan.Commands())
+	if saveOnly != "" && (!saveOnly.Valid() || restore != "" || req.Checkpoint != "" || len(cmds) != 0) {
+		return nil, ErrProtocol
+	}
 	if !digest.Valid() || !req.Plan.Baseline().Valid() || req.Plan.Target().Validate() != nil ||
-		(req.Mode == ModeExecute && len(cmds) == 0 && restore == "") ||
+		(req.Mode == ModeExecute && len(cmds) == 0 && restore == "" && saveOnly == "") ||
 		(restore != "" && (len(cmds) != 0 || req.Checkpoint != "")) ||
 		(req.Checkpoint != "" && !validCheckpoint(req.Checkpoint)) || (restore != "" && !validCheckpoint(restore)) {
 		return nil, ErrProtocol
@@ -87,7 +98,7 @@ func Begin[C any](ctx context.Context, req Request[C]) (*Attempt[C], error) {
 	}
 	var id [16]byte
 	rand.Read(id[:])
-	e := &execution[C]{req: req, commands: cmds, restore: restore, rec: Record{
+	e := &execution[C]{req: req, commands: cmds, restore: restore, saveOnly: saveOnly, rec: Record{
 		Schema:   SchemaVersion,
 		Identity: Identity{Attempt: hex.EncodeToString(id[:]), Device: req.Plan.Target().Clone(), PlanID: req.Plan.Meta().ID, PlanDigest: digest, Baseline: req.Plan.Baseline()},
 		Mode:     req.Mode, Status: StatusPlanned, Commands: texts, Started: req.Now().UTC(),
@@ -156,6 +167,25 @@ func (e *execution[C]) execute(ctx context.Context, s Session[C]) error {
 		return e.fail(StagePrecheck, ErrProtocol)
 	case e.req.Mode == ModeDryRun:
 		e.rec.Status = StatusDryRun
+		return nil
+	}
+	if e.saveOnly != "" {
+		saver, ok := s.(interface {
+			SaveReviewed(ctx context.Context, digest evidence.Digest) error
+		})
+		if !ok {
+			return e.fail(StagePrecheck, failure.New(failure.CodeUnsupported, "save"))
+		}
+		// No writes preceded this read. The verified running digest is not
+		// evidence that the startup file was independently read back.
+		e.rec.Observed, err = e.req.Plan.Verify(before, before)
+		if err != nil || e.rec.Observed != e.rec.Identity.Baseline {
+			return e.fail(StageVerify, change.ErrUnverified)
+		}
+		if err := e.step(ctx, StageSave, string(e.saveOnly), func(ctx context.Context) error { return saver.SaveReviewed(ctx, e.saveOnly) }); err != nil {
+			return err
+		}
+		e.rec.Status = StatusVerified
 		return nil
 	}
 	if err := e.send(ctx, s); err != nil {

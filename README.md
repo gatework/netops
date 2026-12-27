@@ -4,7 +4,7 @@
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。
 
-v1 沿用模块路径 `github.com/gatework/netops`。升级前请阅读[切换与恢复手册](docs/v1.md)和[包边界决策](docs/adr/0003-v1-boundaries.md)。
+当前模块路径为 `github.com/gatework/netops/v2`。升级请阅读 [v2 实施与切换](docs/v2.md)、[CLI 与 MCP 的 JSON 契约](docs/operation-v2.md)和[六仓迁移清单](docs/consumer-migration.md)。
 
 开发网络运维命令行工具时，请遵循[运维 CLI 契约](docs/cli-contract.md)。
 
@@ -61,13 +61,13 @@ if err != nil {
 return journal.SavePlan(ctx, envelope, actor)
 ```
 
-审批绑定 `ops.ChangeSet(plans)`。执行时用 `codec.Decode` 读取已审阅信封，将授权、治理、租约、执行日志和设备端口传入 `ops.Deploy`。结果不确定时停止写入，按[恢复流程](docs/v1.md#故障处置)核对现场。可运行示例见 [change 测试](change/change_test.go)。
+审批绑定 `request.ChangeSet()`。未附带保存时等价于 `ops.ChangeSet(plans)`。附带保存时按[保存审批规程](docs/reviewed-save.md)使用 `journal.ApproveSaveSet`。执行时用 `codec.Decode` 读取已审阅信封，将授权、治理、租约、执行日志和设备端口传入 `ops.Deploy`。结果不确定时停止写入，按[恢复流程](docs/v2.md)核对现场。可运行示例见 [change 测试](change/change_test.go)。
 
 ## 测试
 
 - `make check` 执行格式、依赖、静态检查、架构约束、随机顺序竞态测试与漏洞扫描。
 - `make fuzz` 覆盖区间集合、解析器、方言、差异、选择器、计划、策略和调度。
-- `make check-consumers` 在临时工作区联测并列仓库。详见[验证方式](docs/v1.md#验证方式)。
+- `make check-consumers` 默认在临时工作区检查四个基础库。设置 `GATEWORK_CONSUMERS_DIR` 后可联验六个业务仓及两个入口。详见[切换手册](docs/v2.md)。
 
 ## 文档
 
@@ -96,6 +96,6 @@ devices:
   - {id: ac1, mgmt: 192.0.2.12, platform: h3c_wireless, site: lab}
 ```
 
-支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/v1/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
+支持环境读取的命令优先使用 `--environment lab`，其次使用 `GATEWORK_ENVIRONMENT`、工具设置中的 `environment` 和已存在的 `default.yml`。环境中的活动证据位于 `~/.local/share/gatework/v2/environments/lab/cache/`，固定快照位于同一环境的 `snapshots/`。用 `settings show --json` 核对生效路径。
 
-例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。v1 首次使用需要重新采集，旧版私有数据只用旧版工具查看。
+例如，`wireless summary --environment lab --select site=lab --offline` 从该环境的缓存读取控制器证据。v2 首次使用需要重新采集，旧版私有数据只用旧版工具查看。

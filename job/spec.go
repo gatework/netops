@@ -3,9 +3,12 @@ package job
 import (
 	"errors"
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/robfig/cron/v3"
 )
 
 // ErrInvalid reports an invalid spec or job.
@@ -15,13 +18,8 @@ var ErrInvalid = errors.New("job: invalid")
 type Spec struct {
 	text  string
 	every time.Duration
-	cron  *cron
+	cron  cron.Schedule
 	loc   *time.Location
-}
-
-type cron struct {
-	minute, hour, dom, month, dow uint64 // bit sets
-	domAny, dowAny                bool
 }
 
 // Every schedules a job at a fixed interval with the scheduler's one-second
@@ -53,70 +51,48 @@ func ParseSpec(expr string, loc *time.Location) (Spec, error) {
 	if rest, ok := strings.CutPrefix(expr, "@every "); ok {
 		d, err := time.ParseDuration(strings.TrimSpace(rest))
 		if err != nil || d < time.Minute {
-			return Spec{}, fmt.Errorf("%w: %q needs a duration of at least 1m", ErrInvalid, s.text)
+			return Spec{}, fmt.Errorf("%w: @every needs a duration of at least 1m", ErrInvalid)
 		}
 		s.every = d
 		return s, nil
 	}
-	f := strings.Fields(expr)
-	if len(f) != 5 {
-		return Spec{}, fmt.Errorf("%w: %q is not a five-field cron expression", ErrInvalid, s.text)
+	if err := validateCron(expr); err != nil {
+		return Spec{}, err
 	}
-	c := &cron{domAny: f[2] == "*", dowAny: f[4] == "*"}
-	var err error
-	for i, spec := range []struct {
-		dst       *uint64
-		lo, hi    int
-		wrapSeven bool
-	}{{&c.minute, 0, 59, false}, {&c.hour, 0, 23, false}, {&c.dom, 1, 31, false}, {&c.month, 1, 12, false}, {&c.dow, 0, 7, true}} {
-		if *spec.dst, err = field(f[i], spec.lo, spec.hi); err != nil {
-			return Spec{}, fmt.Errorf("%w: %q field %d: %w", ErrInvalid, s.text, i+1, err)
-		}
-		if spec.wrapSeven && *spec.dst&(1<<7) != 0 {
-			*spec.dst = *spec.dst&^(1<<7) | 1 // 7 is Sunday
-		}
+	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow)
+	schedule, err := parser.Parse(expr)
+	if err != nil {
+		// Parser errors may contain user input.
+		return Spec{}, fmt.Errorf("%w: cron field out of range (use 0 for Sunday)", ErrInvalid)
 	}
-	s.cron = c
+	s.cron = schedule
 	return s, nil
 }
 
-// field parses "*", "a", "a-b", lists and "/step".
-func field(expr string, lo, hi int) (uint64, error) {
-	var bits uint64
-	for part := range strings.SplitSeq(expr, ",") {
-		rng, stepText, hasStep := strings.Cut(part, "/")
-		step := 1
-		if hasStep {
-			n, err := strconv.Atoi(stepText)
-			if err != nil || n < 1 || n > hi-lo+1 {
-				return 0, fmt.Errorf("bad step %q", stepText)
+// Restrict the entry grammar before calling the library. In particular,
+// never let a spec select a time zone or trigger a time zone file lookup.
+var cronPart = regexp.MustCompile(`^(?:\*|[0-9]+(?:-[0-9]+)?)(?:/[0-9]+)?$`)
+
+func validateCron(expr string) error {
+	fields := strings.Fields(expr)
+	widths := [...]int{60, 24, 31, 12, 7}
+	if len(fields) != len(widths) {
+		return fmt.Errorf("%w: expected five numeric cron fields", ErrInvalid)
+	}
+	for i, field := range fields {
+		for part := range strings.SplitSeq(field, ",") {
+			if !cronPart.MatchString(part) {
+				return fmt.Errorf("%w: invalid cron field %d", ErrInvalid, i+1)
 			}
-			step = n
-		}
-		from, to := lo, hi
-		if rng != "*" {
-			a, b, isRange := strings.Cut(rng, "-")
-			var err error
-			if from, err = strconv.Atoi(a); err != nil {
-				return 0, fmt.Errorf("bad value %q", a)
-			}
-			to = from
-			if isRange {
-				if to, err = strconv.Atoi(b); err != nil {
-					return 0, fmt.Errorf("bad value %q", b)
+			if _, step, ok := strings.Cut(part, "/"); ok {
+				n, err := strconv.Atoi(step)
+				if err != nil || n < 1 || n > widths[i] {
+					return fmt.Errorf("%w: invalid step in field %d", ErrInvalid, i+1)
 				}
-			} else if hasStep {
-				to = hi
 			}
-		}
-		if from < lo || to > hi || from > to {
-			return 0, fmt.Errorf("%q is outside %d-%d", part, lo, hi)
-		}
-		for v := from; v <= to; v += step {
-			bits |= 1 << v
 		}
 	}
-	return bits, nil
+	return nil
 }
 
 // String returns the expression as given.
@@ -131,43 +107,5 @@ func (s Spec) Next(after time.Time) time.Time {
 	case s.cron == nil:
 		return time.Time{}
 	}
-	c := s.cron
-	t := after.In(s.loc).Truncate(time.Minute).Add(time.Minute)
-	limit := t.AddDate(5, 0, 0)
-	for t.Before(limit) {
-		prev := t
-		switch {
-		case c.month&(1<<int(t.Month())) == 0:
-			t = time.Date(t.Year(), t.Month()+1, 1, 0, 0, 0, 0, s.loc)
-		case !c.dayMatch(t):
-			t = time.Date(t.Year(), t.Month(), t.Day()+1, 0, 0, 0, 0, s.loc)
-		case c.hour&(1<<t.Hour()) == 0:
-			t = t.Add(time.Duration(60-t.Minute()) * time.Minute)
-		case c.minute&(1<<t.Minute()) == 0:
-			t = t.Add(time.Minute)
-		default:
-			return t
-		}
-		// A skipped local midnight can normalize back into the previous day.
-		if !t.After(prev) {
-			t = prev.Add(time.Minute)
-		}
-	}
-	return time.Time{}
-}
-
-// dayMatch applies cron semantics: when both day fields are restricted, a
-// day matches either.
-func (c *cron) dayMatch(t time.Time) bool {
-	dom := c.dom&(1<<t.Day()) != 0
-	dow := c.dow&(1<<int(t.Weekday())) != 0
-	switch {
-	case c.domAny && c.dowAny:
-		return true
-	case c.domAny:
-		return dow
-	case c.dowAny:
-		return dom
-	}
-	return dom || dow
+	return s.cron.Next(after.In(s.loc))
 }

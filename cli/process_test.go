@@ -4,12 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestProcessLogging(t *testing.T) {
@@ -46,5 +47,82 @@ func TestProcessLogging(t *testing.T) {
 		if err := json.Unmarshal(out.Bytes(), &row); err != nil || row["operation"] != "fabric.read" || row["module"] != "fabric" || row["request_id"] == nil || row["duration_ms"] == nil || row["status"] != term.OutcomeStatus(code) {
 			t.Fatal("missing completion", err, out.String())
 		}
+	}
+}
+
+type processShortWriter struct{}
+
+func (processShortWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestProcessCompletionUsesDeliveredOutcome(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		status string
+		mode   string
+		code   int
+	}{
+		{"failed", "failure", 1}, {"denied", "failure", 1}, {"interrupted", "failure", 130},
+		{"partial", "pending", 1}, {"needs_review", "pending", 4},
+		{"requires_operator", "aggregate", 4}, {"failed", "aggregate", 1},
+		{"ok", "short", 4}, {"failed", "text", 1}, {"requires_operator", "text", 4},
+	} {
+		var log, body bytes.Buffer
+		var dst io.Writer = &body
+		if tc.mode == "short" {
+			dst = processShortWriter{}
+		}
+		code := runLogged(t.Context(), &log, "info", func(ctx context.Context) (exit int) {
+			d := NewDelivery(dst, io.Discard)
+			defer d.Finish(&exit)
+			root := &cobra.Command{Use: "tool", SilenceUsage: true, SilenceErrors: true}
+			root.SetOut(d.Output)
+			root.SetArgs([]string{"read", "private-value", "--json"})
+			child := &cobra.Command{Use: "read", Run: func(c *cobra.Command, _ []string) {
+				emitProcessFixture(t, c, d, tc.mode, tc.status, term.RequestID(ctx))
+			}}
+			root.AddCommand(child)
+			Configure(root)
+			if _, err := Execute(ctx, root); err != nil {
+				t.Fatal(err)
+			}
+			return term.ExitStatus(tc.status)
+		})
+		var record map[string]any
+		if err := json.Unmarshal(log.Bytes(), &record); err != nil || code != tc.code || record["code"] != float64(code) || record["status"] != tc.status || record["operation"] != "tool.read" || record["stage"] != "finished" || record["duration_ms"] == nil || record["delivery_failed"] != (tc.mode == "short") || strings.Contains(log.String(), "private-value") {
+			t.Fatalf("%+v code %d log %s", tc, code, &log)
+		}
+		if tc.mode == "short" || tc.mode == "text" {
+			continue
+		}
+		var doc map[string]any
+		if json.Unmarshal(body.Bytes(), &doc) != nil || doc["status"] != record["status"] || doc["request_id"] != record["request_id"] || doc["request_id"] == "" {
+			t.Fatalf("%+v: log %s body %s", tc, &log, &body)
+		}
+	}
+}
+
+func emitProcessFixture(t *testing.T, c *cobra.Command, d *Delivery, mode, status, request string) {
+	t.Helper()
+	var err error
+	switch mode {
+	case "failure":
+		issue := term.Issue{}
+		if status == "denied" {
+			issue.Code = "permission_denied"
+		}
+		d.Output.Failure("tool.read.v1", issue)
+	case "aggregate":
+		err = term.WriteOutcome(c.OutOrStdout(), term.OperationDocument("tool.read", request, map[string]any{"schema": "tool.read.v2", "status": status, "result": nil, "issues": []any{}, "evidence": []any{}, "next_actions": []any{}}))
+	case "text":
+		d.Output.ReportStatus(status)
+		_, err = io.WriteString(c.OutOrStdout(), "private-value")
+	default:
+		if mode == "short" {
+			d.Sent("private-value")
+		}
+		err = WriteCommandResult(c, "private-value", nil)
+	}
+	if err != nil {
+		t.Fatal(err)
 	}
 }

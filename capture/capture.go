@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // PromptHostname extracts a hostname from a network CLI prompt, such as
@@ -39,7 +39,10 @@ type Prompts struct {
 
 // Output is the response to one command.
 type Output struct {
-	Command string `json:"command"`
+	// CollectionID identifies the physical collection. Identity applies only to this output.
+	CollectionID string                  `json:"collection_id,omitempty"`
+	Identity     evidence.IdentityStatus `json:"identity,omitempty"`
+	Command      string                  `json:"command"`
 	// Raw is the response as received, possibly including the command echo,
 	// carriage returns and the closing prompt. It is empty for a command
 	// that failed before answering.
@@ -59,6 +62,12 @@ type Output struct {
 
 // OK reports whether the command answered without failure.
 func (o Output) OK() bool { return o.Failure == failure.CodeUnset }
+
+// SameObservation compares the fields that bind a receipt to raw evidence.
+// Prompt formatting and latency do not change that identity.
+func (o Output) SameObservation(other Output) bool {
+	return o.CollectionID == other.CollectionID && o.Identity == other.Identity && o.Command == other.Command && o.Failure == other.Failure && o.RecordedAt.Equal(other.RecordedAt) && o.Raw == other.Raw
+}
 
 // Digest returns the digest of the raw response.
 func (o Output) Digest() evidence.Digest { return evidence.DigestString(o.Raw) }

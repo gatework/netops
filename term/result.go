@@ -1,11 +1,12 @@
 package term
 
 import (
-	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 )
 
 // OutcomeStatus maps a CLI exit code to the status of its completed operation.
@@ -14,7 +15,7 @@ func OutcomeStatus(exit int) string {
 	case ExitOK:
 		return "ok"
 	case ExitError:
-		return "incomplete"
+		return "partial"
 	case ExitUsage:
 		return "invalid"
 	case ExitFindings:
@@ -51,83 +52,154 @@ func documentOutcome(status string, exit int, freshness any) outcome {
 	return o
 }
 
-// CommandOutput forwards text and streams a single result document. Finish adds
+// CommandOutput forwards text and defers a single result document. Finish adds
 // its status once the CLI has mapped domain findings or errors to an exit code.
 type CommandOutput struct {
-	dst       io.Writer
-	pending   bool
-	freshness any
-	reported  string
-	schema    string
-	issue     Issue
-	wrote     bool
+	dst      io.Writer
+	pending  *Document
+	request  string
+	reported string
+	final    string
+	lost     bool
+	sent     bool
+	schema   string
+	issue    Issue
+	wrote    bool
 }
 
 // NewCommandOutput wraps stdout for one invocation.
-func NewCommandOutput(dst io.Writer) *CommandOutput { return &CommandOutput{dst: dst} }
+func NewCommandOutput(dst io.Writer) *CommandOutput {
+	return &CommandOutput{dst: dst, request: rand.Text()}
+}
 
 func (o *CommandOutput) Write(p []byte) (int, error) {
-	if o.pending {
+	if o.pending != nil {
 		return 0, errors.New("term: mixed text and result output")
 	}
 	if o.dst == nil {
 		return 0, io.ErrClosedPipe
 	}
 	n, err := o.dst.Write(p)
+	if n != len(p) && err == nil {
+		err = io.ErrShortWrite
+	}
+	o.lost = o.lost || err != nil
 	o.wrote = o.wrote || n > 0
 	return n, err
 }
 
+// ReportStatus retains an explicit domain outcome for a text-only command.
+func (o *CommandOutput) ReportStatus(status string) {
+	if slices.Contains(Statuses(), status) {
+		o.reported = status
+	}
+}
+
+// FinalStatus returns the execution status independently of delivery.
+func (o *CommandOutput) FinalStatus() string { return o.final }
+
+// DeliveryFailed reports an incomplete or failed write to stdout.
+func (o *CommandOutput) DeliveryFailed() bool { return o.lost }
+
+// WriteOutcome forwards a complete aggregate document and remembers its public status.
+func (o *CommandOutput) WriteOutcome(doc map[string]any) error {
+	if o.pending != nil || o.wrote {
+		return errors.New("term: multiple result documents in one command")
+	}
+	if o.dst == nil {
+		return io.ErrClosedPipe
+	}
+	err := WriteOutcome(o.dst, doc)
+	if !errors.Is(err, ErrResultLimit) {
+		o.wrote = true
+		if status, _ := doc["status"].(string); slices.Contains(Statuses(), status) {
+			o.final = status
+		}
+		o.lost = err != nil
+	}
+	return err
+}
+
+// MarkSent preserves an uncertain exit when a completed reply cannot be delivered.
+func (o *CommandOutput) MarkSent() { o.sent = true }
+
+// Abort discards an unfinished document, including any untrusted provider data.
+func (o *CommandOutput) Abort() {
+	o.pending = nil
+	o.reported = ""
+	o.issue = Issue{Code: "internal_error"}
+}
+
 // Finish writes the operation outcome. An output failure also fails the command.
 func (o *CommandOutput) Finish(code *int) {
-	if !o.pending {
+	if o.pending == nil {
+		if o.final == "" {
+			o.final = o.failureStatus(*code)
+			if o.reported != "" && ExitStatus(o.reported) == *code {
+				o.final = o.reported
+			} else if o.wrote && o.issue.Code == "" && !o.lost {
+				o.final = OutcomeStatus(*code)
+			}
+		}
 		if *code != ExitOK && o.schema != "" && !o.wrote && o.dst != nil {
 			if err := o.writeFailure(*code); err != nil {
+				o.lost = true
 				*code = ExitError
 			}
 			o.wrote = true
 		}
 		return
 	}
-	o.pending = false
-	var footer bytes.Buffer
+	d := o.pending
+	o.pending = nil
 	status := OutcomeStatus(*code)
 	if *code == ExitOK && o.reported != "" {
 		status = o.reported
+		if status == "unknown" {
+			status = "partial"
+		}
+		*code = ExitStatus(status)
 	}
-	outcome := documentOutcome(status, *code, o.freshness)
+	o.final = status
+	outcome := documentOutcome(status, *code, d.Freshness)
 	if o.issue.Code != "" && *code != ExitOK {
 		outcome.Issues = []map[string]any{o.failureIssue(*code)}
 	}
-	err := encodeJSON(&footer, outcome)
-	if err == nil {
-		b := footer.Bytes()
-		b[0] = ','
-		err = writeBytes(o.dst, b)
+	doc := OperationDocument("", o.request, map[string]any{"schema": d.Schema, "generated": d.Generated, "status": outcome.Status, "result": d.Result, "evidence": outcome.Evidence, "issues": outcome.Issues, "next_actions": outcome.NextActions})
+	if d.Freshness != nil {
+		doc["freshness"] = d.Freshness
 	}
-	if err != nil {
+	if err := WriteOutcome(o.dst, doc); err != nil {
+		o.lost = true
 		*code = ExitError
+		if o.sent {
+			*code = ExitUndecided
+		}
+		if errors.Is(err, ErrResultLimit) {
+			o.schema = d.Schema
+			o.issue = Issue{Code: "limit_exceeded"}
+			o.final = o.failureStatus(*code)
+			o.lost = o.writeFailure(*code) != nil
+		}
 	}
 }
 
-// WriteDocument starts a structured result. Finish completes it with the final exit status.
+// SetRequestID associates the result with its outer invocation.
+func (o *CommandOutput) SetRequestID(id string) {
+	if id != "" {
+		o.request = id
+	}
+}
+
+// WriteDocument holds a single document until its final status is known.
 func (o *CommandOutput) WriteDocument(d Document) error {
-	if o.pending {
+	if o.pending != nil || o.wrote {
 		return errors.New("term: multiple result documents in one command")
 	}
 	if o.dst == nil {
 		return io.ErrClosedPipe
 	}
-	var prefix bytes.Buffer
-	if err := encodeJSON(&prefix, d); err != nil {
-		return err
-	}
-	b := bytes.TrimSpace(prefix.Bytes())
-	// Document is a JSON object. The closing brace follows its result value.
-	if err := writeBytes(o.dst, bytes.TrimRight(b[:len(b)-1], "\n\r\t ")); err != nil {
-		return err
-	}
-	o.pending, o.freshness = true, d.Freshness
+	o.pending = &d
 	if result, ok := d.Result.(interface{ ResultStatus() string }); ok {
 		switch status := result.ResultStatus(); status {
 		case "partial", "unknown", "findings", "needs_review":

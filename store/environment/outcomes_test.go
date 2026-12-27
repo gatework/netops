@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func TestOutcomeScopeAndAtomicity(t *testing.T) {

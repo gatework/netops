@@ -3,7 +3,7 @@ package cli
 import (
 	"io"
 
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Delivery owns a single command's output, including the final JSON footer.
@@ -27,6 +27,7 @@ func NewDelivery(out, diag io.Writer) *Delivery {
 func (d *Delivery) Sent(attempt string) {
 	if d != nil {
 		d.sent = true
+		d.Output.MarkSent()
 		d.attempt = attempt
 	}
 }
@@ -39,9 +40,25 @@ func (d *Delivery) Err() error { return d.writer.Err() }
 
 // Finish preserves an uncertain execution even if the last write also fails.
 func (d *Delivery) Finish(code *int) {
+	if recover() != nil {
+		d.Output.Abort()
+		*code = term.ExitError
+		if d.sent {
+			*code = term.ExitUndecided
+		}
+		if d.diag != nil {
+			_ = term.Printf(d.diag, "internal_error\n")
+		}
+	}
+	// Earlier text failures are visible to the renderer. Deferred JSON
+	// delivery happens only here, after all command diagnostics have run.
+	alreadyFailed := d.Err() != nil
 	uncertain := *code == term.ExitUndecided
 	d.Output.Finish(code)
-	lost := d.Err() != nil
+	lost := d.Err() != nil || d.Output.DeliveryFailed()
+	if lost && !alreadyFailed && !d.sent && d.diag != nil {
+		_ = term.Printf(d.diag, "operation_failed\n")
+	}
 	switch {
 	case uncertain || lost && d.sent:
 		*code = term.ExitUndecided

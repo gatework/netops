@@ -11,10 +11,10 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/v2/cache"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // CaptureSpool holds a live collector's bounded groups until the final receipts

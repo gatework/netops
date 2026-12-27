@@ -10,9 +10,9 @@ import (
 
 	"github.com/google/go-cmp/cmp"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/diff"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/diff"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // apply rebuilds both sides from a script.

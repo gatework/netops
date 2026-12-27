@@ -87,16 +87,21 @@ func (o *CommandOutput) failureIssue(exit int) map[string]any {
 	return d
 }
 
-func (o *CommandOutput) writeFailure(exit int) error {
-	doc := struct {
-		outcome
+func (o *CommandOutput) failureStatus(exit int) string {
+	status := OutcomeStatus(exit)
+	if exit == ExitError {
+		status = "failed"
+	}
+	if o.issue.Code == "permission_denied" {
+		status = "denied"
+	}
+	return status
+}
 
-		Schema    string    `json:"schema"`
-		Generated time.Time `json:"generated"`
-		Result    any       `json:"result"`
-	}{outcome: documentOutcome(OutcomeStatus(exit), exit, nil), Schema: o.schema, Generated: time.Now().UTC()}
-	doc.Issues = []map[string]any{o.failureIssue(exit)}
-	return encodeJSON(o.dst, doc)
+func (o *CommandOutput) writeFailure(exit int) error {
+	status := o.final
+	doc := OperationDocument("", o.request, map[string]any{"schema": o.schema, "generated": time.Now().UTC(), "status": status, "result": nil, "evidence": []any{}, "issues": []map[string]any{o.failureIssue(exit)}, "next_actions": []any{}})
+	return WriteOutcome(o.dst, doc)
 }
 
 // Diagnostic supplies the safe machine diagnostic or the caller's normal text message.

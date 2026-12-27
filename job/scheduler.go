@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // Status is how a run ended.
@@ -38,6 +38,11 @@ type Run struct {
 
 // Duration returns how long the run took.
 func (r Run) Duration() time.Duration { return r.Finished.Sub(r.Started) }
+
+func (r Run) clone() Run {
+	r.Codes = slices.Clone(r.Codes)
+	return r
+}
 
 // History persists runs.
 type History interface {
@@ -112,8 +117,12 @@ func (s *Scheduler) RunNow(ctx context.Context, j Job) Run {
 		runCtx, cancel = context.WithTimeout(ctx, j.Timeout)
 		defer cancel()
 	}
-	summary, err := j.Run(runCtx)
-	r.Finished, r.Summary = s.o.Now().UTC(), summary
+	err := invoke(func() error {
+		var runErr error
+		r.Summary, runErr = j.Run(runCtx)
+		return runErr
+	})
+	r.Finished = s.o.Now().UTC()
 	switch {
 	case err == nil:
 		r.Status = StatusSucceeded
@@ -122,44 +131,64 @@ func (s *Scheduler) RunNow(ctx context.Context, j Job) Run {
 	default:
 		r.Status, r.Codes = StatusFailed, failure.Classify(err)
 	}
+	s.report(ctx, r, err)
+	return r
+}
+
+// invoke contains panics at application callback boundaries. Never expose
+// panic values or retry a job whose side effects are unknown.
+func invoke(fn func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = failure.New(failure.CodeInternal, "job callback")
+		}
+	}()
+	return fn()
+}
+
+func (s *Scheduler) report(ctx context.Context, r Run, err error) {
 	persist, stop := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer stop()
 	if s.o.History != nil {
-		if herr := s.o.History.Record(persist, r); herr != nil {
-			s.o.Logger.WarnContext(ctx, "job history not recorded", slog.String("job", j.Name), slog.String("code", string(failure.Primary(herr))))
+		if herr := invoke(func() error { return s.o.History.Record(persist, r.clone()) }); herr != nil {
+			s.o.Logger.WarnContext(ctx, "job history not recorded", slog.String("job", r.Job), slog.String("code", string(failure.Primary(herr))))
 		}
 	}
 	if r.Status == StatusFailed {
 		e, eerr := event.New(event.Event{
 			Kind: event.KindJobFailed, Severity: assess.SeverityMedium, At: r.Finished, Source: s.o.Source,
-			Subject: "job:" + j.Name, Summary: "scheduled job " + j.Name + " failed",
+			Subject: "job:" + r.Job, Summary: "scheduled job " + r.Job + " failed",
 			Fields: event.Fields("code", string(failure.Primary(err))),
 		})
 		if eerr == nil {
-			if perr := event.Emit(persist, s.o.Events, e); perr != nil {
-				s.o.Logger.WarnContext(ctx, "job failure event not delivered", slog.String("job", j.Name), slog.String("code", string(failure.Primary(perr))))
+			if perr := invoke(func() error { return event.Emit(persist, s.o.Events, e) }); perr != nil {
+				s.o.Logger.WarnContext(ctx, "job failure event not delivered", slog.String("job", r.Job), slog.String("code", string(failure.Primary(perr))))
 			}
 		}
 	}
 	if observer, ok := ctx.Value(observerKey{}).(func(Run)); ok && observer != nil {
-		observer(r)
+		if oerr := invoke(func() error { observer(r.clone()); return nil }); oerr != nil {
+			s.o.Logger.WarnContext(ctx, "job observer failed", slog.String("job", r.Job), slog.String("code", string(failure.Primary(oerr))))
+		}
 	}
-	return r
 }
 
 func (s *Scheduler) loop(ctx context.Context, j Job) {
-	for {
-		next := j.Spec.Next(s.o.Now())
+	for ctx.Err() == nil {
+		now := s.o.Now()
+		next := j.Spec.Next(now)
 		if next.IsZero() {
 			return
 		}
-		timer := time.NewTimer(time.Until(next))
+		timer := time.NewTimer(next.Sub(now))
 		select {
 		case <-ctx.Done():
 			timer.Stop()
 			return
 		case <-timer.C:
 		}
-		s.RunNow(ctx, j)
+		if ctx.Err() == nil {
+			s.RunNow(ctx, j)
+		}
 	}
 }

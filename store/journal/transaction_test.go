@@ -10,13 +10,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/store/journal"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/store/journal"
 )
 
 func TestAuditFailureRollsBackChanges(t *testing.T) {

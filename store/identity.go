@@ -1,8 +1,8 @@
 package store
 
 import (
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
 )
 
 // DeviceKey partitions stored observations by inventory identity and logical view.

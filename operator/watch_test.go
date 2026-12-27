@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/job"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/job"
 )
 
 func TestWatchProgressAndCancellation(t *testing.T) {
