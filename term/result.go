@@ -197,7 +197,7 @@ func (o *CommandOutput) Finish(code *int) {
 		doc["freshness"] = d.Freshness
 	}
 	if err := WriteOutcome(o.dst, doc); err != nil {
-		o.finishFailure(code, d.Schema, err)
+		o.finishFailure(code, d, err)
 	}
 }
 
@@ -227,7 +227,7 @@ func (o *CommandOutput) WriteDocument(d Document) error {
 }
 
 // Only errors known to occur before delivery permit a diagnostic document.
-func (o *CommandOutput) finishFailure(code *int, schema string, err error) {
+func (o *CommandOutput) finishFailure(code *int, d *Document, err error) {
 	o.lost = true
 	*code = ExitError
 	if o.sent || o.final == "needs_review" {
@@ -241,8 +241,12 @@ func (o *CommandOutput) finishFailure(code *int, schema string, err error) {
 	default:
 		return
 	}
-	o.schema = schema
+	o.schema = d.Schema
 	o.final = o.failureStatus(*code)
+	if next, ok := d.Result.(interface{ ResultLimitAction() map[string]any }); ok && errors.Is(err, ErrResultLimit) && !o.sent {
+		o.lost = o.writeFailure(*code, next.ResultLimitAction()) != nil
+		return
+	}
 	o.lost = o.writeFailure(*code) != nil
 }
 

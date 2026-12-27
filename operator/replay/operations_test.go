@@ -300,8 +300,18 @@ func TestCurrentMissingMemberAndChangeBoundaries(t *testing.T) {
 		at     time.Time
 		reason string
 	}{{time.Time{}, "change_pending"}, {m.Capture.Outputs[0].RecordedAt, "change_invalidated"}} {
+		versioned := RevisionedCurrent("unit", "lab", true)
+		page, err := versioned.Invoke(ctx, args)
+		if err != nil {
+			t.Fatal(err)
+		}
+		previous := page["result"].(revisionedCurrent).Revision
 		if err := environment.RecordChangeBoundary(ctx, layout.ChangeRoot("lab"), "attempt", []device.Device{m.Device}, tc.at, nil); err != nil {
 			t.Fatal(err)
+		}
+		continuation := object{"device_key": args["device_key"], "dimension": args["dimension"], "offset": 1, "revision": previous}
+		if _, err := versioned.Invoke(ctx, continuation); !errors.Is(err, operator.ErrArguments) {
+			t.Fatalf("expected stale cursor after %s, got %v", tc.reason, err)
 		}
 		got := ask(args, "partial", tc.reason)
 		if len(got.Rows) != 1 || got.Rows[0].CollectionID != "" || !got.Rows[0].ObservedAt.IsZero() || got.Rows[0].AttemptID != c.ID {
@@ -359,6 +369,38 @@ func TestScopedBatchDirectory(t *testing.T) {
 	}
 	if _, err := reg.Call(ctx, "unit.current", nil, nil); !errors.Is(err, operator.ErrDenied) {
 		t.Fatal("unfiltered view opened")
+	}
+}
+
+func TestRevisionedCurrentRejectsChangedAttemptsAndFilters(t *testing.T) {
+	root, m := fixture(t)
+	ctx := t.Context()
+	publish := func(id string) {
+		if err := environment.Publish(ctx, root, "lab", environment.Collection{ID: id, Module: "unit", Started: time.Now(), Devices: []environment.Member{m}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	publish("one")
+	op := RevisionedCurrent("unit", "lab", true)
+	doc, err := op.Invoke(ctx, object{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := doc["result"].(revisionedCurrent)
+	if !evidence.Digest(r.Revision).Valid() || len(r.Rows) != 1 {
+		t.Fatal("missing rows or revision")
+	}
+	if _, err := op.Invoke(ctx, object{"revision": r.Revision, "offset": 1}); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range []object{{"offset": 1}, {"revision": r.Revision, "dimension": []string{"sample"}}} {
+		if _, err := op.Invoke(ctx, args); !errors.Is(err, operator.ErrArguments) {
+			t.Fatal(err)
+		}
+	}
+	publish("two")
+	if _, err := op.Invoke(ctx, object{"revision": r.Revision, "offset": 1}); !errors.Is(err, operator.ErrArguments) {
+		t.Fatal("stale continuation", err)
 	}
 }
 

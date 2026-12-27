@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -75,23 +76,35 @@ func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
 
 // OpenSetAt verifies a snapshot in an explicitly selected immutable store.
 func OpenSetAt(ctx context.Context, snapshotsDir, id string) (*Set, error) {
+	root, body, err := readManifest(ctx, snapshotsDir, id)
+	if err != nil {
+		return nil, err
+	}
+	return decodeSet(root, id, body)
+}
+
+func readManifest(ctx context.Context, snapshotsDir, id string) (string, []byte, error) {
 	if snapshotsDir == "" || !evidence.Digest(id).Valid() {
-		return nil, fmt.Errorf("snapshot: invalid snapshot ID %q", id)
+		return "", nil, fmt.Errorf("snapshot: invalid snapshot ID %q", id)
 	}
 	root := filepath.Join(snapshotsDir, id)
 	st, err := store.OpenExisting(root)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	b, err := st.Read(ctx, "manifest.json", 64<<20)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	if string(evidence.DigestOf(b)) != id {
-		return nil, ErrCorrupt
+		return "", nil, ErrCorrupt
 	}
+	return root, b, ctx.Err()
+}
+
+func decodeSet(root, id string, b []byte) (*Set, error) {
 	s := &Set{ID: id, root: root}
-	if err = json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != Schema {
+	if err := json.Unmarshal(b, &s.Manifest); err != nil || s.Manifest.Schema != Schema {
 		return nil, ErrCorrupt
 	}
 	if err := s.indexMembers(); err != nil {
@@ -356,23 +369,9 @@ func (i *importer) configurations(ctx context.Context, src string) error {
 			return err
 		}
 	}
-	var selected []device.Device
-	var receipts []backup.FileReceipt
-	for _, r := range dir.Records() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		d, ok := i.target(r.Host)
-		if !ok {
-			continue
-		}
-		selected = append(selected, d)
-		m, row, err := i.configuration(ctx, st, dir, r, d)
-		if err != nil {
-			return err
-		}
-		receipts = append(receipts, row)
-		i.add(m)
+	selected, receipts, err := i.importConfigurations(ctx, st, dir)
+	if err != nil {
+		return err
 	}
 	for _, d := range i.missing() {
 		selected = append(selected, d)
@@ -387,9 +386,76 @@ func (i *importer) configurations(ctx context.Context, src string) error {
 	return nil
 }
 
-func (i *importer) configuration(ctx context.Context, st *store.Store, dir *backup.Directory, r backup.Record, d device.Device) (Member, backup.FileReceipt, error) {
-	m := Member{Device: d, Status: string(r.Status), Reason: r.Reason, TimeBasis: r.TimeBasis}
-	row := backup.FileReceipt{Selection: backup.Target(d), Status: string(r.Status), Code: r.Reason}
+type configurationResult struct {
+	member     Member
+	receipt    backup.FileReceipt
+	updated    bool
+	archiveErr error
+}
+
+// Each worker owns one receipt. Selection, archive errors and the manifest
+// stay in directory order even when different devices finish out of order.
+func (i *importer) importConfigurations(ctx context.Context, st *store.Store, dir *backup.Directory) ([]device.Device, []backup.FileReceipt, error) {
+	records := dir.Records()
+	rows := make([]configurationResult, len(records))
+	selected := make([]device.Device, 0, len(records))
+	g, work := errgroup.WithContext(ctx)
+	// Overlap durable writes for small backups. Bound source bytes separately
+	// so large inputs do not multiply the peak by the worker count. The same
+	// limit is enforced on read even if a file grows after enumeration.
+	g.SetLimit(16)
+	budget := semaphore.NewWeighted(archive.MaxConfig)
+	for _, r := range records {
+		if work.Err() != nil {
+			break
+		}
+		d, ok := i.target(r.Host)
+		if !ok {
+			continue
+		}
+		n := len(selected)
+		selected = append(selected, d)
+		g.Go(func() error {
+			cost := importLimit(r.Bytes)
+			if err := budget.Acquire(work, cost); err != nil {
+				return err
+			}
+			defer budget.Release(cost)
+			return rows[n].importConfig(work, i.paths.Configurations, st, dir, r, d)
+		})
+	}
+	err := g.Wait()
+	receipts := make([]backup.FileReceipt, 0, len(selected))
+	for n, d := range selected {
+		row := &rows[n]
+		if row.updated {
+			i.result.Updated++
+		}
+		if err != nil {
+			continue // retain only the count of committed archive writes
+		}
+		if row.archiveErr != nil {
+			i.failures = append(i.failures, fmt.Errorf("%s: %w", d.ID, row.archiveErr))
+		}
+		i.add(row.member)
+		receipts = append(receipts, row.receipt)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return selected, receipts, ctx.Err()
+}
+
+func importLimit(size int64) int64 {
+	// A small floor allows ordinary files to vary between stat and read.
+	// Collector-backed files still require exact size and digest matches.
+	return min(archive.MaxConfig, max(64<<10, size))
+}
+
+func (res *configurationResult) importConfig(ctx context.Context, root string, st *store.Store, dir *backup.Directory, r backup.Record, d device.Device) error {
+	m, row := &res.member, &res.receipt
+	*m = Member{Device: d, Status: string(r.Status), Reason: r.Reason, TimeBasis: r.TimeBasis}
+	*row = backup.FileReceipt{Selection: backup.Target(d), Status: string(r.Status), Code: r.Reason}
 	if r.SessionIdentity == evidence.IdentityMismatch || r.SessionIdentity == evidence.IdentityUnavailable {
 		m.Identity, row.SessionIdentity = r.SessionIdentity, r.SessionIdentity
 	}
@@ -398,18 +464,18 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 		row.Status = string(backup.StatusConflict)
 		m.Reason = m.Status
 		row.Code = m.Reason
-		return m, row, nil
+		return nil
 	}
 	if r.Status != backup.StatusAvailable {
-		return m, row, nil
+		return nil
 	}
 	if r.Source != "" && !r.Source.Available() {
 		m.Status, m.Reason = "invalid", "invalid_receipt"
 		row.Status, row.Code = m.Status, m.Reason
-		return m, row, nil
+		return nil
 	}
 	m.Source = r.Source
-	body, at, ok, err := dir.Read(ctx, r.Host, archive.MaxConfig)
+	body, at, ok, err := dir.Read(ctx, r.Host, importLimit(r.Bytes))
 	if err != nil || !ok || body == "" || !utf8.ValidString(body) {
 		m.Status = "invalid"
 		m.Reason = "file_unreadable"
@@ -418,29 +484,23 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 		}
 		row.Status = m.Status
 		row.Code = m.Reason
-		return m, row, ctx.Err()
+		return ctx.Err()
 	}
 	m.Digest = evidence.DigestString(body)
 	m.ObservedAt = at.UTC()
 	if st != nil {
-		row, err = backup.Save(ctx, st, d, []byte(body), at, r.Source)
+		*row, err = backup.Save(ctx, st, d, []byte(body), at, r.Source)
 		row.TimeBasis, row.SessionIdentity = r.TimeBasis, m.Identity
 		if err != nil {
-			return m, row, err
+			return err
 		}
 	}
 	if m.Identity == evidence.IdentityUnavailable || m.Source == cache.SourceReused || m.Source == cache.SourceFallback {
-		return m, row, nil
+		return nil
 	}
 	entry := config.Backup{Device: store.DeviceKey(d, d.Labels["view"]), Text: body, At: at, Source: "backup"}
-	changed, err := archive.Import(ctx, i.paths.Configurations, entry, st == nil)
-	if err != nil {
-		i.failures = append(i.failures, fmt.Errorf("%s: %w", d.ID, err))
-	}
-	if changed {
-		i.result.Updated++
-	}
-	return m, row, nil
+	res.updated, res.archiveErr = archive.Import(ctx, root, entry, st == nil)
+	return ctx.Err()
 }
 
 // ImportSet canonicalizes external evidence once and merges observations into
@@ -590,15 +650,22 @@ func OpenBoundSetAt(ctx context.Context, snapshotsDir, environment, id string, m
 	if err != nil {
 		return nil, err
 	}
+	if err := s.bind(ctx, environment, members); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func (s *Set) bind(ctx context.Context, environment string, members *device.Inventory) error {
 	if s.Manifest.Environment != environment || members == nil {
-		return nil, errors.New("snapshot: environment identity mismatch")
+		return errors.New("snapshot: environment identity mismatch")
 	}
 	for _, m := range s.Manifest.Members {
 		old := m.Device
 		d, ok := members.ByAddr(old.Mgmt)
 		if !ok || d.ID != old.ID || d.Platform != old.Platform || d.Labels["view"] != old.Labels["view"] {
-			return nil, fmt.Errorf("snapshot: device identity changed for %s", old.ID)
+			return fmt.Errorf("snapshot: device identity changed for %s", old.ID)
 		}
 	}
-	return s, nil
+	return ctx.Err()
 }

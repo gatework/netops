@@ -36,7 +36,7 @@ func WriteFile(ctx context.Context, path string, body []byte) (Receipt, error) {
 	if err := ctx.Err(); err != nil {
 		return r, err
 	}
-	if err := renameio.WriteFile(path, body, 0o600); err != nil {
+	if err := replaceFile(path, body); err != nil {
 		return r, fmt.Errorf("disk: replace %s: %w", filepath.Base(path), err)
 	}
 	r.Committed = true
@@ -45,6 +45,21 @@ func WriteFile(ctx context.Context, path string, body []byte) (Receipt, error) {
 	}
 	r.Durable = true
 	return r, nil
+}
+
+// Stage next to the destination. This keeps bytes on the same filesystem
+// and avoids renameio probing the system temporary directory on every write.
+// TempFile uses private permissions even when replacing an older shared file.
+func replaceFile(path string, body []byte) (err error) {
+	f, err := renameio.TempFile(filepath.Dir(path), path)
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, f.Cleanup()) }()
+	if _, err := f.Write(body); err != nil {
+		return err
+	}
+	return f.CloseAtomicallyReplace()
 }
 
 // ReadFile reads a regular file of at most limit bytes and returns its

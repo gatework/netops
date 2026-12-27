@@ -98,9 +98,12 @@ func (o *CommandOutput) failureStatus(exit int) string {
 	return status
 }
 
-func (o *CommandOutput) writeFailure(exit int) error {
+func (o *CommandOutput) writeFailure(exit int, actions ...map[string]any) error {
 	status := o.final
 	doc := OperationDocument("", o.request, map[string]any{"schema": o.schema, "generated": time.Now().UTC(), "status": status, "result": nil, "evidence": []any{}, "issues": []map[string]any{o.failureIssue(exit)}, "next_actions": []any{}})
+	if len(actions) > 0 {
+		doc["next_actions"] = actions
+	}
 	return WriteOutcome(o.dst, doc)
 }
 

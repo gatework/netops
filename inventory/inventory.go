@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"sync"
 	"time"
 
 	"go.yaml.in/yaml/v3"
@@ -82,10 +83,35 @@ type File struct {
 
 // ReadFile loads a static inventory and rejects ambiguous device identities.
 func ReadFile(ctx context.Context, path string) (*device.Inventory, error) {
+	var reader FileReader
+	return reader.ReadFile(ctx, path)
+}
+
+// FileReader reuses one verified, immutable inventory per reader. Every call
+// still reads and hashes the requested file. A missing or invalid replacement
+// is an error, even if a previous version was valid. Its zero value is ready
+// for concurrent use. Do not copy a FileReader after first use.
+type FileReader struct {
+	mu        sync.Mutex
+	digest    string
+	inventory *device.Inventory
+}
+
+// ReadFile loads a static inventory, sharing the YAML decode for identical
+// bytes. The digest and decoded inventory are published together.
+func (r *FileReader) ReadFile(ctx context.Context, path string) (*device.Inventory, error) {
 	const maxInventoryBytes = 1 << 20
-	body, _, err := disk.ReadFile(ctx, path, maxInventoryBytes)
+	body, digest, err := disk.ReadFile(ctx, path, maxInventoryBytes)
 	if err != nil {
 		return nil, fmt.Errorf("inventory %q: %w", path, err)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if r.inventory != nil && r.digest == digest {
+		return r.inventory, nil
 	}
 	ds, err := DecodeFile(body)
 	if err != nil {
@@ -96,6 +122,10 @@ func ReadFile(ctx context.Context, path string) (*device.Inventory, error) {
 		r := report.Rejected[0]
 		return nil, fmt.Errorf("%w: %s: devices[%d]: %s (%s)", ErrInvalid, path, r.Index, r.Reason, r.ID)
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r.digest, r.inventory = digest, inv
 	return inv, nil
 }
 
