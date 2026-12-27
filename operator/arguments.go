@@ -77,6 +77,24 @@ func invalidArguments(schema, args map[string]any) error {
 	return argumentIssue("", "constraint")
 }
 
+// WithSelectorRoute binds a provider's environment and device selectors to
+// a CLI route. It only renders commands. Invocation still uses the provider.
+func (op Operation) WithSelectorRoute(route ...string) Operation {
+	if len(route) < 2 {
+		return op
+	}
+	props, _ := op.InputSchema["properties"].(map[string]any)
+	b := &binding{command: slices.Clone(route[1:]), id: op.ID, fields: map[string]any{}}
+	for _, flag := range []boundFlag{{"environment", "string"}, {"select", "stringArray"}, {"exclude", "stringArray"}} {
+		if field, exists := props[flag.name]; exists {
+			b.fields[flag.name] = field
+			b.flags = append(b.flags, flag)
+		}
+	}
+	op.Route, op.binding = slices.Clone(route), b
+	return op
+}
+
 // CommandLine renders the native command used by this descriptor. Inputs must
 // match the full operation scope; an unrepresentable filter is an error.
 func (op Operation) CommandLine(args map[string]any) ([]string, error) {

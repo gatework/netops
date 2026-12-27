@@ -33,6 +33,11 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 		if description == "" {
 			description = cmd.Short
 		}
+		if machineHelp(cmd) {
+			SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
+			helpErr = writeHelp(out, cmd, description)
+			return
+		}
 		if description != "" {
 			if _, err := fmt.Fprintln(out, description+"\n"); err != nil {
 				helpErr = err

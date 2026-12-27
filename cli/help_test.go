@@ -2,6 +2,7 @@ package cli_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -51,5 +52,31 @@ func TestDomainHelp(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestJSONHelpFormats(t *testing.T) {
+	t.Parallel()
+	for _, args := range [][]string{{"--help", "--json"}, {"inspect", "--help", "--format", "json"}, {"help", "inspect", "--json"}} {
+		root := &cobra.Command{Use: "radio"}
+		root.PersistentFlags().Bool("json", false, "JSON")
+		inspect := &cobra.Command{Use: "inspect", Run: func(*cobra.Command, []string) {}}
+		inspect.Flags().String("format", "table", "format")
+		root.AddCommand(inspect)
+		cli.Configure(root)
+		var out bytes.Buffer
+		delivery := cli.NewDelivery(&out, &out)
+		root.SetOut(delivery.Output)
+		root.SetArgs(args)
+		_, err := cli.Execute(t.Context(), root)
+		code := cli.ExitCode(err)
+		delivery.Finish(&code)
+		var doc struct {
+			Operation string
+			Result    struct{ Command string }
+		}
+		if err != nil || code != 0 || json.Unmarshal(out.Bytes(), &doc) != nil || doc.Operation != "radio.help" || doc.Result.Command == "" {
+			t.Fatalf("%v: %v %d %s", args, err, code, &out)
+		}
 	}
 }

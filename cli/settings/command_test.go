@@ -2,11 +2,14 @@ package settings_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/cli/settings"
@@ -134,5 +137,39 @@ func TestShowReportsRootsWithoutCreatingStateOrPrintingSecrets(t *testing.T) {
 	}
 	if _, err := os.Stat(data); !os.IsNotExist(err) {
 		t.Fatalf("show created data root: %v", err)
+	}
+}
+
+func TestResolvedCommandSeparatesSourceAndRuntime(t *testing.T) {
+	t.Parallel()
+	env := bootstrap.Env{App: "example", Home: t.TempDir()}
+	path := filepath.Join(t.TempDir(), "settings.yml")
+	if err := os.WriteFile(path, []byte("name: local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args            []string
+		source, runtime int
+	}{
+		{[]string{"show"}, 0, 1},
+		{[]string{"validate"}, 0, 1},
+		{[]string{"validate", path}, 0, 1},
+		{[]string{"validate", path, "--syntax-only"}, 1, 0},
+		{[]string{"import", path, "--dry-run"}, 1, 0},
+	} {
+		var source, runtime int
+		cmd := settings.ResolvedCommand(env, func(context.Context, bootstrap.SettingsFile) error {
+			source++
+			return nil
+		}, func(*cobra.Command, bootstrap.SettingsFile) (settings.Locations, error) {
+			runtime++
+			return settings.Locations{}, nil
+		})
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetArgs(tc.args)
+		if err := cmd.ExecuteContext(t.Context()); err != nil || source != tc.source || runtime != tc.runtime {
+			t.Fatalf("%v: source=%d runtime=%d err=%v", tc.args, source, runtime, err)
+		}
 	}
 }

@@ -111,9 +111,10 @@ func (r Request) Select(commands []string) (capture.Capture, []string, []string)
 }
 
 type observation struct {
-	ID         string       `json:"observation_id"`
-	Source     cache.Source `json:"source"`
-	ObservedAt time.Time    `json:"observed_at"`
+	Identity   cache.IdentityStatus `json:"identity,omitempty"`
+	ID         string               `json:"observation_id"`
+	Source     cache.Source         `json:"source"`
+	ObservedAt time.Time            `json:"observed_at"`
 }
 
 type modelResult[T any] struct {
@@ -238,7 +239,7 @@ func (out *modelResult[T]) attachEvidence(ids []string, proofs []cache.CommandRe
 		if !ok || !proof.Source.Available() || proof.ObservedAt.IsZero() || proof.ObservedAt.After(time.Now()) || proof.Failure != "" {
 			return operator.ErrResult
 		}
-		out.Observations = append(out.Observations, observation{id, proof.Source, proof.ObservedAt.UTC()})
+		out.Observations = append(out.Observations, observation{ID: id, Source: proof.Source, ObservedAt: proof.ObservedAt.UTC(), Identity: proof.Identity})
 		delete(sources, id)
 	}
 	return nil

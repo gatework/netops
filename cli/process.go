@@ -28,6 +28,13 @@ func RunProcess(run func(context.Context) int) int {
 // RunCommandProcess also recognizes command-specific flag values when
 // process configuration fails before Cobra starts. The factory is lazy.
 func RunCommandProcess(commands func() *cobra.Command, run func(context.Context) int) int {
+	return RunBoundCommandProcess(commands, nil, run)
+}
+
+// RunBoundCommandProcess also binds a variant-specific result schema for
+// startup failures. bind must only inspect parsed flags and annotate the
+// disposable command. It must not run preflight, read settings or perform I/O.
+func RunBoundCommandProcess(commands func() *cobra.Command, bind func(*cobra.Command), run func(context.Context) int) int {
 	// Keep a broken stdout pipe on the normal write-error path. Stopping
 	// notification restores the caller's signal handling after this run.
 	brokenPipe := make(chan os.Signal, 1)
@@ -48,7 +55,7 @@ func RunCommandProcess(commands func() *cobra.Command, run func(context.Context)
 		}
 		output := term.NewCommandOutput(os.Stdout)
 		output.SetRequestID(term.RequestID(ctx))
-		output.Failure(startupSchema(root, os.Args[1:]), term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
+		output.Failure(startupSchema(root, os.Args[1:], bind), term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
 		code := term.ExitUsage
 		output.Finish(&code)
 		return code
@@ -58,7 +65,7 @@ func RunCommandProcess(commands func() *cobra.Command, run func(context.Context)
 
 // Identify the requested operation even when process logging is invalid.
 // Only inspect the disposable Cobra tree. Never execute pre-run hooks.
-func startupSchema(root *cobra.Command, args []string) string {
+func startupSchema(root *cobra.Command, args []string, bind func(*cobra.Command)) string {
 	if root.Name() == "" {
 		return filepath.Base(os.Args[0]) + ".settings.v1"
 	}
@@ -73,6 +80,9 @@ func startupSchema(root *cobra.Command, args []string) string {
 			return root.Name() + ".version.v1"
 		}
 	}
+	if bind != nil {
+		bind(cmd)
+	}
 	return resultSchema(cmd)
 }
 
@@ -82,6 +92,17 @@ type processKey struct{}
 type commandRecord struct {
 	name   string
 	output *term.CommandOutput
+}
+
+type loggerKey struct{}
+
+// OperationLogger provides the process logger without changing the global
+// slog default. Linked tools can rely on their transport for diagnostics.
+func OperationLogger(ctx context.Context) *slog.Logger {
+	if logger, ok := ctx.Value(loggerKey{}).(*slog.Logger); ok {
+		return logger
+	}
+	return slog.New(slog.DiscardHandler)
 }
 
 // Only a process entry point enables logging. Linked providers run in
@@ -98,6 +119,7 @@ func runLogged(ctx context.Context, diag io.Writer, level string, run func(conte
 	}
 	var operation atomic.Pointer[commandRecord]
 	start := time.Now()
+	ctx = context.WithValue(ctx, loggerKey{}, log.With("request_id", term.RequestID(ctx)))
 	code := run(context.WithValue(ctx, processKey{}, &operation))
 	name := "cli"
 	status := term.OutcomeStatus(code)

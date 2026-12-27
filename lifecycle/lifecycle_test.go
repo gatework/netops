@@ -97,3 +97,22 @@ func TestCompliantChecksEveryStatus(t *testing.T) {
 		t.Fatal("unknown version treated as compliant")
 	}
 }
+
+func TestEncodePublication(t *testing.T) {
+	t.Parallel()
+	p, err := lifecycle.Decode([]byte(policy + "\n# private file note\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := p.Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored, err := lifecycle.Decode(b)
+	if err != nil || restored.SupportWarning != p.SupportWarning || len(restored.Rules) != len(p.Rules) || restored.Rules[0].Target != p.Rules[0].Target {
+		t.Fatalf("restored=%v err=%v", restored, err)
+	}
+	if _, err := lifecycle.Decode(append(b, []byte("---\nrules: []\n")...)); err == nil {
+		t.Fatal("second policy ignored")
+	}
+}
