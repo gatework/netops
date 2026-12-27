@@ -130,6 +130,13 @@ func LockShared(ctx context.Context, path string, timeout time.Duration) (io.Clo
 }
 
 func lock(ctx context.Context, path string, timeout time.Duration, try func(*flock.Flock, context.Context, time.Duration) (bool, error)) (io.Closer, error) {
+	info, statErr := os.Lstat(path)
+	switch {
+	case statErr == nil && !info.Mode().IsRegular():
+		return nil, fmt.Errorf("%w: lock must be a regular file", ErrUnsafe)
+	case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
+		return nil, statErr
+	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}

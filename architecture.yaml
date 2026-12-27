@@ -63,6 +63,7 @@ declared:
   - ./store/recording
   - ./store/lease
   - ./internal/fake
+  - ./internal/layout
 
 rules:
   - name: set packages have no third-party dependencies
@@ -244,6 +245,10 @@ rules:
 
   - name: bootstrap and term are generic tool plumbing
     packages: [./bootstrap, ./term]
+    only_local: [./internal/layout]
+
+  - name: layout is pure path computation
+    packages: [./internal/layout]
     deny: [./...]
 
   - name: ops uses ports, never adapters

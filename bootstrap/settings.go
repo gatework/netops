@@ -37,11 +37,40 @@ func documentPath(path string) (string, error) {
 // ReadSettings selects one document. A path supplied by a flag or the
 // environment must exist. Automatic discovery permits an absent document.
 func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (SettingsFile, error) {
+	if e.Managed() {
+		l, err := ResolveLayout(e)
+		if err != nil {
+			return SettingsFile{}, err
+		}
+		if err = l.CheckModule(e.EnvironmentName(nil), e.App); err != nil {
+			return SettingsFile{}, err
+		}
+	}
 	if disabled {
 		if explicit != "" {
 			return SettingsFile{}, fmt.Errorf("%w: --settings conflicts with --no-settings", ErrConfig)
 		}
 		return SettingsFile{}, nil
+	}
+	if e.Managed() {
+		if e.Environ[strings.ToUpper(e.App)+"_CONFIG"] != "" {
+			return SettingsFile{}, FieldError(strings.ToUpper(e.App) + "_CONFIG")
+		}
+		path, source := e.ConfigPath(), "home"
+		if explicit != "" {
+			path, source = ResolvePath(explicit, ".", e.Home), "flag"
+		}
+		if err := e.CheckConfigPath(path); err != nil {
+			return SettingsFile{}, err
+		}
+		body, ok, err := ReadFile(ctx, path, explicit == "")
+		if err != nil || !ok {
+			return SettingsFile{}, err
+		}
+		if err = CheckModuleSettings(body); err != nil {
+			return SettingsFile{}, err
+		}
+		return SettingsFile{Path: path, Source: source, Body: body}, nil
 	}
 	path, source := explicit, "flag"
 	if path == "" {
@@ -76,8 +105,16 @@ func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (
 	return SettingsFile{Path: abs, Source: source, Body: body}, nil
 }
 
-// LoadCredentials reads an explicit credentials file or discovers .env next
-// to the selected settings. Process variables take precedence.
+// SkipCredentialDiscovery translates --no-settings for credential adapters.
+// A managed environment owns secrets/devices.env independently of module YAML.
+// Legacy SDK discovery still uses .env beside the optional tool settings.
+func (e Env) SkipCredentialDiscovery(noSettings bool) bool {
+	return noSettings && !e.Managed()
+}
+
+// LoadCredentials reads explicit or discovered credentials. Process variables
+// take precedence. Set disabled for already resolved credentials, or pass the
+// result of SkipCredentialDiscovery when handling --no-settings.
 func (e Env) LoadCredentials(ctx context.Context, settingsPath, explicit string, disabled bool) (map[string]string, error) {
 	if disabled {
 		settingsPath = ""

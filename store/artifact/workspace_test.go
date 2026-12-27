@@ -94,3 +94,34 @@ func TestInputShapeBudgetAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestManagedStaging(t *testing.T) {
+	t.Parallel()
+	for _, linked := range []bool{true, false} {
+		env := filepath.Join(t.TempDir(), "environments", "lab")
+		if err := os.MkdirAll(env, 0700); err != nil {
+			t.Fatal(err)
+		}
+		files := artifact.New(filepath.Join(env, "artifacts"), "fabric", artifact.Options{})
+		t.Cleanup(files.Close)
+		if linked {
+			out := t.TempDir()
+			if err := os.Symlink(out, filepath.Join(env, "run")); err != nil {
+				t.Fatal(err)
+			}
+			if err := files.EnsureWork(); err == nil {
+				t.Fatal("accepted linked run directory")
+			}
+			if children, err := os.ReadDir(out); err != nil || len(children) != 0 {
+				t.Fatal(children, err)
+			}
+			continue
+		}
+		if err := files.EnsureWork(); err != nil {
+			t.Fatal(err)
+		}
+		if filepath.Dir(files.WorkDir()) != filepath.Join(env, "run", "fabric", "tmp") {
+			t.Fatal(files.WorkDir())
+		}
+	}
+}

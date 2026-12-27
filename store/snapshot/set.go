@@ -21,6 +21,7 @@ import (
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/internal/layout"
 	"github.com/gatework/netops/v2/store"
 	"github.com/gatework/netops/v2/store/archive"
 	"github.com/gatework/netops/v2/store/backup"
@@ -58,15 +59,8 @@ type Set struct {
 	byHost   map[netip.Addr]Member
 }
 
-// setsDir keeps immutable imports beside a named environment's live cache.
-// A standalone store with an explicitly supplied root owns its snapshots.
-func setsDir(cacheDir string) string {
-	root := filepath.Clean(cacheDir)
-	if filepath.Base(root) == "cache" {
-		root = filepath.Dir(root)
-	}
-	return filepath.Join(root, "snapshots")
-}
+// StoragePaths isolates immutable imports from replaceable runtime data.
+type StoragePaths = layout.StoragePaths
 
 // RuntimeDir returns the canonical command capture directory.
 func (s *Set) RuntimeDir() string { return filepath.Join(s.root, "runtime") }
@@ -76,10 +70,15 @@ func (s *Set) ConfigDir() string { return filepath.Join(s.root, "configurations"
 
 // OpenSet verifies the manifest digest before returning its replay paths.
 func OpenSet(ctx context.Context, cacheDir, id string) (*Set, error) {
-	if cacheDir == "" || !evidence.Digest(id).Valid() {
+	return OpenSetAt(ctx, layout.LegacyStorage(cacheDir).Snapshots, id)
+}
+
+// OpenSetAt verifies a snapshot in an explicitly selected immutable store.
+func OpenSetAt(ctx context.Context, snapshotsDir, id string) (*Set, error) {
+	if snapshotsDir == "" || !evidence.Digest(id).Valid() {
 		return nil, fmt.Errorf("snapshot: invalid snapshot ID %q", id)
 	}
-	root := filepath.Join(setsDir(cacheDir), id)
+	root := filepath.Join(snapshotsDir, id)
 	st, err := store.OpenExisting(root)
 	if err != nil {
 		return nil, err
@@ -125,10 +124,15 @@ func (s *Set) indexMembers() error {
 
 // SetIDs lists published sets in deterministic order.
 func SetIDs(cacheDir string) ([]string, error) {
-	if cacheDir == "" {
-		return nil, errors.New("snapshot: missing environment cache directory")
+	return SetIDsAt(layout.LegacyStorage(cacheDir).Snapshots)
+}
+
+// SetIDsAt lists immutable snapshots without consulting the live cache.
+func SetIDsAt(snapshotsDir string) ([]string, error) {
+	if snapshotsDir == "" {
+		return nil, errors.New("snapshot: missing snapshot directory")
 	}
-	entries, err := os.ReadDir(setsDir(cacheDir))
+	entries, err := os.ReadDir(snapshotsDir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return []string{}, nil
 	}
@@ -145,7 +149,7 @@ func SetIDs(cacheDir string) ([]string, error) {
 }
 
 type importer struct {
-	cacheDir  string
+	paths     StoragePaths
 	inventory *device.Inventory
 	staging   *store.Store
 	set       Set
@@ -291,7 +295,7 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 			return m, false, nil, err
 		}
 	}
-	dst, err := deviceRoot(i.cacheDir, d)
+	dst, err := deviceRoot(i.paths.Cache, d)
 	if err != nil {
 		return m, false, nil, err
 	}
@@ -429,7 +433,7 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 		return m, row, nil
 	}
 	entry := config.Backup{Device: store.DeviceKey(d, d.Labels["view"]), Text: body, At: at, Source: "backup"}
-	changed, err := archive.Import(ctx, filepath.Join(i.cacheDir, "configurations"), entry, st == nil)
+	changed, err := archive.Import(ctx, i.paths.Configurations, entry, st == nil)
 	if err != nil {
 		i.failures = append(i.failures, fmt.Errorf("%s: %w", d.ID, err))
 	}
@@ -442,16 +446,22 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 // ImportSet canonicalizes external evidence once and merges observations into
 // the live cache by timestamp. A preview computes the same ID without writes.
 func ImportSet(ctx context.Context, cacheDir, environment string, inventory *device.Inventory, src string, preview bool) (ImportResult, *Set, error) {
-	i := importer{cacheDir: cacheDir, inventory: inventory, seen: make(map[netip.Addr]bool)}
+	return ImportSetAt(ctx, layout.LegacyStorage(cacheDir), environment, inventory, src, preview)
+}
+
+// ImportSetAt publishes a fixed set and updates the appropriate live evidence
+// using independent, explicitly resolved storage roots.
+func ImportSetAt(ctx context.Context, paths StoragePaths, environment string, inventory *device.Inventory, src string, preview bool) (ImportResult, *Set, error) {
+	i := importer{paths: paths, inventory: inventory, seen: make(map[netip.Addr]bool)}
 	i.set.Manifest = Manifest{Schema: Schema, Environment: environment, Members: []Member{}}
-	if cacheDir == "" || inventory == nil {
+	if paths.Cache == "" || paths.Configurations == "" || paths.Snapshots == "" || inventory == nil {
 		return i.result, nil, errors.New("snapshot: environment and inventory required")
 	}
 	dirs, err := List(src)
 	if err != nil {
 		return i.result, nil, err
 	}
-	root := setsDir(cacheDir)
+	root := paths.Snapshots
 	if !preview {
 		parent, err := store.Open(root)
 		if err != nil {
@@ -521,7 +531,7 @@ func (i *importer) finish(ctx context.Context, root string, preview bool) (Impor
 func (i *importer) installRuntime(ctx context.Context) error {
 	i.result.Updated = 0
 	for _, m := range i.set.Manifest.Members {
-		dst, err := deviceRoot(i.cacheDir, m.Device)
+		dst, err := deviceRoot(i.paths.Cache, m.Device)
 		if err != nil {
 			return err
 		}
@@ -548,7 +558,7 @@ func (i *importer) publish(ctx context.Context, dir string, manifest []byte) err
 	if err := os.Rename(i.set.root, dest); err != nil {
 		// A concurrent or earlier import may already own this immutable ID.
 		// Confirm its bodies still match before reporting a successful repeat.
-		old, openErr := OpenSet(ctx, i.cacheDir, i.set.ID)
+		old, openErr := OpenSetAt(ctx, dir, i.set.ID)
 		if openErr != nil {
 			return errors.Join(err, openErr)
 		}
@@ -570,7 +580,13 @@ func (i *importer) publish(ctx context.Context, dir string, manifest []byte) err
 // OpenBoundSet refuses replay after the inventory reassigns a management
 // address to a different device or configuration view.
 func OpenBoundSet(ctx context.Context, cacheDir, environment, id string, members *device.Inventory) (*Set, error) {
-	s, err := OpenSet(ctx, cacheDir, id)
+	return OpenBoundSetAt(ctx, layout.LegacyStorage(cacheDir).Snapshots, environment, id, members)
+}
+
+// OpenBoundSetAt requires both the selected environment and inventory identities
+// to match the immutable evidence in snapshotsDir.
+func OpenBoundSetAt(ctx context.Context, snapshotsDir, environment, id string, members *device.Inventory) (*Set, error) {
+	s, err := OpenSetAt(ctx, snapshotsDir, id)
 	if err != nil {
 		return nil, err
 	}

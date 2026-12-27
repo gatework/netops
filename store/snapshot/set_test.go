@@ -10,6 +10,8 @@ import (
 
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
 	"github.com/gatework/netops/v2/store/snapshot"
 )
 
@@ -89,5 +91,83 @@ func TestPinnedImport(t *testing.T) {
 	reassigned, _ := device.New([]device.Device{d})
 	if _, err := snapshot.OpenBoundSet(ctx, root, "lab", first.ID, reassigned); err == nil {
 		t.Fatal("replayed reassigned device")
+	}
+}
+
+func TestExplicitEvidenceRootsSurviveCacheRemoval(t *testing.T) {
+	ctx := t.Context()
+	dev := device.Device{ID: "sw", Name: "sw", Mgmt: netip.MustParseAddr("192.0.2.10"), Platform: "nxos"}
+	inv, _ := device.New([]device.Device{dev})
+	// No shared ancestor or conventional basename identifies either durable store.
+	paths := snapshot.StoragePaths{
+		Cache:          filepath.Join(t.TempDir(), "ephemeral"),
+		Snapshots:      filepath.Join(t.TempDir(), "fixed"),
+		Configurations: filepath.Join(t.TempDir(), "history"),
+	}
+	src := t.TempDir()
+	const body = "hostname sw\n"
+	if err := os.WriteFile(filepath.Join(src, "sw-192.0.2.10.txt"), []byte(body), 0600); err != nil {
+		t.Fatal(err)
+	}
+	importID := func(dir string, preview bool) string {
+		t.Helper()
+		_, set, err := snapshot.ImportSetAt(ctx, paths, "lab", inv, dir, preview)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return set.ID
+	}
+	id := importID(src, true)
+	for _, dir := range []string{paths.Cache, paths.Configurations, paths.Snapshots} {
+		if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("preview created %q: %v", dir, err)
+		}
+	}
+	for range 2 {
+		if importID(src, false) != id {
+			t.Fatal("configuration import ID changed")
+		}
+	}
+	raw := t.TempDir()
+	c := capture.Capture{Host: dev.Mgmt, Outputs: []capture.Output{{Command: "show clock", Raw: "one", RecordedAt: time.Unix(100, 0).UTC()}}}
+	if err := snapshot.WriteExport(ctx, filepath.Join(raw, dev.Mgmt.String()), "lab", dev, c); err != nil {
+		t.Fatal(err)
+	}
+	runtimeID := importID(raw, false)
+	if _, err := os.Stat(paths.Cache); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(paths.Cache); err != nil {
+		t.Fatal(err)
+	}
+	ids, err := snapshot.SetIDsAt(paths.Snapshots)
+	if err != nil || len(ids) != 2 {
+		t.Fatalf("published IDs %v: %v", ids, err)
+	}
+	for _, setID := range []string{id, runtimeID} {
+		set, err := snapshot.OpenBoundSetAt(ctx, paths.Snapshots, "lab", setID, inv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = set.VerifyMember(ctx, dev.Mgmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = snapshot.OpenBoundSetAt(ctx, paths.Snapshots, "other", id, inv); err == nil {
+		t.Fatal("accepted a snapshot in a different environment")
+	}
+	a, err := archive.OpenExisting(paths.Configurations)
+	if err != nil {
+		t.Fatal(err)
+	}
+	version, err := a.Latest(ctx, store.DeviceKey(dev, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.Get(ctx, version); err != nil || got != body {
+		t.Fatal("lost configuration archive", err)
+	}
+	if _, err = os.Stat(paths.Cache); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("offline replay recreated cache", err)
 	}
 }

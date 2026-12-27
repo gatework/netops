@@ -85,6 +85,9 @@ func validateFlags(cmd *cobra.Command) error {
 		return fmt.Errorf("%w: %w", ErrUsage, err)
 	}
 	flags := cmd.Flags()
+	if flags.Changed("environment") && flags.Lookup("environment").Value.String() == "" {
+		return WithIssue(fmt.Errorf("%w: --environment 不能为空", ErrUsage), "environment", "required")
+	}
 	if flags.Changed("select") || flags.Changed("exclude") {
 		if _, err := DeviceSelector(cmd); err != nil {
 			return err
@@ -144,7 +147,7 @@ var commonFlagUsage = map[string]string{
 	"select":      "纳入设备，可重复（名称、IP、网段、IP 范围、hostname=、vendor=、model=、site=、role=、label:键=值）",
 	"exclude":     "排除设备，与 --select 同语法，匹配任一条件即跳过",
 	"settings":    "读取指定的工具设置 YAML 文件",
-	"no-settings": "跳过自动发现的工具设置和凭据文件",
+	"no-settings": "仅跳过可选模块设置，保留环境配置与凭据",
 	"environment": "选择设备清单和缓存所属的环境",
 	"env-file":    "从指定文件读取设备凭据",
 	"snapshot":    "读取已导入的固定快照 ID",

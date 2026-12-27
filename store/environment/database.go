@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"time"
 
 	"modernc.org/sqlite"
@@ -32,6 +33,12 @@ var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 func Path(dataRoot, name string) (string, error) {
 	if dataRoot == "" || !validName.MatchString(name) {
 		return "", errors.New("environment: invalid data root or environment name")
+	}
+	if filepath.Base(dataRoot) == "environment.sqlite" && filepath.Base(filepath.Dir(dataRoot)) == "data" {
+		if n, err := DatabaseName(dataRoot); err != nil || n != name {
+			return "", errors.New("environment: database identity mismatch")
+		}
+		return dataRoot, nil
 	}
 	return filepath.Join(dataRoot, name+".sqlite"), nil
 }
@@ -216,4 +223,21 @@ func (s *DB) Write(ctx context.Context, f func(*sql.Tx) error) error {
 		return err
 	}
 	return errors.Join(tx.Commit())
+}
+
+// DatabaseName identifies a managed database or a legacy <name>.sqlite file.
+func DatabaseName(path string) (string, error) {
+	base := filepath.Base(path)
+	name := strings.TrimSuffix(base, ".sqlite")
+	if base == "environment.sqlite" && filepath.Base(filepath.Dir(path)) == "data" {
+		env := filepath.Dir(filepath.Dir(path))
+		if filepath.Base(filepath.Dir(env)) != "environments" {
+			return "", errors.New("environment: unexpected database location")
+		}
+		name = filepath.Base(env)
+	}
+	if !validName.MatchString(name) || !strings.HasSuffix(base, ".sqlite") {
+		return "", errors.New("environment: invalid database name")
+	}
+	return name, nil
 }

@@ -15,11 +15,16 @@ import (
 
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // CaptureSpool holds a live collector's bounded groups until the final receipts
 // are available. A zero value is ready to use by the collector's serial consumer.
-type CaptureSpool struct{ dir string }
+type CaptureSpool struct{ base, dir string }
+
+// NewCaptureSpool stages raw captures under a private per-module temporary
+// directory. Empty base preserves the standalone SDK's system temp default.
+func NewCaptureSpool(base string) CaptureSpool { return CaptureSpool{base: base} }
 
 // Put records one device's raw group, including partial responses.
 func (s *CaptureSpool) Put(ctx context.Context, c capture.Capture) (err error) {
@@ -33,7 +38,12 @@ func (s *CaptureSpool) Put(ctx context.Context, c capture.Capture) (err error) {
 		return errors.New("environment: capture has no host")
 	}
 	if s.dir == "" {
-		s.dir, err = os.MkdirTemp("", "gatework-capture-*")
+		if s.base != "" {
+			if err := disk.PrepareDir(s.base); err != nil {
+				return fmt.Errorf("environment: create staging directory: %w", err)
+			}
+		}
+		s.dir, err = os.MkdirTemp(s.base, "gatework-capture-*")
 		if err != nil {
 			return fmt.Errorf("environment: stage capture: %w", err)
 		}

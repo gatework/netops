@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gatework/netops/v2/internal/layout"
 	"github.com/gatework/netops/v2/store/environment"
 )
 
@@ -66,6 +67,18 @@ func (t Target) Recorder(env map[string]string) (func(string) (*Session, error),
 
 func (t Target) destination(env map[string]string, age time.Duration) (sink, error) {
 	dir := env["EXPECT_RECORD_DIR"]
+	if root := env["GATEWORK_HOME"]; root != "" {
+		name := cmp.Or(t.Environment, env["GATEWORK_ENVIRONMENT"], "default")
+		app := cmp.Or(t.Module, env["GATEWORK_MODULE"])
+		if dir != "" || !filepath.IsAbs(root) || !filepath.IsLocal(name) || name == "." || filepath.Base(name) != name || !filepath.IsLocal(app) || app == "." || filepath.Base(app) != app {
+			return nil, ErrConfig
+		}
+		p := layout.Environment{Dir: filepath.Join(root, "environments", name)}
+		if t.Module != "" {
+			return environment.TranscriptSink(p.Database(), name, t.Module, age), nil
+		}
+		return files((layout.Module{Environment: p, Name: app}).Recordings(), age), nil
+	}
 	if dir == "" && t.Module != "" {
 		name := cmp.Or(t.Environment, env["GATEWORK_ENVIRONMENT"], "default")
 		path, err := environment.Path(t.Root, name)

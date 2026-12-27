@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -35,6 +36,12 @@ func RunCommandProcess(commands func() *cobra.Command, run func(context.Context)
 // startup failures. bind must only inspect parsed flags and annotate the
 // disposable command. It must not run preflight, read settings or perform I/O.
 func RunBoundCommandProcess(commands func() *cobra.Command, bind func(*cobra.Command), run func(context.Context) int) int {
+	return RunAppProcess("", commands, bind, run)
+}
+
+// RunAppProcess is the native entry point for tools using the Gatework layout.
+// SDK callers keep RunCommandProcess and their explicitly injected settings.
+func RunAppProcess(app string, commands func() *cobra.Command, bind func(*cobra.Command), run func(context.Context) int) int {
 	// Keep a broken stdout pipe on the normal write-error path. Stopping
 	// notification restores the caller's signal handling after this run.
 	brokenPipe := make(chan os.Signal, 1)
@@ -43,24 +50,100 @@ func RunBoundCommandProcess(commands func() *cobra.Command, bind func(*cobra.Com
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	ctx = term.WithRequest(ctx)
-	level := os.Getenv("GATEWORK_LOG_LEVEL")
-	if _, err := bootstrap.OperationLogger(io.Discard, level); err != nil {
-		root := &cobra.Command{}
-		if commands != nil {
-			root = commands()
+	var opts bootstrap.ProcessOptions
+	if app != "" {
+		opts = ProcessOptions(commands, os.Args[1:])
+		if opts.Command == "help" || opts.Command == "completion" || len(os.Args) == 1 {
+			return term.RunQuiet(ctx, os.Stdin, os.Stderr, run)
 		}
-		if !MachineOutput(root, os.Args[1:]) {
-			_, _ = fmt.Fprintln(os.Stderr, invalidLogLevel)
-			return term.ExitUsage
+		if err := opts.Start(app); err != nil {
+			return startupFailure(ctx, commands, bind, err)
 		}
-		output := term.NewCommandOutput(os.Stdout)
-		output.SetRequestID(term.RequestID(ctx))
-		output.Failure(startupSchema(root, os.Args[1:], bind), term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
-		code := term.ExitUsage
-		output.Finish(&code)
-		return code
 	}
-	return runLogged(ctx, os.Stderr, level, func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
+	log, closeLog, err := opts.Logger(os.Stderr, app, os.Getenv("GATEWORK_LOG_LEVEL"))
+	if err != nil {
+		return startupFailure(ctx, commands, bind, err)
+	}
+	defer closeLog()
+	return withLog(ctx, log, func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
+}
+
+// Startup failures must use the same schema as a successfully dispatched
+// command. Only fixed field names may be included in a machine response.
+func startupFailure(ctx context.Context, commands func() *cobra.Command, bind func(*cobra.Command), err error) int {
+	root := &cobra.Command{}
+	if commands != nil {
+		root = commands()
+	}
+	field, _ := errors.AsType[bootstrap.FieldError](err)
+	if !MachineOutput(root, os.Args[1:]) {
+		if field == "GATEWORK_LOG_LEVEL" {
+			_, _ = fmt.Fprintln(os.Stderr, invalidLogLevel)
+		} else {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+		}
+		return term.ExitUsage
+	}
+	output := term.NewCommandOutput(os.Stdout)
+	output.SetRequestID(term.RequestID(ctx))
+	output.Failure(startupSchema(root, os.Args[1:], bind), term.Issue{Code: "invalid_config", Field: string(field)})
+	code := term.ExitUsage
+	output.Finish(&code)
+	return code
+}
+
+// ProcessOptions reads only the disposable command tree. Cobra resolves option
+// arity, aliases and "--" exactly as it will for the later dispatch. No pre-run
+// hooks execute here. Dispatch retains responsibility for flag syntax errors.
+func ProcessOptions(commands func() *cobra.Command, args []string) bootstrap.ProcessOptions {
+	var opts bootstrap.ProcessOptions
+	if len(args) == 0 {
+		return opts
+	}
+	opts.Command = "unknown"
+	if commands == nil {
+		return opts
+	}
+	root := commands()
+	// ExecuteC normally installs the root help command before calling Find.
+	root.InitDefaultHelpCmd()
+	cmd, rest, err := root.Find(args)
+	if err != nil || cmd == nil || cmd.DisableFlagParsing {
+		return opts
+	}
+	if cmd != root {
+		opts.Command = strings.ReplaceAll(strings.TrimPrefix(cmd.CommandPath(), root.Name()+" "), " ", ".")
+	}
+	cmd.InitDefaultHelpFlag()
+	cmd.InitDefaultVersionFlag()
+	if cmd.ParseFlags(rest) != nil {
+		return opts
+	}
+	flags := cmd.Flags()
+	if help, _ := flags.GetBool("help"); help {
+		opts.Command = "help"
+	} else if version, _ := flags.GetBool("version"); version && cmd == root {
+		opts.Command = "version"
+	}
+	opts.EnvironmentSet = flags.Changed("environment")
+	if opts.EnvironmentSet {
+		opts.Environment, _ = flags.GetString("environment")
+	}
+	return opts
+}
+
+// InvocationEnvironment selects the environment of a linked request. Bound
+// services keep their own environment even when callers supply flags.
+func InvocationEnvironment(commands func() *cobra.Command, args []string, bound string) string {
+	if bound != "" {
+		return bound
+	}
+	return ProcessOptions(commands, args).Environment
+}
+
+// IsNestedHelp checks a real help flag, not a flag value equal to --help.
+func IsNestedHelp(commands func() *cobra.Command, args []string) bool {
+	return len(args) >= 2 && ProcessOptions(commands, args).Command == "help"
 }
 
 // Identify the requested operation even when process logging is invalid.
@@ -74,6 +157,7 @@ func startupSchema(root *cobra.Command, args []string, bind func(*cobra.Command)
 		return root.Name() + ".v1"
 	}
 	if !cmd.DisableFlagParsing {
+		cmd.InitDefaultVersionFlag()
 		// A partial parse keeps the action preceding a malformed flag.
 		_ = cmd.ParseFlags(rest)
 		if version, _ := cmd.Flags().GetBool("version"); version && cmd == root {
@@ -114,6 +198,10 @@ func runLogged(ctx context.Context, diag io.Writer, level string, run func(conte
 		_, _ = fmt.Fprintln(diag, invalidLogLevel)
 		return term.ExitUsage
 	}
+	return withLog(ctx, log, run)
+}
+
+func withLog(ctx context.Context, log *slog.Logger, run func(context.Context) int) int {
 	if !log.Enabled(ctx, slog.LevelError) {
 		return run(ctx)
 	}

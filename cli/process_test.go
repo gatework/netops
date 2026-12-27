@@ -264,3 +264,22 @@ func TestOperationLoggerUsesOnlyProcessContext(t *testing.T) {
 		}
 	}
 }
+
+func TestParseNestedHelp(t *testing.T) {
+	commands := func() *cobra.Command {
+		root := &cobra.Command{Use: "netops"}
+		root.PersistentFlags().String("environment", "", "")
+		root.AddCommand(&cobra.Command{Use: "change", Run: func(*cobra.Command, []string) {}})
+		return root
+	}
+	for _, args := range [][]string{{"change", "--help"}, {"change", "-h"}} {
+		if !IsNestedHelp(commands, args) {
+			t.Fatal(args)
+		}
+	}
+	for _, args := range [][]string{{"change", "--environment", "--help"}, {"change", "--", "-h"}, {"change", "--help=false"}} {
+		if IsNestedHelp(commands, args) {
+			t.Fatal(args)
+		}
+	}
+}

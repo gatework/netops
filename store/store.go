@@ -283,3 +283,15 @@ func Name(key string) string {
 	}
 	return prefix + "-" + hex.EncodeToString(sum[:6])
 }
+
+// AttemptDir returns the relative attachment directory for a validated attempt.
+// File-based SDK stores outside a managed changes root retain their old prefix.
+func AttemptDir(root, module, id, legacy string) string {
+	changes := filepath.Dir(root)
+	data := filepath.Dir(changes)
+	env := filepath.Dir(data)
+	if filepath.Base(root) == module && filepath.Base(changes) == "changes" && filepath.Base(data) == "data" && filepath.Base(filepath.Dir(env)) == "environments" {
+		return filepath.Join("attempts", id)
+	}
+	return filepath.Join(legacy, id)
+}

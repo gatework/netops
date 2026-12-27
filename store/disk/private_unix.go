@@ -9,7 +9,7 @@ import (
 )
 
 func checkPrivate(dir string) error {
-	info, err := os.Stat(dir)
+	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
 	}

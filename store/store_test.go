@@ -102,3 +102,31 @@ func TestWriteJSONLimitPreservesPreviousDocument(t *testing.T) {
 		t.Fatalf("previous document: %d, %v", v, err)
 	}
 }
+
+func TestLocksRejectLinks(t *testing.T) {
+	t.Parallel()
+	for _, file := range []bool{false, true} {
+		root, out := t.TempDir(), t.TempDir()
+		st, err := store.Open(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		link, target := filepath.Join(root, ".locks"), out
+		if file {
+			if err := os.Mkdir(link, 0700); err != nil {
+				t.Fatal(err)
+			}
+			link = filepath.Join(link, store.Name("device")+".lock")
+			target = filepath.Join(out, "external")
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.Lock(t.Context(), "device", 0); !errors.Is(err, store.ErrUnsafe) {
+			t.Fatal(err)
+		}
+		if entries, err := os.ReadDir(out); err != nil || len(entries) > 0 {
+			t.Fatal("external lock", entries, err)
+		}
+	}
+}
