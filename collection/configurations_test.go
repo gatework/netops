@@ -67,6 +67,7 @@ func TestOfflineConfigurationReadsVerifiedEnvironment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	row.SessionIdentity, row.CollectionID = cache.IdentityMatched, "physical"
 	if err = backup.Finish(ctx, batch, []backup.FileReceipt{row}); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +77,20 @@ func TestOfflineConfigurationReadsVerifiedEnvironment(t *testing.T) {
 	obs, err := configs.Read(ctx, d, cache.ModeOffline)
 	if err != nil || obs.Text != raw || !obs.RecordedAt.Equal(first) || !obs.Cached || obs.Receipt.Source != cache.SourceStored {
 		t.Fatalf("unexpected environment observation: %v %+v", err, obs)
+	}
+	if !obs.Reusable(time.Now(), 2*time.Hour) || obs.Proof().CollectionID != "physical" {
+		t.Fatal("environment lost verified session")
+	}
+	rejected := backup.FileReceipt{Selection: backup.Target(d), SessionIdentity: cache.IdentityMismatch, CollectionID: "other", Status: "failed", Source: cache.SourceUnavailable}
+	if err = backup.Finish(ctx, batch, []backup.FileReceipt{rejected}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = environment.PublishBackup(ctx, env.DataRoot(), profile.Name, "baseline", batch.Root(), first.Add(time.Minute), first.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	obs, err = configs.Read(ctx, d, cache.ModeOffline)
+	if err != nil || obs.Text != raw || obs.Reusable(time.Now(), 2*time.Hour) || obs.Attempt == nil || !obs.Attempt.Failed() || obs.Attempt.Receipt.Identity != cache.IdentityMismatch {
+		t.Fatalf("last failure did not block reuse of previous configuration: %+v, %v", obs, err)
 	}
 	if _, err = os.Stat(profile.CacheDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("offline read created legacy storage: %v", err)

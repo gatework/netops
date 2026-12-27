@@ -119,9 +119,22 @@ func TestConfigurationRefreshLifecycle(t *testing.T) {
 	if row.Configuration == nil || row.Configuration.Checked != live.RecordedAt || row.Refresh.LastSuccess != live.RecordedAt || row.Refresh.Receipt.Source != cache.SourceUnavailable || !row.Refresh.Receipt.Dimensions[0].ObservedAt.IsZero() || stale.Receipt.Source != cache.SourceFallback || stale.Receipt.Dimensions[0].ObservedAt != live.RecordedAt {
 		t.Fatal("fallback receipt or observation time")
 	}
-	fresh, err := observe(cache.ModeAuto, time.Hour, nil)
-	if err != nil || fresh.Receipt.Source != cache.SourceReused || fresh.Attempt.LastAttempt != row.Refresh.LastAttempt {
-		t.Fatal("fresh hit changed the failed attempt")
+	// Extending the TTL cannot turn a failed refresh into a cache hit.
+	// Without a reader there is no new attempt to report.
+	if got, err := observe(cache.ModeAuto, time.Hour, nil); err == nil || got.Text != "" || read().Refresh.LastAttempt != row.Refresh.LastAttempt {
+		t.Fatal("automatic read concealed or replaced a failed attempt")
+	}
+	retried := false
+	fallback, err := observe(cache.ModeAuto, time.Hour, func(ctx context.Context) (string, error) {
+		retried = true
+		return fail(ctx)
+	})
+	if err != nil || !retried || !errors.Is(fallback.RefreshError, denied) || !fallback.Cached || fallback.Receipt.Source != cache.SourceFallback || fallback.RecordedAt != live.RecordedAt || fallback.Text != live.Text {
+		t.Fatal("failed retry must preserve the original observation as a fallback")
+	}
+	row = read()
+	if row.Refresh.Failure != failure.CodeAuth || row.Refresh.LastAttempt != fallback.Attempt.LastAttempt || row.Refresh.LastSuccess != live.RecordedAt || row.Configuration.Checked != live.RecordedAt {
+		t.Fatal("status lost the failed retry or advanced the observation time")
 	}
 	strict, err := observe(cache.ModeLive, time.Hour, fail)
 	if !errors.Is(err, denied) || strict.Text != "" || strict.Attempt.Receipt.Source != cache.SourceUnavailable {
@@ -138,5 +151,9 @@ func TestConfigurationRefreshLifecycle(t *testing.T) {
 	row = read()
 	if row.Refresh.Failed() || row.Refresh.Receipt.Source != cache.SourceCollected || row.Refresh.LastSuccess != recovered.RecordedAt || row.Configuration.Version.Seq != 1 || row.Configuration.Checked != recovered.RecordedAt {
 		t.Fatal("unchanged recovery did not replace failure atomically")
+	}
+	fresh, err := observe(cache.ModeAuto, time.Hour, nil)
+	if err != nil || !fresh.Cached || fresh.Receipt.Source != cache.SourceReused || fresh.RefreshError != nil || fresh.RecordedAt != recovered.RecordedAt || fresh.Attempt.LastAttempt != row.Refresh.LastAttempt || read().Refresh.LastAttempt != row.Refresh.LastAttempt {
+		t.Fatal("fresh hit after recovery changed the successful attempt")
 	}
 }

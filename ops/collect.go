@@ -141,8 +141,8 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	} else {
 		opErr, closeErr = r.Dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
 			var err error
-			fresh, err = collectCommands(ctx, s, d, commands)
-			if err = errors.Join(err, checkCommands(fresh, commands)); err != nil {
+			fresh, err = runPlan(ctx, s, d, r.Probes, r.Dimensions, commands)
+			if err != nil {
 				return err
 			}
 			return collectOptional(ctx, s, d, r.Probes, &fresh)
@@ -174,6 +174,9 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	// have their own fields as well as entries in the batch codes.
 	err := errors.Join(opErr, hookErr, closeErr, storageError(saveErr))
 	receipt := Receipt(d, r.Probes, r.Dimensions, fresh, source, err)
+	if len(commands) > 0 {
+		receipt.LastAttempt = started
+	}
 	receipt.Snapshot = report
 	receipt.Stored = saveErr == nil && len(report) == len(fresh.Outputs) && report.Stored()
 	receipt.CloseFailure = failure.Primary(closeErr)
@@ -232,7 +235,7 @@ func collectOptional(ctx context.Context, s Session, d device.Device, p Probes, 
 	if len(commands) == 0 {
 		return nil
 	}
-	part, err := collectCommands(ctx, s, d, commands)
+	part, err := CollectStage(ctx, s, d, commands)
 	fresh.Outputs = append(fresh.Outputs, part.Outputs...)
 	// Rejected or unavailable supplementary reads leave the required
 	// evidence usable. Identity, contract, budget and cancellation errors are fatal.

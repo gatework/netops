@@ -30,6 +30,9 @@ var ErrNotFound = config.ErrNotArchived
 type index struct {
 	Schema int    `json:"schema"`
 	Device string `json:"device"`
+	// Proof belongs to Checked, independently of any later failed attempt.
+	Proof     *cache.CommandReceipt `json:"proof,omitempty"`
+	ProofName string                `json:"proof_name,omitempty"`
 	// Checked is when the latest backup was taken, changed or not.
 	Checked  time.Time        `json:"checked,omitzero"`
 	Attempt  *cache.Status    `json:"attempt,omitempty"`
@@ -73,6 +76,7 @@ func (a *Archive) Put(ctx context.Context, e config.Backup) (config.Archived, er
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		return config.Archived{}, err
 	}
+	idx.Proof, idx.ProofName = nil, ""
 	return a.putLocked(ctx, e, idx, "")
 }
 
@@ -263,6 +267,6 @@ func (a *Archive) writeIndex(ctx context.Context, idx index) error {
 	if !idx.valid() {
 		return errors.New("archive: invalid index")
 	}
-	_, err := a.st.WriteJSON(ctx, indexPath(idx.Device), idx)
+	_, err := a.st.WriteJSONLimit(ctx, indexPath(idx.Device), idx, store.DefaultLimit)
 	return err
 }

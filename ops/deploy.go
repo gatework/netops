@@ -94,14 +94,15 @@ type DeployRequest[C any] struct {
 
 // Outcome is the result of one device.
 type Outcome struct {
-	err        error
-	Device     device.Device    `json:"device"`
-	Plan       string           `json:"plan"`
-	Record     apply.Record     `json:"record"`
-	Health     *health.Decision `json:"health,omitempty"`
-	Checkpoint string           `json:"checkpoint,omitempty"`
-	RolledBack bool             `json:"rolled_back,omitempty"`
-	Saved      bool             `json:"saved,omitempty"`
+	err         error
+	Device      device.Device    `json:"device"`
+	Plan        string           `json:"plan"`
+	Record      apply.Record     `json:"record"`
+	Health      *health.Decision `json:"health,omitempty"`
+	Checkpoint  string           `json:"checkpoint,omitempty"`
+	RolledBack  bool             `json:"rolled_back,omitempty"`
+	SaveReceipt *SaveReceipt     `json:"save_receipt,omitempty"`
+	Saved       bool             `json:"saved,omitempty"`
 	// Codes classify failures outside apply: health, checkpoint, rollback,
 	// save.
 	Codes []failure.Code `json:"codes,omitempty"`
@@ -110,6 +111,10 @@ type Outcome struct {
 func cloneOutcome(o Outcome) Outcome {
 	o.Device = o.Device.Clone()
 	o.Record = o.Record.Clone()
+	if o.SaveReceipt != nil {
+		receipt := *o.SaveReceipt
+		o.SaveReceipt = &receipt
+	}
 	o.Codes = slices.Clone(o.Codes)
 	if o.Health != nil {
 		h := *o.Health
@@ -471,6 +476,10 @@ func (r DeployRequest[C]) device(ctx context.Context, p *change.Plan[C], journal
 		})
 	}
 	o.Record, o.err = a.Finalize(ctx, stage, opErr, closeErr)
+	if o.Record.SaveReceipt != nil {
+		receipt := *o.Record.SaveReceipt
+		o.SaveReceipt = &receipt
+	}
 	o.Codes = failure.Classify(o.err)
 	for _, step := range o.Record.Steps {
 		if step.Stage == apply.StageCheckpoint && step.Acked {
@@ -521,7 +530,7 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 		}
 	}
 	if r.Save {
-		return apply.StageSave, a.Save(ctx, sess.persist)
+		return apply.StageSave, a.SaveWithReceipt(ctx, sess.persist)
 	}
 	return apply.StageVerify, nil
 }

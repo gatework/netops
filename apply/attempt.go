@@ -170,10 +170,8 @@ func (e *execution[C]) execute(ctx context.Context, s Session[C]) error {
 		return nil
 	}
 	if e.saveOnly != "" {
-		saver, ok := s.(interface {
-			SaveReviewed(ctx context.Context, digest evidence.Digest) error
-		})
-		if !ok {
+		save := e.reviewedSave(s)
+		if save == nil {
 			return e.fail(StagePrecheck, failure.New(failure.CodeUnsupported, "save"))
 		}
 		// No writes preceded this read. The verified running digest is not
@@ -182,7 +180,7 @@ func (e *execution[C]) execute(ctx context.Context, s Session[C]) error {
 		if err != nil || e.rec.Observed != e.rec.Identity.Baseline {
 			return e.fail(StageVerify, change.ErrUnverified)
 		}
-		if err := e.step(ctx, StageSave, string(e.saveOnly), func(ctx context.Context) error { return saver.SaveReviewed(ctx, e.saveOnly) }); err != nil {
+		if err := e.step(ctx, StageSave, string(e.saveOnly), save); err != nil {
 			return err
 		}
 		e.rec.Status = StatusVerified
@@ -304,6 +302,41 @@ func (a *Attempt[C]) Checkpoint(ctx context.Context, name string, fn func(contex
 		return ErrProtocol
 	}
 	return e.step(ctx, StageCheckpoint, name, fn)
+}
+
+func (e *execution[C]) reviewedSave(session any) func(context.Context) error {
+	switch saver := session.(type) {
+	case interface {
+		SaveReviewedWithReceipt(ctx context.Context, digest evidence.Digest) (SaveReceipt, error)
+	}:
+		return func(ctx context.Context) error {
+			return e.saved(saver.SaveReviewedWithReceipt(ctx, e.saveOnly))
+		}
+	case interface {
+		SaveReviewed(ctx context.Context, digest evidence.Digest) error
+	}:
+		return func(ctx context.Context) error { return saver.SaveReviewed(ctx, e.saveOnly) }
+	}
+	return nil
+}
+
+func (e *execution[C]) saved(receipt SaveReceipt, err error) error {
+	e.rec.SaveReceipt = &receipt
+	if err == nil && (!receipt.Attempted || !receipt.Sent || !receipt.Confirmed || receipt.Uncertain) {
+		return change.ErrUnverified
+	}
+	return err
+}
+
+// SaveWithReceipt records the device response with the acknowledged or
+// uncertain step. The callback runs only after durable intent and authorization.
+func (a *Attempt[C]) SaveWithReceipt(ctx context.Context, fn func(context.Context) (SaveReceipt, error)) error {
+	if fn == nil {
+		return ErrProtocol
+	}
+	return a.Save(ctx, func(ctx context.Context) error {
+		return a.state.saved(fn(ctx))
+	})
 }
 
 // Save journals one save after successful verification, before finalization.

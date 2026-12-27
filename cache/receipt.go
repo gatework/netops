@@ -78,6 +78,9 @@ const (
 
 // Receipt reports the evidence and persistence outcome for one selected device.
 type Receipt struct {
+	// LastAttempt is the start of the last known collection attempt for this
+	// device. Reusing or publishing an observation never advances it.
+	LastAttempt    time.Time      `json:"last_attempt,omitzero"`
 	Identity       IdentityStatus `json:"identity,omitempty"`
 	CloseFailure   failure.Code   `json:"close_failure,omitempty"`
 	StorageFailure failure.Code   `json:"storage_failure,omitempty"`

@@ -148,6 +148,9 @@ func (e execution) transition(ctx context.Context, tx *sql.Tx, prev, next apply.
 		}
 		return nil
 	}
+	if prev.SaveReceipt != nil && (next.SaveReceipt == nil || *prev.SaveReceipt != *next.SaveReceipt) {
+		return errors.New("journal: lost save receipt")
+	}
 	if prev.Identity.PlanDigest != next.Identity.PlanDigest || prev.Identity.Baseline != next.Identity.Baseline ||
 		next.Acked < prev.Acked || !validCorrection(prev, next) ||
 		(prev.Status == apply.StatusExecuting && next.Status == apply.StatusPlanned) {

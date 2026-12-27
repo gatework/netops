@@ -169,3 +169,31 @@ func TestImportValidatesWholeRuntimeSetBeforePromotion(t *testing.T) {
 		})
 	}
 }
+
+func TestReadExportEnforcesScopeAndCompleteness(t *testing.T) {
+	t.Parallel()
+	dev := device.Device{ID: "edge", Mgmt: host, Platform: "switch", Labels: map[string]string{"view": "a"}}
+	src := t.TempDir()
+	currentExport(t, src, dev)
+	path := filepath.Join(src, host.String())
+	got, err := snapshot.ReadExport(t.Context(), path, "lab", dev)
+	if err != nil || len(got.Outputs) != 2 || got.Outputs[0].Identity != evidence.IdentityUnavailable || got.Outputs[1].Identity != evidence.IdentityMismatch {
+		t.Fatalf("unverified identity: %v", err)
+	}
+	reject := func(scope string, d device.Device) {
+		t.Helper()
+		c, err := snapshot.ReadExport(t.Context(), path, scope, d)
+		if err == nil || !c.Empty() {
+			t.Fatal("accepted mismatched or incomplete evidence")
+		}
+	}
+	reject("other", dev)
+	other := dev.Clone()
+	other.Labels["view"] = "b"
+	reject("lab", other)
+	other = dev.Clone()
+	other.ID = "different"
+	reject("lab", other)
+	corruptExport(t, path, "sha256", evidence.DigestString("tampered"))
+	reject("lab", dev)
+}

@@ -110,7 +110,7 @@ func (o *CommandOutput) WriteOutcome(doc map[string]any) error {
 		return io.ErrClosedPipe
 	}
 	err := WriteOutcome(o.dst, doc)
-	if !errors.Is(err, ErrResultLimit) {
+	if !errors.Is(err, ErrResultLimit) && !errors.Is(err, ErrResultEncoding) {
 		o.wrote = true
 		if status, _ := doc["status"].(string); slices.Contains(Statuses(), status) {
 			o.final = status
@@ -170,17 +170,7 @@ func (o *CommandOutput) Finish(code *int) {
 		doc["freshness"] = d.Freshness
 	}
 	if err := WriteOutcome(o.dst, doc); err != nil {
-		o.lost = true
-		*code = ExitError
-		if o.sent {
-			*code = ExitUndecided
-		}
-		if errors.Is(err, ErrResultLimit) {
-			o.schema = d.Schema
-			o.issue = Issue{Code: "limit_exceeded"}
-			o.final = o.failureStatus(*code)
-			o.lost = o.writeFailure(*code) != nil
-		}
+		o.finishFailure(code, d.Schema, err)
 	}
 }
 
@@ -207,6 +197,26 @@ func (o *CommandOutput) WriteDocument(d Document) error {
 		}
 	}
 	return nil
+}
+
+// Only errors known to occur before delivery permit a diagnostic document.
+func (o *CommandOutput) finishFailure(code *int, schema string, err error) {
+	o.lost = true
+	*code = ExitError
+	if o.sent || o.final == "needs_review" {
+		*code = ExitUndecided
+	}
+	switch {
+	case errors.Is(err, ErrResultLimit):
+		o.issue = Issue{Code: "limit_exceeded"}
+	case errors.Is(err, ErrResultEncoding):
+		o.issue = Issue{Code: "invalid_result"}
+	default:
+		return
+	}
+	o.schema = schema
+	o.final = o.failureStatus(*code)
+	o.lost = o.writeFailure(*code) != nil
 }
 
 func writeBytes(w io.Writer, b []byte) error {

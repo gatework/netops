@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io/fs"
 	"strings"
+	"time"
 
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store/archive"
 )
 
@@ -21,8 +23,15 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 	key := cache.DeviceKey(d, d.Labels["view"])
 	var result archive.Observation
 	err := Read(ctx, path, func(db *sql.DB) error {
+		failed, err := lastConfigurationFailure(ctx, db, key)
+		if err != nil {
+			return err
+		}
+		if failed.Failed() {
+			result.Attempt = &failed
+		}
 		var id string
-		err := db.QueryRowContext(ctx, `SELECT o.collection_id FROM observations o JOIN private_outputs p USING(observation_id) JOIN coverage c USING(collection_id,device_key)
+		err = db.QueryRowContext(ctx, `SELECT o.collection_id FROM observations o JOIN private_outputs p USING(observation_id) JOIN coverage c USING(collection_id,device_key)
    WHERE o.device_key=? AND c.dimension='configuration' AND c.status='complete' AND o.status='complete' AND p.command='running-config' AND o.observed_at=c.observed_at
    ORDER BY o.observed_at DESC,o.collection_id DESC LIMIT 1`, key).Scan(&id)
 		if err != nil {
@@ -32,35 +41,80 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 		if err != nil {
 			return err
 		}
-		out, ok := m.Capture.Answer("running-config")
-		if !ok || !m.Receipt.BatchStored || m.Receipt.DeviceKey() != key || out.RecordedAt.IsZero() || strings.TrimSpace(out.Raw) == "" {
-			return errors.New("environment: invalid stored configuration")
+		result, err = storedConfiguration(m, d, key)
+		if err == nil && failed.Failed() && !failed.LastAttempt.Before(result.RecordedAt) {
+			failed.LastSuccess = result.RecordedAt
+			result.Attempt = &failed
 		}
-		for _, dim := range m.Receipt.Dimensions {
-			if dim.Dimension != "configuration" || !dim.Status.Complete() || len(dim.Commands) != 1 {
-				continue
-			}
-			cmd := dim.Commands[0]
-			if cmd.Command == out.Command && cmd.Digest == out.Digest() && cmd.ObservedAt.Equal(out.RecordedAt) && cmd.Failure == "" {
-				r := m.Receipt.Clone()
-				r.Source = cache.SourceStored
-				for i := range r.Dimensions {
-					r.Dimensions[i].Source = cache.SourceStored
-					for j := range r.Dimensions[i].Commands {
-						r.Dimensions[i].Commands[j].Source = cache.SourceStored
-					}
-				}
-				result = archive.Observation{Text: out.Raw, Digest: cmd.Digest, RecordedAt: out.RecordedAt, Cached: true, Receipt: &r}
-				return nil
-			}
-		}
-		return errors.New("environment: configuration evidence does not match receipt")
+		return err
 	})
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, fs.ErrNotExist) {
-		return archive.Observation{}, archive.ErrNotFound
+		return result, archive.ErrNotFound
 	}
 	if err != nil {
 		return archive.Observation{}, err
 	}
 	return result, nil
+}
+
+func storedConfiguration(m Member, d device.Device, key string) (archive.Observation, error) {
+	if m.Receipt.Identity == cache.IdentityMatched && !strings.EqualFold(m.Device.Name, d.Name) {
+		return archive.Observation{}, failure.New(failure.CodeDrifted, "configuration identity").Because("identity_mismatch")
+	}
+	out, ok := m.Capture.Answer("running-config")
+	if !ok || out.Identity == cache.IdentityMismatch || !m.Receipt.BatchStored || m.Receipt.DeviceKey() != key || out.RecordedAt.IsZero() || strings.TrimSpace(out.Raw) == "" {
+		return archive.Observation{}, errors.New("environment: invalid stored configuration")
+	}
+	for _, dim := range m.Receipt.Dimensions {
+		if dim.Dimension != "configuration" || !dim.Status.Complete() || len(dim.Commands) != 1 {
+			continue
+		}
+		cmd := dim.Commands[0]
+		if cmd.Identity != out.Identity || cmd.CollectionID != out.CollectionID || cmd.Command != out.Command || cmd.Digest != out.Digest() || !cmd.ObservedAt.Equal(out.RecordedAt) || cmd.Failure != "" {
+			continue
+		}
+		// Retain only the dimension this read actually used. A fallback
+		// remains ineligible for reuse even after a round trip to disk.
+		r := m.Receipt.Clone()
+		r.Source = cache.SourceStored
+		if cmd.Source == cache.SourceFallback {
+			r.Source = cache.SourceFallback
+		}
+		dim.Source, cmd.Source = r.Source, r.Source
+		dim.Commands = []cache.CommandReceipt{cmd}
+		r.Dimensions = []cache.DimensionReceipt{dim}
+		return archive.Observation{Text: out.Raw, Digest: cmd.Digest, RecordedAt: out.RecordedAt, Cached: true, Receipt: &r}, nil
+	}
+	return archive.Observation{}, errors.New("environment: configuration evidence does not match receipt")
+}
+
+// A failed backup has no body and cannot appear in the observations query.
+// Keep that failure separate from the last usable configuration. Republishing
+// an older body must not reset the freshness clock or hide a later failure.
+func lastConfigurationFailure(ctx context.Context, db *sql.DB, key string) (cache.Status, error) {
+	var id, stamp string
+	err := db.QueryRowContext(ctx, `SELECT c.collection_id,coalesce(nullif(c.finished_at,''),c.started_at)
+	FROM members m JOIN collections c USING(collection_id) JOIN coverage v USING(collection_id,device_key)
+	WHERE m.device_key=? AND v.dimension='configuration' AND v.status='failed' AND m.failure!=''
+	ORDER BY 2 DESC,c.collection_id DESC LIMIT 1`, key).Scan(&id, &stamp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return cache.Status{}, nil
+	}
+	if err != nil {
+		return cache.Status{}, fmt.Errorf("environment: configuration failure lookup: %w", err)
+	}
+	at, err := time.Parse(time.RFC3339Nano, stamp)
+	if err != nil {
+		return cache.Status{}, integrityError("invalid_configuration_time")
+	}
+	m, err := loadMember(ctx, db, id, key)
+	if err != nil {
+		return cache.Status{}, err
+	}
+	for _, dim := range m.Receipt.Dimensions {
+		if dim.Dimension == "configuration" && len(dim.Commands) == 1 && dim.Commands[0].Command == "running-config" && m.Receipt.Failure.Valid() {
+			return cache.Status{LastAttempt: at, Failure: m.Receipt.Failure, Receipt: &m.Receipt}, nil
+		}
+	}
+	return cache.Status{}, nil
 }

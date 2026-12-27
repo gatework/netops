@@ -48,13 +48,12 @@ func invalidSaveReview() error {
 	return failure.Wrap(failure.CodeInvalid, "ops: deploy", apply.ErrProtocol).Because("invalid_save_review")
 }
 
-func (a sessionApplier[C]) persist(ctx context.Context) error {
+func (a sessionApplier[C]) persist(ctx context.Context) (SaveReceipt, error) {
 	saver, ok := a.s.(ReviewedSaver)
 	if !ok || !a.procedure.Valid() {
-		return failure.New(failure.CodeUnsupported, "reviewed save")
+		return SaveReceipt{}, failure.New(failure.CodeUnsupported, "reviewed save")
 	}
-	_, err := ConfirmSave(ctx, saver, a.procedure)
-	return err
+	return ConfirmSave(ctx, saver, a.procedure)
 }
 
 // ConfirmSave dispatches one reviewed save after the caller has durably

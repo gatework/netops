@@ -11,6 +11,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/store"
@@ -71,6 +72,13 @@ func (idx index) valid() bool {
 	}
 	if st := idx.Attempt; st != nil && (st.LastAttempt.IsZero() || st.Receipt == nil || st.Receipt.DeviceKey() != idx.Device || st.Receipt.Device.Validate() != nil) {
 		return false
+	}
+	if p := idx.Proof; p != nil {
+		if len(idx.Versions) == 0 || p.Command != "running-config" || p.Source != cache.SourceCollected || p.Failure != "" ||
+			!p.ObservedAt.Equal(idx.Checked) || p.Digest != idx.Versions[len(idx.Versions)-1].Digest ||
+			p.CollectionID == "" || !p.Identity.Valid() || p.Identity == evidence.IdentityMismatch {
+			return false
+		}
 	}
 	if len(idx.Versions) == 0 {
 		return idx.Checked.IsZero() && idx.Attempt != nil && idx.Attempt.Failed()

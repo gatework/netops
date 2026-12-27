@@ -65,7 +65,13 @@ func Import(ctx context.Context, root string, e config.Backup, preview bool) (bo
 			return false, err
 		}
 	}
+	// An independent import is still available in its pinned set. It must
+	// not displace a successfully matched physical observation.
+	if idx.Proof != nil && idx.Proof.Identity == cache.IdentityMatched {
+		return false, nil
+	}
 	if !preview {
+		idx.Proof, idx.ProofName = nil, "" // An imported file cannot attest a live session.
 		if _, err := a.putLocked(ctx, e, idx, e.Normalized); err != nil {
 			return false, err
 		}
@@ -84,8 +90,9 @@ func OpenExisting(root string) (*Archive, error) {
 
 // Head describes the latest committed version and when it was last observed.
 type Head struct {
-	Version config.Version `json:"version"`
-	Checked time.Time      `json:"checked"`
+	Proof   *cache.CommandReceipt `json:"proof,omitempty"`
+	Version config.Version        `json:"version"`
+	Checked time.Time             `json:"checked"`
 }
 
 // Head reads version metadata and observation time from one committed index.
@@ -111,5 +118,5 @@ func (a *Archive) Status(ctx context.Context, key string) (*Head, *cache.Status,
 	if len(idx.Versions) == 0 {
 		return nil, idx.Attempt, nil
 	}
-	return &Head{Version: idx.Versions[len(idx.Versions)-1], Checked: idx.Checked}, idx.Attempt, nil
+	return &Head{Proof: idx.Proof, Version: idx.Versions[len(idx.Versions)-1], Checked: idx.Checked}, idx.Attempt, nil
 }

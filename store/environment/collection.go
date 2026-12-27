@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
-	"strconv"
 	"time"
 
 	"github.com/gatework/netops/v2/cache"
@@ -67,7 +66,7 @@ func utc(t time.Time) string {
 
 // ObservationID is stable for an output's zero-based position within this device's run.
 func ObservationID(collection, key string, sequence int) string {
-	return string(evidence.NewHasher("command-observation-v1").String("collection", collection).String("device", key).String("sequence", strconv.Itoa(sequence)).Sum())
+	return evidence.ObservationID(collection, key, sequence)
 }
 
 // Save publishes a collection and its evidence together. Retrying the same

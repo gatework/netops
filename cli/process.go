@@ -48,12 +48,32 @@ func RunCommandProcess(commands func() *cobra.Command, run func(context.Context)
 		}
 		output := term.NewCommandOutput(os.Stdout)
 		output.SetRequestID(term.RequestID(ctx))
-		output.Failure(filepath.Base(os.Args[0])+".settings.v1", term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
+		output.Failure(startupSchema(root, os.Args[1:]), term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
 		code := term.ExitUsage
 		output.Finish(&code)
 		return code
 	}
 	return runLogged(ctx, os.Stderr, level, func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
+}
+
+// Identify the requested operation even when process logging is invalid.
+// Only inspect the disposable Cobra tree. Never execute pre-run hooks.
+func startupSchema(root *cobra.Command, args []string) string {
+	if root.Name() == "" {
+		return filepath.Base(os.Args[0]) + ".settings.v1"
+	}
+	cmd, rest, err := root.Find(args)
+	if err != nil || cmd == nil {
+		return root.Name() + ".v1"
+	}
+	if !cmd.DisableFlagParsing {
+		// A partial parse keeps the action preceding a malformed flag.
+		_ = cmd.ParseFlags(rest)
+		if version, _ := cmd.Flags().GetBool("version"); version && cmd == root {
+			return root.Name() + ".version.v1"
+		}
+	}
+	return resultSchema(cmd)
 }
 
 const invalidLogLevel = "GATEWORK_LOG_LEVEL 仅允许 off、debug、info、warn 或 error"

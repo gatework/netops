@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"time"
 )
 
@@ -174,4 +175,9 @@ func nonNil[S ~[]E, E any](s S) S {
 		return S{}
 	}
 	return s
+}
+
+// ObservationID identifies one command in a device collection, independent of storage.
+func ObservationID(collection, key string, sequence int) string {
+	return string(NewHasher("command-observation-v1").String("collection", collection).String("device", key).String("sequence", strconv.Itoa(sequence)).Sum())
 }

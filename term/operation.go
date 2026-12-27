@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// ErrResultEncoding is raised before any bytes reach the output writer.
+var ErrResultEncoding = errors.New("term: cannot encode operation result")
+
 // ErrResultLimit rejects an oversized result before a partial JSON write.
 var ErrResultLimit = errors.New("term: result limit exceeded")
 
@@ -122,7 +125,7 @@ func WriteOutcome(w io.Writer, doc map[string]any) error {
 	}
 	body, err := json.Marshal(doc)
 	if err != nil {
-		return err
+		return errors.Join(ErrResultEncoding, err)
 	}
 	if len(body)+1 > 32<<20 {
 		return ErrResultLimit

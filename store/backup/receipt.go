@@ -25,7 +25,9 @@ const (
 )
 
 type receipt struct {
-	Identity           *device.Device `json:"device"`
+	SessionIdentity    cache.IdentityStatus `json:"identity,omitempty"`
+	CollectionID       string               `json:"collection_id,omitempty"`
+	Identity           *device.Device       `json:"device"`
 	Source             cache.Source
 	Format             string
 	TimeBasis          string `json:"time_basis"`
@@ -132,34 +134,57 @@ func (rs receipts) match(e Entry) Record {
 	case row.Identity != nil && !e.matchesCompanion(row.Identity.Normalize()):
 		r.Status, r.Reason = StatusConflict, "receipt_identity"
 	default:
-		r.identityVerified = e.identity != nil && e.identity.ID != "" && row.Identity != nil && row.Identity.ID != ""
-		r.Source, r.Format = row.Source, row.Format
-		switch row.Status {
-		case "backed_up":
-			r.CapturedAt, _ = time.Parse(time.RFC3339Nano, row.FinishedAt)
-			r.TimeBasis = row.TimeBasis
-			if r.TimeBasis == "" {
-				r.TimeBasis = timeObservation
-			}
-			if !matchesFile(row.Path, e.File) || row.Bytes == nil || *row.Bytes < 0 ||
-				!evidence.Digest(row.Digest).Valid() || r.CapturedAt.IsZero() || row.ErrorCode != "" {
-				r.Status, r.Reason = StatusInvalid, "invalid_receipt"
-				return r
-			}
-			r.Status, r.Bytes, r.Digest = StatusAvailable, *row.Bytes, row.Digest
-		case "missing", "invalid", "conflict":
-			r.Status = Status(row.Status)
-			r.Reason = collectorReason(row.ErrorCode)
-		case "failed", "saved_with_error":
-			r.Status, r.Reason = StatusMissing, collectorReason(row.ErrorCode)
-		case "filtered", "unsupported_vendor", "sample_limit", "invalid_address", "remote_filename_collision", "skipped":
-			r.Status, r.Reason = StatusMissing, "collection_skipped"
-			if code := failure.Code(row.ErrorCode); code.Valid() {
-				r.Reason = string(code)
-			}
-		default:
-			r.Status, r.Reason = StatusInvalid, "invalid_receipt"
+		return row.bind(e)
+	}
+	return r
+}
+
+func (row receipt) bind(e Entry) Record {
+	r := Record{Entry: e}
+	r.identityVerified = e.identity != nil && e.identity.ID != "" && row.Identity != nil && row.Identity.ID != ""
+	switch {
+	case row.SessionIdentity != "" && !row.SessionIdentity.Valid(), row.SessionIdentity == "" && row.CollectionID != "":
+		r.Status, r.Reason = StatusInvalid, "invalid_receipt"
+		return r
+	case row.SessionIdentity == cache.IdentityMatched && (!r.identityVerified || row.CollectionID == ""):
+		r.Status, r.Reason = StatusInvalid, "invalid_receipt"
+		return r
+	}
+	r.SessionIdentity, r.CollectionID = row.SessionIdentity, row.CollectionID
+	r.Source, r.Format = row.Source, row.Format
+	if row.SessionIdentity == cache.IdentityMismatch {
+		r.Status, r.Reason = StatusConflict, "identity_mismatch"
+		return r
+	}
+	if row.SessionIdentity == cache.IdentityUnavailable && row.Status == "failed" && row.ErrorCode == string(failure.CodeIncomplete) {
+		r.Status, r.Reason = StatusMissing, "identity_unavailable"
+		return r
+	}
+	switch row.Status {
+	case "backed_up":
+		r.CapturedAt, _ = time.Parse(time.RFC3339Nano, row.FinishedAt)
+		r.TimeBasis = row.TimeBasis
+		if r.TimeBasis == "" {
+			r.TimeBasis = timeObservation
 		}
+		if !matchesFile(row.Path, e.File) || row.Bytes == nil || *row.Bytes < 0 ||
+			!evidence.Digest(row.Digest).Valid() || r.CapturedAt.IsZero() || row.ErrorCode != "" {
+			r.Status, r.Reason = StatusInvalid, "invalid_receipt"
+			return r
+		}
+		r.Status, r.Bytes, r.Digest = StatusAvailable, *row.Bytes, row.Digest
+	case "missing", "invalid", "conflict":
+		r.Status = Status(row.Status)
+		r.Reason = collectorReason(row.ErrorCode)
+	case "failed", "saved_with_error":
+		r.Status, r.Reason = StatusMissing, collectorReason(row.ErrorCode)
+	case "filtered", "unsupported_vendor", "sample_limit", "invalid_address", "remote_filename_collision", "skipped":
+		r.Status, r.Reason = StatusMissing, "collection_skipped"
+		if code := failure.Code(row.ErrorCode); code.Valid() {
+			r.Reason = string(code)
+		}
+	default:
+		r.Status, r.Reason = StatusInvalid, "invalid_receipt"
 	}
 	return r
 }

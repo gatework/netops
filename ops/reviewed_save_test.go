@@ -189,6 +189,14 @@ func TestDeploymentSaveAcknowledgedThenCloseFailed(t *testing.T) {
 	}
 	o := rep.Waves[0].Outcomes[0]
 	rec := j.last("chg/sw1")
+	want := ops.SaveReceipt{Attempted: true, Sent: true, Confirmed: true}
+	if o.SaveReceipt == nil || *o.SaveReceipt != want || rec.SaveReceipt == nil || *rec.SaveReceipt != want {
+		t.Fatalf("save proof missing: outcome=%+v journal=%+v", o.SaveReceipt, rec.SaveReceipt)
+	}
+	o.SaveReceipt.Confirmed = false
+	if !o.Record.SaveReceipt.Confirmed || !rec.SaveReceipt.Confirmed {
+		t.Fatal("shared mutable save proof")
+	}
 	if !o.Saved || o.Succeeded() || rec.Status != apply.StatusUncertain || rec.Stage != apply.StageClose || len(rec.Steps) != 1 || !rec.Steps[0].Acked || dial.Opens() != 1 {
 		t.Fatalf("lost acknowledgment or repeated save: %+v", rec)
 	}

@@ -159,6 +159,15 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 	if err != nil {
 		return nil, err
 	}
+	// A typed provider owns its operation identity. Only the request ID is
+	// assigned by the caller. The CLI binding resolves aliases before this point.
+	if result["schema"] == term.OperationSchema {
+		properties, _ := op.OutputSchema["properties"].(map[string]any)
+		identity, _ := properties["operation"].(map[string]any)
+		if identity["const"] == id && result["operation"] != id {
+			return nil, ErrResult
+		}
+	}
 	result = term.OperationDocument(id, term.RequestID(ctx), result)
 	if err := r.validateResult(id, result, budget.FromContext(ctx)); err != nil {
 		return nil, err

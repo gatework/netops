@@ -23,6 +23,9 @@ func TestRequiresExplicitOptIn(t *testing.T) {
 			t.Fatalf("enabled for %q: %v", setting, err)
 		}
 	}
+	if _, err := target.Recorder(map[string]string{"EXPECT_RECORD_REQUIRED": "yes"}); !errors.Is(err, recording.ErrConfig) {
+		t.Fatalf("required recording silently disabled: %v", err)
+	}
 	for key, value := range map[string]string{"EXPECT_RECORD": "secret", "EXPECT_RECORD_FORMATS": "cast,secret", "EXPECT_RECORD_MAX_AGE": "-1h", "EXPECT_RECORD_MAX_SIZE": "9223372036854775807", "EXPECT_RECORD_REQUIRED": "secret"} {
 		env := map[string]string{"EXPECT_RECORD": "on"}
 		env[key] = value

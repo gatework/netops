@@ -86,6 +86,17 @@ type Diagnostic struct {
 	Stage Stage        `json:"stage"`
 }
 
+// SaveReceipt separates the command write, positive vendor acknowledgement
+// and independent verification of the persisted configuration. A receipt must
+// be examined even on error. An uncertain outcome must never be retried blindly.
+type SaveReceipt struct {
+	Attempted       bool `json:"attempted"`
+	Sent            bool `json:"sent"`
+	Confirmed       bool `json:"confirmed"`
+	StartupVerified bool `json:"startup_verified"`
+	Uncertain       bool `json:"uncertain"`
+}
+
 // Step is a non-command device operation. Until Acked is durable, a
 // checkpoint, restore or save may have reached the device.
 type Step struct {
@@ -96,6 +107,7 @@ type Step struct {
 
 // Record is the journaled state of one execution.
 type Record struct {
+	SaveReceipt *SaveReceipt    `json:"save_receipt,omitempty"`
 	Steps       []Step          `json:"steps,omitempty"`
 	Schema      int             `json:"schema"`
 	Identity    Identity        `json:"identity"`
@@ -120,6 +132,10 @@ func (r Record) Sent() bool { return r.Pending != nil || r.Acked > 0 || len(r.St
 
 // Clone returns an independent copy of the record, including device labels and pending intent.
 func (r Record) Clone() Record {
+	if r.SaveReceipt != nil {
+		receipt := *r.SaveReceipt
+		r.SaveReceipt = &receipt
+	}
 	r.Commands = slices.Clone(r.Commands)
 	r.Steps = slices.Clone(r.Steps)
 	r.Diagnostics = slices.Clone(r.Diagnostics)

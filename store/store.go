@@ -134,11 +134,17 @@ func (s *Store) Write(ctx context.Context, rel string, body []byte) (Receipt, er
 
 // WriteJSON writes v as indented JSON.
 func (s *Store) WriteJSON(ctx context.Context, rel string, v any) (Receipt, error) {
-	body, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return Receipt{}, fmt.Errorf("store: encode %s: %w", rel, err)
+	return s.writeJSON(ctx, rel, v, 0)
+}
+
+// WriteJSONLimit refuses to replace the file when the encoded document,
+// including indentation and the final newline, would exceed Read's limit.
+// A non-positive limit selects DefaultLimit.
+func (s *Store) WriteJSONLimit(ctx context.Context, rel string, v any, limit int64) (Receipt, error) {
+	if limit <= 0 {
+		limit = DefaultLimit
 	}
-	return s.Write(ctx, rel, append(body, '\n'))
+	return s.writeJSON(ctx, rel, v, limit)
 }
 
 // Read returns the file at rel, refusing files over limit bytes (0 means
@@ -225,6 +231,20 @@ func (s *Store) Lock(ctx context.Context, key string, timeout time.Duration) (io
 // LockShared coordinates readers with an exclusive Lock on the same key.
 func (s *Store) LockShared(ctx context.Context, key string, timeout time.Duration) (io.Closer, error) {
 	return s.lock(ctx, key, timeout, disk.LockShared)
+}
+
+func (s *Store) writeJSON(ctx context.Context, rel string, v any, limit int64) (Receipt, error) {
+	if err := ctx.Err(); err != nil {
+		return Receipt{}, err
+	}
+	body, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return Receipt{}, fmt.Errorf("store: encode %s: %w", rel, err)
+	}
+	if limit > 0 && int64(len(body)) >= limit {
+		return Receipt{}, fmt.Errorf("%w: %s exceeds %d bytes", ErrUnsafe, rel, limit)
+	}
+	return s.Write(ctx, rel, append(body, '\n'))
 }
 
 func (s *Store) lock(ctx context.Context, key string, timeout time.Duration, acquire func(context.Context, string, time.Duration) (io.Closer, error)) (io.Closer, error) {

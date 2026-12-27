@@ -16,6 +16,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
@@ -28,12 +29,16 @@ import (
 
 // Member binds a device identity and view to its imported evidence.
 type Member struct {
-	Device     device.Device   `json:"device"`
-	Reason     string          `json:"reason,omitempty"`
-	Status     string          `json:"status"`
-	Digest     evidence.Digest `json:"digest,omitempty"`
-	ObservedAt time.Time       `json:"observed_at,omitzero"`
-	TimeBasis  string          `json:"time_basis,omitempty"`
+	// A configuration import cannot establish a live identity. Preserve
+	// adverse evidence so that replay cannot silently upgrade it.
+	Source     cache.Source            `json:"source,omitempty"`
+	Identity   evidence.IdentityStatus `json:"identity,omitempty"`
+	Device     device.Device           `json:"device"`
+	Reason     string                  `json:"reason,omitempty"`
+	Status     string                  `json:"status"`
+	Digest     evidence.Digest         `json:"digest,omitempty"`
+	ObservedAt time.Time               `json:"observed_at,omitzero"`
+	TimeBasis  string                  `json:"time_basis,omitempty"`
 }
 
 // Manifest identifies one immutable import. Its canonical JSON digest is its ID.
@@ -103,6 +108,12 @@ func (s *Set) indexMembers() error {
 	s.byHost = make(map[netip.Addr]Member, len(s.Manifest.Members))
 	for _, m := range s.Manifest.Members {
 		host := m.Device.Mgmt.Unmap()
+		if m.Source != "" && !m.Source.Available() {
+			return ErrCorrupt
+		}
+		if m.Identity != "" && (m.Identity != evidence.IdentityMismatch && m.Identity != evidence.IdentityUnavailable || m.Identity == evidence.IdentityMismatch && m.Status == "available") {
+			return ErrCorrupt
+		}
 		if _, exists := s.byHost[host]; exists || m.Device.Validate() != nil {
 			return ErrCorrupt
 		}
@@ -227,14 +238,32 @@ func (i *importer) runtime(ctx context.Context, dirs []string) error {
 	return nil
 }
 
-func (i *importer) runtimeMember(ctx context.Context, path string, d device.Device) (Member, bool, error, error) {
-	m := Member{Device: d, Status: "available"}
-	scope := exportScope{environment: i.set.Manifest.Environment, view: d.Labels["view"]}
+// ReadExport validates a complete transferable runtime member against the
+// expected inventory device, view and environment without importing it. Never
+// use an external file to assert that a live session matched inventory.
+func ReadExport(ctx context.Context, dir, environment string, d device.Device) (capture.Capture, error) {
+	if err := ctx.Err(); err != nil {
+		return capture.Capture{}, err
+	}
+	d = d.Normalize()
+	if d.Validate() != nil || d.Platform == "" || environment == "" || environment != strings.TrimSpace(environment) || filepath.Base(dir) != d.Mgmt.String() {
+		return capture.Capture{}, ErrCorrupt
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return capture.Capture{}, fmt.Errorf("snapshot: %w", err)
+	}
+	if !info.IsDir() {
+		return capture.Capture{}, ErrCorrupt
+	}
+	scope := exportScope{environment: environment, view: d.Labels["view"]}
 	key := store.DeviceKey(d, scope.view)
-	c, err := readCapture(ctx, path, d.Mgmt, nil, readOptions{stored: true, key: key, export: scope})
-	if err != nil || len(c.Outputs) == 0 || filepath.Base(path) != d.Mgmt.String() {
-		m.Status, m.Reason = "invalid", "invalid_capture"
-		return m, false, nil, ctx.Err()
+	c, err := readCapture(ctx, dir, d.Mgmt, nil, readOptions{stored: true, key: key, export: scope})
+	if err != nil {
+		return capture.Capture{}, err
+	}
+	if c.Empty() {
+		return capture.Capture{}, ErrCorrupt
 	}
 	// A file from outside this process cannot attest a live session. Preserve
 	// adverse evidence, but do not upgrade a file claim to a trusted match.
@@ -242,6 +271,16 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 		if c.Outputs[n].Identity == evidence.IdentityMatched {
 			c.Outputs[n].Identity = evidence.IdentityUnavailable
 		}
+	}
+	return c, nil
+}
+
+func (i *importer) runtimeMember(ctx context.Context, path string, d device.Device) (Member, bool, error, error) {
+	m := Member{Device: d, Status: "available"}
+	c, err := ReadExport(ctx, path, i.set.Manifest.Environment, d)
+	if err != nil {
+		m.Status, m.Reason = "invalid", "invalid_capture"
+		return m, false, nil, ctx.Err()
 	}
 	m.Digest, m.ObservedAt = captureDigest(c), c.RecordedAt()
 	if len(c.Failures()) != 0 {
@@ -347,6 +386,9 @@ func (i *importer) configurations(ctx context.Context, src string) error {
 func (i *importer) configuration(ctx context.Context, st *store.Store, dir *backup.Directory, r backup.Record, d device.Device) (Member, backup.FileReceipt, error) {
 	m := Member{Device: d, Status: string(r.Status), Reason: r.Reason, TimeBasis: r.TimeBasis}
 	row := backup.FileReceipt{Selection: backup.Target(d), Status: string(r.Status), Code: r.Reason}
+	if r.SessionIdentity == evidence.IdentityMismatch || r.SessionIdentity == evidence.IdentityUnavailable {
+		m.Identity, row.SessionIdentity = r.SessionIdentity, r.SessionIdentity
+	}
 	if !r.Matches(d) {
 		m.Status = "identity_conflict"
 		row.Status = string(backup.StatusConflict)
@@ -357,6 +399,12 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 	if r.Status != backup.StatusAvailable {
 		return m, row, nil
 	}
+	if r.Source != "" && !r.Source.Available() {
+		m.Status, m.Reason = "invalid", "invalid_receipt"
+		row.Status, row.Code = m.Status, m.Reason
+		return m, row, nil
+	}
+	m.Source = r.Source
 	body, at, ok, err := dir.Read(ctx, r.Host, archive.MaxConfig)
 	if err != nil || !ok || body == "" || !utf8.ValidString(body) {
 		m.Status = "invalid"
@@ -372,10 +420,13 @@ func (i *importer) configuration(ctx context.Context, st *store.Store, dir *back
 	m.ObservedAt = at.UTC()
 	if st != nil {
 		row, err = backup.Save(ctx, st, d, []byte(body), at, r.Source)
-		row.TimeBasis = r.TimeBasis
+		row.TimeBasis, row.SessionIdentity = r.TimeBasis, m.Identity
 		if err != nil {
 			return m, row, err
 		}
+	}
+	if m.Identity == evidence.IdentityUnavailable || m.Source == cache.SourceReused || m.Source == cache.SourceFallback {
+		return m, row, nil
 	}
 	entry := config.Backup{Device: store.DeviceKey(d, d.Labels["view"]), Text: body, At: at, Source: "backup"}
 	changed, err := archive.Import(ctx, filepath.Join(i.cacheDir, "configurations"), entry, st == nil)

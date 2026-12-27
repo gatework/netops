@@ -161,3 +161,36 @@ func HandoffSchema() map[string]any {
 		Missing []string `json:"missing_inputs,omitempty"`
 	}]()
 }
+
+// WithResultVersions binds a provider's envelope to its public operation ID.
+// Use more than one version only when an input variant changes the result.
+func (op Operation) WithResultVersions(versions ...int) Operation {
+	if op.declarationErr != nil {
+		return op
+	}
+	fields, ok := op.OutputSchema["properties"].(map[string]any)
+	if !ok || len(versions) == 0 || op.ID == "" {
+		op.declarationErr = ErrResult
+		return op
+	}
+	allowed := make([]any, 0, len(versions))
+	for _, v := range versions {
+		if v < 1 || slices.Contains(allowed, any(v)) {
+			op.declarationErr = ErrResult
+			return op
+		}
+		allowed = append(allowed, v)
+	}
+	op.OutputSchema = maps.Clone(op.OutputSchema)
+	fields = maps.Clone(fields)
+	op.OutputSchema["properties"] = fields
+	fields["operation"] = map[string]any{"type": "string", "const": op.ID}
+	version := map[string]any{"type": "integer"}
+	if len(allowed) == 1 {
+		version["const"] = allowed[0]
+	} else {
+		version["enum"] = allowed
+	}
+	fields["result_version"] = version
+	return op
+}

@@ -27,6 +27,35 @@ type credentialChecks struct {
 	checks int
 }
 
+func TestRefreshAttemptTimeSurvivesCacheHitAndBackoff(t *testing.T) {
+	t.Parallel()
+	store, err := snapshot.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer, devs := lab(2)
+	devs["sw2"].Unreachable = true
+	now := t0
+	req := ops.RefreshRequest{Devices: devices(2), Dimensions: []evidence.Dimension{"clients"}, Probes: probes,
+		Dialer: dialer, Snapshots: store, Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Minute, Backoff: time.Minute},
+		Now: func() time.Time { return now }}
+	for i := range 2 {
+		res, err := ops.Refresh(t.Context(), req)
+		if err != nil || len(res.Freshness) != 2 {
+			t.Fatalf("round %d: %+v, %v", i, res, err)
+		}
+		for _, f := range res.Freshness {
+			if !f.Receipt.LastAttempt.Equal(t0) || (f.Attempt != nil) != (i == 0) {
+				t.Fatalf("round %d: attempt=%+v receipt=%+v", i, f.Attempt, f.Receipt)
+			}
+		}
+		if i == 1 && (res.Receipts[0].Source != cache.SourceReused || res.Freshness[1].Skipped != cache.SkipBackoff) {
+			t.Fatalf("unexpected refresh decision: %+v", res.Freshness)
+		}
+		now = now.Add(30 * time.Second)
+	}
+}
+
 func (d *credentialChecks) CheckCredentials(ctx context.Context, target device.Device) error {
 	d.checks++
 	return d.Dialer.CheckCredentials(ctx, target)

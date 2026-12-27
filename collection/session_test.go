@@ -45,7 +45,7 @@ func (s *configSession) ConfigCapture(context.Context) (string, capture.Capture,
 	return "verified", s.raw, s.err
 }
 
-func openSource(t *testing.T, dialer ops.Dialer) (*collection.Configurations, device.Device, string) {
+func openSource(t *testing.T, dialer ops.Dialer, options ...collection.Option) (*collection.Configurations, device.Device, string) {
 	t.Helper()
 	root := t.TempDir()
 	profile := bootstrap.Environment{
@@ -53,7 +53,7 @@ func openSource(t *testing.T, dialer ops.Dialer) (*collection.Configurations, de
 		CacheDir:  filepath.Join(root, "cache"),
 		ConfigTTL: time.Hour,
 	}
-	c, err := collection.OpenConfigurations(t.Context(), bootstrap.Env{Home: root}, profile, dialer)
+	c, err := collection.OpenConfigurationsWithOptions(t.Context(), bootstrap.Env{Home: root}, profile, dialer, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,7 +153,7 @@ func TestCollectKeepsVerifiedEvidenceWhenProbeFails(t *testing.T) {
 		}
 		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "runtime", RecordedAt: time.Now().UTC(), Failure: failure.CodeRejected}}}, probeErr
 	})
-	if !errors.Is(err, probeErr) || len(out.Outputs) != 2 || out.Outputs[1].Failure != failure.CodeRejected {
+	if !errors.Is(err, probeErr) || len(out.Outputs) != 2 || out.Outputs[1].Failure != failure.CodeRejected || out.Outputs[0].CollectionID == "" || out.Outputs[0].Identity != cache.IdentityUnavailable {
 		t.Fatalf("partial runtime observation: outputs=%d err=%v", len(out.Outputs), err)
 	}
 	s.err = failure.New(failure.CodeIncomplete, "config")
@@ -167,7 +167,7 @@ func TestCollectKeepsVerifiedEvidenceWhenProbeFails(t *testing.T) {
 	raw, found, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt)
 	config, ok := raw.Answer("config")
 	probe, seen := raw.Output("runtime")
-	if err != nil || !found || !ok || config.Raw != "response" || !seen || probe.Failure != failure.CodeRejected {
+	if err != nil || !found || !ok || config.Raw != "response" || config.CollectionID != out.Outputs[0].CollectionID || config.Identity != cache.IdentityUnavailable || !seen || probe.Failure != failure.CodeRejected {
 		t.Fatalf("missing stored evidence: config=%t probe=%t err=%v", ok, seen, err)
 	}
 	obs, err := c.Read(ctx, d, cache.ModeOffline)
@@ -199,5 +199,77 @@ func TestCollectRejectsConflictingEvidenceIdentity(t *testing.T) {
 	stored, ok, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt)
 	if err != nil || !ok || len(stored.Outputs) != 1 || stored.Outputs[0].Command != "config" {
 		t.Fatalf("unexpected command evidence on disk: outputs=%d err=%v", len(stored.Outputs), err)
+	}
+}
+
+type witnessedSession struct {
+	*configSession
+	identity cache.IdentityStatus
+}
+
+func (s *witnessedSession) Identity() cache.IdentityStatus { return s.identity }
+
+func TestCollectRefusesIdentityDriftAndPreservesLastSuccess(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &witnessedSession{configSession: &configSession{}, identity: cache.IdentityMatched}
+	c, d, root := openSource(t, &dialer{session: s}, collection.RequireIdentity())
+	at := time.Now().UTC().Add(-time.Minute)
+	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", Raw: "trusted", RecordedAt: at}}}
+	good, err := c.Collect(ctx, d, nil)
+	if err != nil || len(good.Outputs) != 1 {
+		t.Fatalf("initial collection: %v", err)
+	}
+	id := good.Outputs[0].CollectionID
+	obs, err := c.Read(ctx, d, cache.ModeOffline)
+	if err != nil || !obs.Reusable(time.Now(), time.Hour) || obs.Proof().CollectionID != id {
+		t.Fatalf("missing witness: %v", err)
+	}
+	for _, tc := range []struct {
+		session, command, want cache.IdentityStatus
+		code                   failure.Code
+	}{
+		{cache.IdentityUnavailable, "", cache.IdentityUnavailable, failure.CodeIncomplete},
+		{cache.IdentityMismatch, "", cache.IdentityMismatch, failure.CodeDrifted},
+		{cache.IdentityMatched, cache.IdentityMismatch, cache.IdentityMismatch, failure.CodeDrifted},
+	} {
+		s.identity = tc.session
+		s.raw.Outputs[0] = capture.Output{Identity: tc.command, Command: "config", Raw: "rejected", RecordedAt: time.Now().UTC()}
+		bad, err := c.Collect(ctx, d, func(context.Context, ops.Session, string) (capture.Capture, error) {
+			t.Fatal("probe ran on unverified device")
+			return capture.Capture{}, nil
+		})
+		if failure.Primary(err) != tc.code || !bad.Empty() {
+			t.Fatalf("rejected acquisition: %v", err)
+		}
+		obs, err = c.Read(ctx, d, cache.ModeOffline)
+		if err != nil || obs.Proof() == nil || obs.Proof().CollectionID != id || obs.Reusable(time.Now(), time.Hour) || obs.Attempt == nil || obs.Attempt.Failure != tc.code || obs.Attempt.Receipt.Identity != tc.want {
+			t.Fatalf("lost original proof or adverse attempt: %+v, %v", obs, err)
+		}
+		disk, found, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt)
+		if err != nil || !found || len(disk.Outputs) != 1 || disk.Outputs[0].Raw != "trusted" || disk.Outputs[0].CollectionID != id {
+			t.Fatalf("accepted rejected runtime: %v", err)
+		}
+	}
+}
+
+func TestCollectDoesNotCommitAfterSupplementaryIdentityMismatch(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	s := &witnessedSession{configSession: &configSession{}, identity: cache.IdentityMatched}
+	c, d, root := openSource(t, &dialer{session: s}, collection.RequireIdentity())
+	s.raw = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "config", Raw: "body", RecordedAt: time.Now().UTC()}}}
+	out, err := c.Collect(ctx, d, func(context.Context, ops.Session, string) (capture.Capture, error) {
+		return capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "extra", Raw: "response", Identity: cache.IdentityMismatch, RecordedAt: time.Now().UTC()}}}, nil
+	})
+	if failure.Primary(err) != failure.CodeDrifted || !out.Empty() {
+		t.Fatalf("accepted mismatched probe: %v", err)
+	}
+	if _, found, err := snapshot.NewFleet(root, c.Inventory()).Load(ctx, d.Mgmt); err != nil || found {
+		t.Fatalf("published runtime: %v", err)
+	}
+	obs, err := c.Read(ctx, d, cache.ModeOffline)
+	if !errors.Is(err, archive.ErrNotFound) || obs.Attempt == nil || obs.Attempt.Receipt.Identity != cache.IdentityMismatch {
+		t.Fatalf("configuration published or missing attempt: %+v, %v", obs, err)
 	}
 }
