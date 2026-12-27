@@ -174,7 +174,8 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	// have their own fields as well as entries in the batch codes.
 	err := errors.Join(opErr, hookErr, closeErr, storageError(saveErr))
 	receipt := Receipt(d, r.Probes, r.Dimensions, fresh, source, err)
-	if len(commands) > 0 {
+	reuseOnly := applyProbeReuse(r.Probes, &receipt)
+	if len(commands) > 0 && !reuseOnly {
 		receipt.LastAttempt = started
 	}
 	receipt.Snapshot = report
@@ -187,7 +188,13 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		if st.Receipt != nil && st.Receipt.DeviceKey() != key {
 			st = cache.Status{}
 		}
-		st = st.Attempted(started, err)
+		if reuseOnly {
+			// The snapshot may advance without an attempt. Preserve the
+			// device's last success and any failure driving its backoff.
+			receipt.LastAttempt = st.LastAttempt
+		} else {
+			st = st.Attempted(started, err)
+		}
 		saved := receipt.Clone()
 		st.Receipt = &saved
 		statusErr = r.Snapshots.SetStatus(persistCtx, d.Mgmt, st)
@@ -199,6 +206,49 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		return fresh, receipt, err
 	}
 	return merged, receipt, err
+}
+
+// Only the plan provider can attest reuse. Its explicit no-attempt flag
+// distinguishes an entirely local plan from a failed dial or a plan that
+// still needed a live configuration read. A session cannot opt out of history.
+func applyProbeReuse(probes Probes, receipt *cache.Receipt) bool {
+	plan, ok := probes.(interface {
+		PlannedProbes
+		ReusedCommands(d device.Device) (commands map[string]bool, noAttempt bool)
+	})
+	if !ok {
+		return false
+	}
+	reused, noAttempt := plan.ReusedCommands(receipt.Device.Clone())
+	if len(reused) == 0 {
+		return false
+	}
+	var anyReused bool
+	for i := range receipt.Dimensions {
+		dim := &receipt.Dimensions[i]
+		changed := false
+		for j := range dim.Commands {
+			cmd := &dim.Commands[j]
+			if cmd.Source != cache.SourceCollected {
+				continue
+			}
+			if !reused[cmd.Command] || cmd.Failure != "" {
+				noAttempt = false
+				continue
+			}
+			cmd.Source = cache.SourceReused
+			changed = true
+		}
+		if changed {
+			*dim = cache.SummarizeCommands(dim.Dimension, dim.Commands)
+			anyReused = true
+		}
+	}
+	if noAttempt && anyReused {
+		receipt.Source = cache.SourceReused
+		return true
+	}
+	return false
 }
 
 // Callbacks may retain or transform their inputs. Raw strings are immutable,

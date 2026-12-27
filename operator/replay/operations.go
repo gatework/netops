@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
 )
@@ -22,15 +23,15 @@ type scope struct {
 }
 type query struct {
 	environment.CollectionRef
-	path      string
-	Before    string   `json:"before"`
-	DeviceKey string   `json:"device_key"`
-	Table     string   `json:"table"`
-	Limit     int      `json:"limit"`
-	Offset    int      `json:"offset"`
-	Select    []string `json:"select"`
-	Exclude   []string `json:"exclude"`
-	Dimension []string `json:"dimension"`
+	path, changesRoot string
+	Before            string   `json:"before"`
+	DeviceKey         string   `json:"device_key"`
+	Table             string   `json:"table"`
+	Limit             int      `json:"limit"`
+	Offset            int      `json:"offset"`
+	Select            []string `json:"select"`
+	Exclude           []string `json:"exclude"`
+	Dimension         []string `json:"dimension"`
 }
 
 func identifier() object {
@@ -40,10 +41,13 @@ func limitSchema() object {
 	return object{"type": "integer", "minimum": 1, "maximum": 100, "default": 50}
 }
 
-func (s scope) resolve(ctx context.Context, input object) (query, error) {
+func (s scope) resolve(ctx context.Context, action string, input object) (query, error) {
 	var q query
 	if operator.DeviceAuthorization(ctx) != nil {
-		return q, operator.ErrDenied
+		caller, ok := operator.CallerFrom(ctx)
+		if action != "collections" || !s.bound || !ok || !caller.Managed || caller.Environment != cmp.Or(s.name, "default") {
+			return q, operator.ErrDenied
+		}
 	}
 	raw, err := json.Marshal(input)
 	if err != nil || json.Unmarshal(raw, &q) != nil || s.bound && q.Environment != "" {
@@ -63,7 +67,7 @@ func (s scope) resolve(ctx context.Context, input object) (query, error) {
 		}
 	}
 	path, err := environment.Path(env.DatabaseTarget(q.Environment), q.Environment)
-	q.path = path
+	q.path, q.changesRoot = path, env.ChangeRoot(q.Environment)
 	return q, err
 }
 
@@ -87,7 +91,7 @@ func operation[T any](s scope, action, description, effect string, fields object
 		if err := validate(args); err != nil {
 			return nil, err
 		}
-		q, err := s.resolve(ctx, args)
+		q, err := s.resolve(ctx, action, args)
 		if err != nil {
 			return nil, err
 		}
@@ -161,7 +165,13 @@ func Operations(items []operator.Operation, module, name string, bound bool) []o
 func listBatches(ctx context.Context, q query) (batches, []string, []string, error) {
 	out := batches{Environment: q.Environment, Module: q.Module, Collections: []environment.BatchSummary{}}
 	q.ID = q.Before
-	rows, err := environment.ListBatches(ctx, q.path, q.CollectionRef, q.Limit+1)
+	var rows []environment.BatchSummary
+	var err error
+	if allow := operator.DeviceAuthorization(ctx); allow != nil {
+		rows, err = environment.ListScopedBatches(ctx, q.path, q.CollectionRef, q.Limit+1, func(d device.Device) bool { return allow(q.Module, d) })
+	} else {
+		rows, err = environment.ListBatches(ctx, q.path, q.CollectionRef, q.Limit+1)
+	}
 	if err != nil {
 		return out, nil, nil, err
 	}

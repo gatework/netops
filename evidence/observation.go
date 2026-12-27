@@ -24,7 +24,21 @@ func DigestOf(b []byte) Digest {
 }
 
 // DigestString returns the digest of s.
-func DigestString(s string) Digest { return DigestOf([]byte(s)) }
+func DigestString(s string) Digest {
+	// Converting a full device response to []byte duplicates every byte.
+	// Keep a bounded scratch buffer and feed the standard SHA-256 implementation.
+	h := sha256.New()
+	var block [4096]byte
+	for len(s) > 0 {
+		n := copy(block[:], s)
+		_, _ = h.Write(block[:n])
+		s = s[n:]
+	}
+	var sum [sha256.Size]byte
+	var encoded [sha256.Size * 2]byte
+	hex.Encode(encoded[:], h.Sum(sum[:0]))
+	return Digest(encoded[:])
+}
 
 // ParseDigest validates a hex SHA-256 digest.
 func ParseDigest(s string) (Digest, error) {

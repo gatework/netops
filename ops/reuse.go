@@ -3,6 +3,7 @@ package ops
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/netip"
 	"slices"
 	"time"
@@ -82,6 +83,12 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 		return e
 	}
 	r.Probes = r.evidenceProbes()
+	// A new planned probe knows only its initial commands. Without a
+	// frozen read profile neither a cache hit nor a fallback can prove
+	// completeness. Keep Status so normal backoff still applies.
+	if _, dynamic := r.Probes.(PlannedProbes); dynamic && r.Policy.Mode == cache.ModeAuto {
+		return e
+	}
 	commands := Commands(r.Probes, d, r.Dimensions)
 	if len(commands) == 0 {
 		return e
@@ -112,11 +119,9 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 			e.readErr = errors.Join(e.readErr, err)
 			clear(e.Recorded)
 		} else {
-			for dim := range e.Recorded {
-				if !eligible[dim] {
-					delete(e.Recorded, dim)
-				}
-			}
+			maps.DeleteFunc(e.Recorded, func(dim evidence.Dimension, _ time.Time) bool {
+				return !eligible[dim]
+			})
 		}
 	}
 	return e
@@ -167,23 +172,41 @@ func (r RefreshRequest) chooseAuto(e storedDevice, decision cache.Decision, resu
 			sources[cmd] = source
 		}
 	}
+	// A plan can consume observations already gathered in this round.
+	// Only apply its attestation to the selected current output, never
+	// to an older command selected as fallback.
+	for _, dim := range current.Dimensions {
+		for _, cmd := range dim.Commands {
+			if cmd.Source == cache.SourceReused && sources[cmd.Command] == cache.SourceCollected {
+				sources[cmd.Command] = cache.SourceReused
+			}
+		}
+	}
 	return chosen, sources, allowed
+}
+
+// projectRead narrows this device's local request to evidence that the
+// read profile can supply. It reports whether all probes are read-only.
+func (r RefreshRequest) projectRead(now time.Time, e storedDevice, decision *cache.Decision) (RefreshRequest, bool) {
+	if r.ReadProbes == nil {
+		return r, false
+	}
+	active := r.activeDimensions(e.Device)
+	r.Probes = r.ReadProbes
+	if r.Policy.Mode == cache.ModeAuto {
+		if len(active) > 0 && len(active) < len(r.Dimensions) {
+			r.Dimensions = slices.DeleteFunc(slices.Clone(r.Dimensions), func(dim evidence.Dimension) bool {
+				return !slices.Contains(active, dim) && e.Recorded[dim].IsZero()
+			})
+		}
+		decision.Stale = r.Policy.Stale(now, e.Recorded, r.Dimensions)
+	}
+	return r, len(active) == 0
 }
 
 func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.Decision, result batch.Result[capture.Capture], current cache.Receipt) (capture.Capture, cache.Freshness) {
 	d := e.Device
-	active := r.activeDimensions(d)
-	if r.ReadProbes != nil {
-		r.Probes = r.ReadProbes
-		if r.Policy.Mode == cache.ModeAuto {
-			if len(active) > 0 && len(active) < len(r.Dimensions) {
-				r.Dimensions = slices.DeleteFunc(slices.Clone(r.Dimensions), func(dim evidence.Dimension) bool {
-					return !slices.Contains(active, dim) && e.Recorded[dim].IsZero()
-				})
-			}
-			decision.Stale = r.Policy.Stale(now, e.Recorded, r.Dimensions)
-		}
-	}
+	r, readOnly := r.projectRead(now, e, &decision)
 	attempted := current.Device.Mgmt.IsValid()
 	chosen := e.capture
 	var origins map[string]cache.Source
@@ -197,6 +220,9 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 	}
 	recorded := recordedBy(r.Probes, d, chosen, r.Dimensions, now)
 	receipt := Receipt(d, r.Probes, r.Dimensions, chosen, cache.SourceStored, err)
+	if r.Policy.Mode == cache.ModeOffline {
+		limitOfflinePlan(r.Probes, &receipt, recorded)
+	}
 	recordAttemptTime(&receipt, current, e)
 	receipt.Stored = !chosen.Empty()
 	if !attempted && receipt.Failure == failure.CodeStorage {
@@ -208,7 +234,7 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 			receipt.Snapshot = slices.Clone(current.Snapshot)
 			receipt.Failure = current.Failure
 			receipt.CloseFailure, receipt.StorageFailure = current.CloseFailure, current.StorageFailure
-			if receipt.Source == cache.SourceCollected {
+			if receipt.Source == cache.SourceCollected || current.Source == cache.SourceReused {
 				receipt.Stored = current.Stored
 			}
 		} else if e.readErr == nil && decision.Skip == cache.SkipNoCredentials {
@@ -216,7 +242,7 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		} else if e.readErr == nil && decision.Skip == cache.SkipBackoff {
 			receipt.Failure = e.Status.Failure
 		}
-		if r.ReadProbes != nil && len(active) == 0 && receipt.Failure == "" && chosen.Empty() {
+		if readOnly && receipt.Failure == "" && chosen.Empty() {
 			reportUnavailable(&receipt, e.capture)
 		}
 	}
@@ -224,12 +250,30 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		receipt.Source = cache.SourceUnavailable
 	}
 	e.Recorded = recorded
-	f := r.Policy.Fresh(now, e.Entry, r.Dimensions, decision, attempted && result.State == batch.StateSucceeded)
+	online := attempted && current.Source != cache.SourceReused
+	f := r.Policy.Fresh(now, e.Entry, r.Dimensions, decision, online && result.State == batch.StateSucceeded)
 	f.Receipt, f.Failure = &receipt, receipt.Failure
-	if attempted {
+	if online {
 		f.Attempt = &current
 	}
 	return chosen, f
+}
+
+// Without an expanded read profile the known prefix is diagnostic only.
+// Its timestamp cannot establish freshness for the entire dimension.
+func limitOfflinePlan(p Probes, receipt *cache.Receipt, recorded map[evidence.Dimension]time.Time) {
+	if _, dynamic := p.(PlannedProbes); !dynamic {
+		return
+	}
+	clear(recorded)
+	for i := range receipt.Dimensions {
+		if receipt.Dimensions[i].Status.Complete() {
+			receipt.Dimensions[i].Status = evidence.StatusPartial
+		}
+	}
+	if receipt.Failure == failure.CodeUnset {
+		receipt.Failure = failure.CodeIncomplete
+	}
 }
 
 func recordAttemptTime(receipt *cache.Receipt, current cache.Receipt, e storedDevice) {

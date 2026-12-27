@@ -16,8 +16,8 @@ func ParseGrants(grants string) (Grants, error) {
 	}
 	for item := range strings.SplitSeq(grants, ",") {
 		grant := strings.TrimSpace(item)
-		if !isGrant(grant) {
-			return nil, fmt.Errorf("operator: unknown grant %q (use collect, plan or verify)", grant)
+		if !isGrant(grant) && !IsIdentityField(grant) {
+			return nil, fmt.Errorf("operator: unknown grant %q (use collect, plan, save, verify, sensitive_read or an explicit identity field)", grant)
 		}
 		allowed[grant] = true
 	}
@@ -25,7 +25,7 @@ func ParseGrants(grants string) (Grants, error) {
 }
 
 func isGrant(grant string) bool {
-	return grant == "collect" || grant == "plan" || grant == "verify"
+	return grant == "collect" || grant == "plan" || grant == "save" || grant == "verify" || grant == "sensitive_read"
 }
 
 // Permits checks every component of a composite effect before invoking a provider.

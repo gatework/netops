@@ -51,7 +51,10 @@ type MemberRead struct {
 	Member
 	DeviceKey    string
 	CollectionID string
-	Err          error
+	// ObservationIDs parallels Capture.Outputs and preserves physical positions
+	// when filters omit earlier responses from the same acquisition.
+	ObservationIDs []string
+	Err            error
 }
 
 // CurrentMembersFor reads in one stable SQLite generation. It selects the
@@ -78,14 +81,15 @@ func CurrentMembersFor(ctx context.Context, path, module string, targets []devic
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			v, err := loadMemberFor(ctx, db, ref[0], ref[1], dims, commands)
+			var observations []string
+			v, err := loadMemberFor(ctx, db, ref[0], ref[1], dims, commands, &observations)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				v = VerifiedMember{}
 			}
-			out = append(out, MemberRead{Member: v.Member, CollectionID: ref[0], DeviceKey: ref[1], Err: err})
+			out = append(out, MemberRead{Member: v.Member, CollectionID: ref[0], ObservationIDs: observations, DeviceKey: ref[1], Err: err})
 		}
 		return ctx.Err()
 	})
@@ -136,10 +140,10 @@ func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error)
 // Verify identities and proofs on every replay path, in the same SQLite
 // generation as the raw bytes. Never derive a receipt from those bytes.
 func loadVerifiedMember(ctx context.Context, db *sql.DB, id, key string) (VerifiedMember, error) {
-	return loadMemberFor(ctx, db, id, key, nil, nil)
+	return loadMemberFor(ctx, db, id, key, nil, nil, nil)
 }
 
-func readMemberHeader(ctx context.Context, db *sql.DB, id, key string) (Member, error) {
+func readMemberHeader(ctx context.Context, db historyReader, id, key string) (Member, error) {
 	var m Member
 	var digest evidence.Digest
 	var device, receipt []byte
@@ -172,7 +176,7 @@ func readMemberHeader(ctx context.Context, db *sql.DB, id, key string) (Member, 
 	return m, nil
 }
 
-func loadMemberFor(ctx context.Context, db *sql.DB, id, key string, dims []evidence.Dimension, commands []string) (VerifiedMember, error) {
+func loadMemberFor(ctx context.Context, db historyReader, id, key string, dims []evidence.Dimension, commands []string, ids *[]string) (VerifiedMember, error) {
 	m, err := readMemberHeader(ctx, db, id, key)
 	if err != nil {
 		return VerifiedMember{}, err
@@ -182,14 +186,7 @@ func loadMemberFor(ctx context.Context, db *sql.DB, id, key string, dims []evide
 	// body BLOBs only for requested commands. Never report unchecked bodies.
 	scoped := len(commands) > 0 || len(dims) > 0
 	if len(commands) == 0 && len(dims) > 0 {
-		commands = nil
-		for _, d := range m.Receipt.Dimensions {
-			if slices.Contains(dims, d.Dimension) {
-				for _, p := range d.Commands {
-					commands = append(commands, p.Command)
-				}
-			}
-		}
+		commands = dimensionCommands(m.Receipt, dims)
 	}
 	names, err := json.Marshal(commands)
 	if err != nil {
@@ -230,7 +227,13 @@ func loadMemberFor(ctx context.Context, db *sql.DB, id, key string, dims []evide
 		}
 	}
 	proofs := make([]cache.CommandReceipt, len(positions))
+	if ids != nil {
+		*ids = make([]string, len(positions))
+	}
 	for i, pos := range positions {
+		if ids != nil {
+			(*ids)[i] = ObservationID(id, key, pos)
+		}
 		proof := aligned.Proofs[pos]
 		proofs[i] = proof
 		m.Capture.Outputs[i].CollectionID = proof.CollectionID
@@ -240,6 +243,19 @@ func loadMemberFor(ctx context.Context, db *sql.DB, id, key string, dims []evide
 		scopeReceipt(&m.Receipt, dims, commands)
 	}
 	return VerifiedMember{Member: m, Proofs: proofs}, nil
+}
+
+func dimensionCommands(r cache.Receipt, dims []evidence.Dimension) []string {
+	var commands []string
+	for _, d := range r.Dimensions {
+		if !slices.Contains(dims, d.Dimension) {
+			continue
+		}
+		for _, p := range d.Commands {
+			commands = append(commands, p.Command)
+		}
+	}
+	return commands
 }
 
 // Keep the original dimension status when all its commands are present.
@@ -307,4 +323,31 @@ func loadOutput(rows *sql.Rows, id, key string, pos int, scoped bool, commands [
 	}
 	*cmd = cache.CommandReceipt{Command: o.Command, Digest: evidence.Digest(digest), ObservedAt: o.RecordedAt, Failure: o.Failure}
 	return o, nil
+}
+
+// WalkVerified replays a bounded member at a time within a domain indexing
+// transaction. Do not hold a row cursor open while invoking visit.
+func WalkVerified(ctx context.Context, tx *sql.Tx, module, id string, visit func(VerifiedMember) error) error {
+	last := ""
+	for {
+		var key string
+		err := tx.QueryRowContext(ctx, `SELECT device_key FROM members JOIN collections USING(collection_id) WHERE collection_id=? AND module=? AND device_key>? ORDER BY device_key LIMIT 1`, id, module, last).Scan(&key)
+		if errors.Is(err, sql.ErrNoRows) {
+			if last == "" {
+				return ErrReplayUnavailable
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		member, err := loadMemberFor(ctx, tx, id, key, nil, nil, nil)
+		if err != nil {
+			return err
+		}
+		if err := visit(member); err != nil {
+			return err
+		}
+		last = key
+	}
 }

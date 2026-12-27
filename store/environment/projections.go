@@ -80,3 +80,21 @@ func copyExtensions(ctx context.Context, from, to *sql.Tx) (err error) {
 	}
 	return errors.Join(rows.Err())
 }
+
+// RegisterPrivateIndexes declares rebuildable domain tables to retention.
+// Their only history dependencies must be cascading references. Keep their
+// DDL so an unexpected dependency after registration still blocks pruning.
+func RegisterPrivateIndexes(ctx context.Context, tx *sql.Tx, names ...string) error {
+	if err := exec(ctx, tx, "CREATE TABLE IF NOT EXISTS private_index_tables(name TEXT PRIMARY KEY, ddl TEXT NOT NULL) WITHOUT ROWID"); err != nil {
+		return err
+	}
+	for _, name := range names {
+		if !validName.MatchString(name) {
+			return errors.New("environment: invalid index name")
+		}
+		if err := exec(ctx, tx, `INSERT INTO private_index_tables SELECT name,sql FROM sqlite_schema WHERE type='table' AND name=? ON CONFLICT(name) DO NOTHING`, name); err != nil {
+			return err
+		}
+	}
+	return nil
+}

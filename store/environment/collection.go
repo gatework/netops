@@ -27,7 +27,10 @@ type Collection struct {
 
 // Member preserves selection even when acquisition failed.
 type Member struct {
-	Projection []byte `json:",omitempty"` // Versioned private domain facts, tied to this receipt.
+	// Index writes private, rebuildable indexes in this member's transaction.
+	// It runs only on first publication, after verifying the raw evidence.
+	Index      func(context.Context, *sql.Tx, string) error `json:"-"`
+	Projection []byte                                       `json:",omitempty"` // Versioned private domain facts, tied to this receipt.
 	Device     device.Device
 	Capture    capture.Capture
 	Receipt    cache.Receipt
@@ -79,7 +82,7 @@ func ObservationID(collection, key string, sequence int) string {
 func (s *DB) Save(ctx context.Context, c Collection) error {
 	members := c.Devices
 	c.Devices = nil
-	return s.SaveStream(ctx, c, func(yield func(Member, error) bool) {
+	return s.savePrepared(ctx, c, func(yield func(Member, error) bool) {
 		for _, m := range members {
 			if !yield(m, nil) {
 				return
@@ -88,10 +91,12 @@ func (s *DB) Save(ctx context.Context, c Collection) error {
 	})
 }
 
-// SaveStream publishes a fleet atomically while holding only the current member's
-// raw bytes in memory. Even on a retry, every member is checked for identity.
-func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Member, error]) error {
-	if c.ID == "" || !validName.MatchString(c.Module) || !c.Started.IsZero() && !c.Finished.IsZero() && c.Started.After(c.Finished) || len(c.Devices) != 0 || members == nil {
+func (c Collection) validStream() bool {
+	return c.ID != "" && validName.MatchString(c.Module) && (c.Started.IsZero() || c.Finished.IsZero() || !c.Started.After(c.Finished)) && len(c.Devices) == 0
+}
+
+func (s *DB) savePrepared(ctx context.Context, c Collection, members iter.Seq2[Member, error]) error {
+	if !c.validStream() || members == nil {
 		return errors.New("environment: invalid collection")
 	}
 	header, err := json.Marshal(c)
@@ -147,25 +152,36 @@ func consumeMembers(ctx context.Context, tx *sql.Tx, c Collection, h *evidence.H
 		}
 		// The transaction publishes this copy only if every member commits.
 		m.Receipt.BatchStored = true
-		if err := hashMember(h, m); err != nil {
+		// Validate at this boundary even when a producer already projected the
+		// capture. Reuse the verified digests for identity and persistence.
+		proofs, err := MatchCommands(m.Receipt, m.Capture)
+		if err != nil {
+			return err
+		}
+		if err := hashMember(h, m, proofs); err != nil {
 			return err
 		}
 		if write {
-			if err := saveMember(ctx, tx, c, &m); err != nil {
+			if err := saveMember(ctx, tx, c, &m, proofs); err != nil {
 				return err
+			}
+			if m.Index != nil {
+				if err := m.Index(ctx, tx, c.ID); err != nil {
+					return fmt.Errorf("environment: index member: %w", err)
+				}
 			}
 		}
 	}
 	return nil
 }
-func hashMember(h *evidence.Hasher, m Member) error {
+func hashMember(h *evidence.Hasher, m Member, proofs []cache.CommandReceipt) error {
 	body, err := json.Marshal(m)
 	if err != nil {
 		return fmt.Errorf("environment: member metadata: %w", err)
 	}
 	h.String("member", string(body))
-	for _, o := range m.Capture.Outputs {
-		h.String("body", string(o.Digest())).Bool("prompts", o.RecordedPrompts != nil)
+	for i, o := range m.Capture.Outputs {
+		h.String("body", string(proofs[i].Digest)).Bool("prompts", o.RecordedPrompts != nil)
 		if o.RecordedPrompts != nil {
 			h.String("before", o.RecordedPrompts.Before).String("after", o.RecordedPrompts.After)
 		}
@@ -180,7 +196,7 @@ func exec(ctx context.Context, tx *sql.Tx, stmt string, args ...any) error {
 	return nil
 }
 
-func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error {
+func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member, proofs []cache.CommandReceipt) error {
 	run := c.ID
 	d := m.Device.Normalize()
 	if err := d.Validate(); err != nil {
@@ -189,9 +205,6 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 	key := cache.DeviceKey(d, d.Labels["view"])
 	if m.Capture.Host.IsValid() && m.Capture.Host.Unmap() != d.Mgmt || m.Capture.DeviceKey != "" && m.Capture.DeviceKey != key || m.Receipt.DeviceKey() != key {
 		return errors.New("environment: device identity mismatch")
-	}
-	if _, err := MatchCommands(m.Receipt, m.Capture); err != nil {
-		return err
 	}
 	seen := c.Finished
 	if seen.IsZero() {
@@ -226,7 +239,7 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member) error 
 		}
 	}
 	for i, o := range m.Capture.Outputs {
-		if err = saveOutput(ctx, tx, run, key, i, o); err != nil {
+		if err = saveOutput(ctx, tx, run, key, i, o, proofs[i].Digest); err != nil {
 			return err
 		}
 	}
@@ -261,11 +274,10 @@ func saveDevice(ctx context.Context, tx *sql.Tx, key string, d device.Device, at
 
 var sensitiveLabel = regexp.MustCompile(`(?i)(password|passwd|secret|credential|token|private[._-]?key|community|api[._-]?key)`)
 
-func saveOutput(ctx context.Context, tx *sql.Tx, run, key string, pos int, o capture.Output) error {
+func saveOutput(ctx context.Context, tx *sql.Tx, run, key string, pos int, o capture.Output, digest evidence.Digest) error {
 	if o.Command == "" {
 		return errors.New("environment: missing command identity")
 	}
-	digest := o.Digest()
 	if err := exec(ctx, tx, "INSERT INTO bodies VALUES(?,?) ON CONFLICT(digest) DO NOTHING", digest, []byte(o.Raw)); err != nil {
 		return err
 	}

@@ -42,7 +42,7 @@ func AlignCommands(r Receipt, observations []CommandReceipt) (Alignment, error) 
 			return Alignment{}, err
 		}
 	}
-	if r.Identity != "" && r.Identity != ObservationIdentity(r.Dimensions) {
+	if !alignedIdentity(r) {
 		return Alignment{}, errors.New("cache: contradictory identity")
 	}
 	for i, o := range observations {
@@ -55,6 +55,24 @@ func AlignCommands(r Receipt, observations []CommandReceipt) (Alignment, error) 
 		}
 	}
 	return a, nil
+}
+
+func alignedIdentity(r Receipt) bool {
+	current := ObservationIdentity(r.Dimensions)
+	if r.Identity == "" || r.Identity == current {
+		return true
+	}
+	// Older receipts included the unavailable identity of every skipped
+	// probe. Accept that conservative summary without upgrading it. Each
+	// dimension and command has already passed its own proof checks.
+	if r.Identity == IdentityUnavailable && current == IdentityMatched {
+		for _, dim := range r.Dimensions {
+			if dim.Status == evidence.StatusNotRequested && len(dim.Commands) == 0 && dim.Identity == IdentityUnavailable {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (d DimensionReceipt) checkSummary() error {

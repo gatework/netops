@@ -9,10 +9,18 @@ import (
 // SQLite also executes ON DELETE CASCADE for dependents we don't own.
 // Refuse a new dependency before preview and again in the retiring transaction.
 func checkHistoryReferences(ctx context.Context, q querier) error {
-	const unknown = `WITH managed(name) AS (VALUES
+	registered, err := tablePresent(ctx, q, "private_index_tables")
+	if err != nil {
+		return err
+	}
+	extensions := ""
+	if registered {
+		extensions = " UNION SELECT i.name FROM private_index_tables i JOIN sqlite_schema s ON s.type='table' AND i.name=s.name AND i.ddl=s.sql"
+	}
+	unknown := `WITH managed(name) AS (VALUES
 	 ('collections'),('members'),('coverage'),('observations'),('private_outputs'),
 	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),
-	 ('findings'),('private_outcomes'),('private_handoffs'))
+	 ('findings'),('private_outcomes'),('private_evaluations'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
 	 SELECT EXISTS(SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk
 	 WHERE s.type='table' AND lower(fk."table") IN managed
 	 AND lower(s.name) NOT IN managed AND lower(s.name)<>'private_collection_holds')`

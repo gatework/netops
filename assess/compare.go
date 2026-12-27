@@ -17,6 +17,8 @@ type Observation struct {
 	Severity      string    `json:"severity"`
 	ObservationID string    `json:"observation_id,omitempty"`
 	ObservedAt    time.Time `json:"observed_at"`
+	// SupportingAt is the observation clock of a required second dimension.
+	SupportingAt time.Time `json:"supporting_at,omitzero"`
 }
 
 // Transition compares two positive observations. A missing object is not a pass.
@@ -69,6 +71,12 @@ func Compare(before, after []Observation) []Transition {
 	return out
 }
 
+// ComparePair evaluates one already joined, unique pair. A nil side means
+// the object was unobserved. The result borrows the supplied observations.
+func ComparePair(before, after *Observation) Transition {
+	return pair{before: before, after: after}.compare()
+}
+
 func (p pair) compare() Transition {
 	a, b := p.before, p.after
 	t := Transition{Before: a, After: b, State: "incomparable"}
@@ -85,6 +93,8 @@ func (p pair) compare() Transition {
 		t.Reason = "policy_changed"
 	case a.ObservedAt.IsZero() || !b.ObservedAt.After(a.ObservedAt):
 		t.Reason = "not_newer"
+	case (!a.SupportingAt.IsZero() || !b.SupportingAt.IsZero()) && (a.SupportingAt.IsZero() || !b.SupportingAt.After(a.SupportingAt)):
+		t.Reason = "support_not_newer"
 	case a.Status == "pass" && b.Status == "pass":
 		t.State = ""
 	case a.Status == "pass" && b.Status == "fail":
@@ -107,4 +117,31 @@ func (s Subject) ObjectKey(root string) string {
 	}
 	text, _ := (Subject{parts: s.parts[1:]}).MarshalText()
 	return string(text)
+}
+
+// Current interprets a historical transition for automatic closure at now.
+// A prior failure can be old. Every observation proving recovery, including
+// a second required dimension, must still be fresh under the current policy.
+// A zero clock or non-positive validity interval cannot authorize closure.
+func (t Transition) Current(now time.Time, maxAge time.Duration) Transition {
+	if t.State != "resolved" {
+		return t
+	}
+	if t.After == nil || t.After.Status != "pass" || t.After.ObservedAt.IsZero() || now.IsZero() || maxAge <= 0 {
+		t.State, t.Reason = "incomparable", "missing_freshness"
+		return t
+	}
+	for _, at := range [...]time.Time{t.After.ObservedAt, t.After.SupportingAt} {
+		switch {
+		case at.IsZero():
+			continue
+		case at.After(now):
+			t.State, t.Reason = "incomparable", "future_evidence"
+			return t
+		case now.Sub(at) > maxAge:
+			t.State, t.Reason = "incomparable", "stale_evidence"
+			return t
+		}
+	}
+	return t
 }

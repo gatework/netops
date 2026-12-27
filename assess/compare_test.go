@@ -82,3 +82,47 @@ func BenchmarkCompare(b *testing.B) {
 		}
 	}
 }
+
+func TestCompareSecondaryClock(t *testing.T) {
+	t.Parallel()
+	base := time.Unix(900, 0)
+	before := assess.Observation{DeviceKey: "leaf", Rule: "joint", Subject: "vpc", Policy: "v1", Status: "fail", ObservedAt: base, SupportingAt: base}
+	after := before
+	after.Status = "pass"
+	after.ObservedAt = base.Add(time.Minute)
+	for _, at := range []time.Time{{}, base.Add(-time.Minute), base, base.Add(time.Minute)} {
+		after.SupportingAt = at
+		got := assess.ComparePair(&before, &after)
+		if at.After(base) && got.State != "resolved" || !at.After(base) && (got.State != "incomparable" || got.Reason != "support_not_newer") {
+			t.Fatal(got)
+		}
+	}
+}
+
+func TestHistoricalAndCurrentResolution(t *testing.T) {
+	t.Parallel()
+	now := time.Unix(1000000, 0)
+	start := now.Add(-72 * time.Hour)
+	before := assess.Observation{DeviceKey: "leaf", Rule: "joint", Subject: "test", Policy: "v1", Status: "fail", ObservedAt: start, SupportingAt: start}
+	for _, tc := range []struct {
+		primary, secondary time.Time
+		reason             string
+	}{
+		{now, now.Add(-15 * time.Minute), ""},
+		{start.Add(time.Minute), now, "stale_evidence"},
+		{now, now.Add(-16 * time.Minute), "stale_evidence"},
+		{now.Add(time.Second), now, "future_evidence"},
+		{now, now.Add(time.Second), "future_evidence"},
+	} {
+		after := before
+		after.Status, after.ObservedAt, after.SupportingAt = "pass", tc.primary, tc.secondary
+		history := assess.ComparePair(&before, &after)
+		current := history.Current(now, 15*time.Minute)
+		if history.State != "resolved" || current.Reason != tc.reason || (current.State == "resolved") != (tc.reason == "") {
+			t.Fatal(history, current)
+		}
+		if history.Current(now, 0).State == "resolved" {
+			t.Fatal("unbounded closure")
+		}
+	}
+}

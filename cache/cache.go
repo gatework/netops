@@ -60,7 +60,8 @@ func (p Policy) TTLOf(dim evidence.Dimension) time.Duration {
 	return p.DefaultTTL
 }
 
-// Status is the refresh history of one device.
+// Status is the refresh history of one device. Receipt can describe reused
+// evidence. The times and failure still refer to actual collection attempts.
 type Status struct {
 	Receipt     *Receipt     `json:"receipt,omitempty"`
 	LastAttempt time.Time    `json:"last_attempt"`

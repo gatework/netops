@@ -26,6 +26,10 @@ type RefreshRequest struct {
 	Probes     Probes
 	// ReadProbes defines the commands whose evidence may satisfy Dimensions.
 	// Nil uses Probes. Only Probes may schedule commands on a device.
+	// A PlannedProbes provider discovers dependencies during a live read.
+	// For cache reuse, supply a separate, fully expanded static read profile.
+	// Otherwise Auto must rediscover dependencies and Offline can return
+	// only partial evidence.
 	ReadProbes Probes
 	// Dialer may be nil in offline use; devices then report
 	// SkipNoCredentials when stale.
@@ -345,10 +349,13 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		}
 		at := now()
 		entry := cache.Entry{Device: item.Device, Recorded: recordedBy(r.Probes, item.Device, c, r.Dimensions, at)}
-		fr := r.Policy.Fresh(at, entry, r.Dimensions, cache.Decision{}, item.State == batch.StateSucceeded)
+		online := out.Receipts[i].Source != cache.SourceReused
+		fr := r.Policy.Fresh(at, entry, r.Dimensions, cache.Decision{}, online && item.State == batch.StateSucceeded)
 		fr.Receipt = &out.Receipts[i]
-		attempt := fr.Receipt.Clone()
-		fr.Attempt = &attempt
+		if online {
+			attempt := fr.Receipt.Clone()
+			fr.Attempt = &attempt
+		}
 		fr.Failure = fr.Receipt.Failure
 		if item.Err != nil {
 			err = errors.Join(err, item.Err)
