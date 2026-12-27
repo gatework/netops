@@ -8,8 +8,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/secret"
 )
 
 var (

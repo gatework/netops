@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -15,28 +16,33 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // Sidecar describes one stored output. Field names follow the
 // net-connector batch layout.
 type Sidecar struct {
-	Host         netip.Addr `json:"host,omitzero"`
-	Sequence     int        `json:"sequence,omitempty"`
-	DeviceKey    string     `json:"device_key,omitempty"`
-	Schema       int        `json:"schema,omitempty"`
-	Command      string     `json:"command"`
-	Success      bool       `json:"success"`
-	DurationMS   int64      `json:"duration_ms"`
-	Bytes        int        `json:"bytes"`
-	SHA256       string     `json:"sha256"`
-	PromptBefore string     `json:"prompt_before,omitempty"`
-	PromptAfter  string     `json:"prompt_after,omitempty"`
-	RecordedAt   time.Time  `json:"recorded_at"`
-	Error        string     `json:"error,omitempty"`
+	Count        int                     `json:"command_count,omitempty"`
+	Environment  string                  `json:"environment,omitempty"`
+	View         string                  `json:"view,omitempty"`
+	CollectionID string                  `json:"collection_id,omitempty"`
+	Identity     evidence.IdentityStatus `json:"identity,omitempty"`
+	Host         netip.Addr              `json:"host,omitzero"`
+	Sequence     int                     `json:"sequence,omitempty"`
+	DeviceKey    string                  `json:"device_key,omitempty"`
+	Schema       int                     `json:"schema,omitempty"`
+	Command      string                  `json:"command"`
+	Success      bool                    `json:"success"`
+	DurationMS   int64                   `json:"duration_ms"`
+	Bytes        int                     `json:"bytes"`
+	SHA256       string                  `json:"sha256"`
+	PromptBefore string                  `json:"prompt_before,omitempty"`
+	PromptAfter  string                  `json:"prompt_after,omitempty"`
+	RecordedAt   time.Time               `json:"recorded_at"`
+	Error        string                  `json:"error,omitempty"`
 }
 
 // ReadDir reads one device directory in any supported layout. The host is
@@ -66,6 +72,7 @@ func ReadLegacyDir(ctx context.Context, dir string, keep func(string) bool) (cap
 }
 
 type readOptions struct {
+	export exportScope
 	stored bool // private stores accept only the current schema
 	legacy bool // explicit import permits omitted lengths in unversioned exports
 	key    string
@@ -108,6 +115,11 @@ func checkBodies(entries []os.DirEntry) error {
 	return nil
 }
 
+func (r commandReceipt) sameSet(f sidecarFields) bool {
+	return r.DeviceKey == f.DeviceKey && r.Schema == f.Schema && r.Host == f.Host &&
+		r.Environment == f.Environment && r.View == f.View && r.Count == f.Count
+}
+
 // Verify all identities before filtering commands. Only requested bodies need
 // to be opened. Unnumbered external exports retain their directory order.
 func commandReceipts(ctx context.Context, dir string, entries []os.DirEntry, host netip.Addr, opt readOptions) ([]commandReceipt, error) {
@@ -126,18 +138,21 @@ func commandReceipts(ctx context.Context, dir string, entries []os.DirEntry, hos
 			return nil, ErrCorrupt
 		}
 		path := filepath.Join(dir, name)
-		f, err := readSidecar(ctx, path)
+		f, err := decodeSidecar(ctx, path, opt.export.environment != "")
 		if err != nil {
 			return nil, err
+		}
+		if f.Host.IsValid() && host.IsValid() && f.Host.Unmap() != host.Unmap() {
+			return nil, ErrCorrupt
 		}
 		if opt.stored && f.Schema != Schema || opt.key != "" && f.DeviceKey != opt.key {
 			return nil, ErrCorrupt
 		}
-		if len(rows) > 0 && (f.DeviceKey != rows[0].DeviceKey || f.Schema != rows[0].Schema || f.Host != rows[0].Host) {
+		if len(rows) > 0 && !rows[0].sameSet(f) {
 			return nil, ErrCorrupt
 		}
 		if f.Schema == Schema {
-			if host.IsValid() && host.Unmap() != f.Host || name != outputName(f.Sequence, f.Command)+".json" {
+			if name != outputName(f.Sequence, f.Command)+".json" {
 				return nil, ErrCorrupt
 			}
 		} else {
@@ -145,7 +160,25 @@ func commandReceipts(ctx context.Context, dir string, entries []os.DirEntry, hos
 		}
 		rows = append(rows, commandReceipt{sidecarFields: f, path: path})
 	}
-	return orderedReceipts(rows)
+	rows, err := orderedReceipts(rows)
+	if err != nil {
+		return nil, err
+	}
+	if opt.export.environment != "" {
+		return rows, opt.export.validate(rows)
+	}
+	return rows, nil
+}
+
+func (scope exportScope) validate(rows []commandReceipt) error {
+	for i, row := range rows {
+		if row.Environment != scope.environment || row.View != scope.view || row.Count != len(rows) || row.Sequence != i+1 ||
+			row.Success && row.RecordedAt.IsZero() || row.DurationMS < 0 || row.DurationMS > int64(time.Duration(1<<63-1)/time.Millisecond) ||
+			(row.Error != "" && !failure.Code(row.Error).Valid()) {
+			return ErrCorrupt
+		}
+	}
+	return nil
 }
 
 func orderedReceipts(rows []commandReceipt) ([]commandReceipt, error) {
@@ -210,12 +243,16 @@ type sidecarFields struct {
 }
 
 func readSidecar(ctx context.Context, path string) (sidecarFields, error) {
+	return decodeSidecar(ctx, path, false)
+}
+
+func decodeSidecar(ctx context.Context, path string, strict bool) (sidecarFields, error) {
 	raw, _, err := disk.ReadFile(ctx, path, maxSidecar)
 	if err != nil {
 		return sidecarFields{}, fmt.Errorf("snapshot: %s: %w", filepath.Base(path), err)
 	}
 	var fields sidecarFields
-	if err := json.Unmarshal(raw, &fields); err != nil || fields.Command == "" || fields.Schema < 0 || fields.Schema > Schema {
+	if err := jsonv2.Unmarshal(raw, &fields, jsonv2.RejectUnknownMembers(strict)); err != nil || strings.TrimSpace(fields.Command) == "" || fields.Schema < 0 || fields.Schema > Schema {
 		return sidecarFields{}, fmt.Errorf("%w: %s", ErrCorrupt, filepath.Base(path))
 	}
 	if fields.DeclaredBytes != nil {
@@ -226,6 +263,12 @@ func readSidecar(ctx context.Context, path string) (sidecarFields, error) {
 	}
 	if fields.Schema == 0 && fields.Error != "" {
 		fields.Success = false
+	}
+	if fields.Schema == 1 && fields.Success && fields.Error != "" {
+		return sidecarFields{}, ErrCorrupt
+	}
+	if fields.Identity != "" && !fields.Identity.Valid() || fields.Identity == evidence.IdentityMatched && fields.CollectionID == "" {
+		return sidecarFields{}, ErrCorrupt
 	}
 	if fields.Schema == Schema && (!fields.Host.IsValid() || fields.Host.Zone() != "" || fields.Host.Is4In6() || fields.Sequence <= 0 ||
 		fields.DeclaredBytes == nil || fields.Bytes < 0 || fields.Bytes > MaxOutput || !evidence.Digest(fields.SHA256).Valid() ||
@@ -282,7 +325,7 @@ func readOutputBody(ctx context.Context, path string, fields sidecarFields, lega
 
 func (meta Sidecar) output(size int) capture.Output {
 	o := capture.Output{
-		Command: meta.Command, Prompt: cleanPrompt(meta.PromptAfter),
+		CollectionID: meta.CollectionID, Identity: meta.Identity, Command: meta.Command, Prompt: cleanPrompt(meta.PromptAfter),
 		RecordedPrompts: &capture.Prompts{Before: meta.PromptBefore, After: meta.PromptAfter},
 		RecordedAt:      meta.RecordedAt, Duration: time.Duration(meta.DurationMS) * time.Millisecond,
 	}
@@ -321,8 +364,8 @@ func outputName(n int, command string) string {
 	return fmt.Sprintf("%02d-%s", n, fileName(command))
 }
 
-func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.Output) error {
-	if o.Command == "" || len(o.Raw) > MaxOutput {
+func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.Output, scope exportScope) error {
+	if strings.TrimSpace(o.Command) == "" || len(o.Raw) > MaxOutput || o.Identity != "" && !o.Identity.Valid() || o.Identity == evidence.IdentityMatched && o.CollectionID == "" {
 		return errors.New("snapshot: missing command or oversized output")
 	}
 	p := o.Prompt
@@ -334,9 +377,15 @@ func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.
 		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
 	}
 	meta := Sidecar{
-		Schema: Schema, Host: c.Host.Unmap(), Sequence: sequence(filepath.Base(base)), DeviceKey: c.DeviceKey, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
+		CollectionID: o.CollectionID, Identity: o.Identity, Schema: Schema, Host: c.Host.Unmap(), Sequence: sequence(filepath.Base(base)), DeviceKey: c.DeviceKey, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
 		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
+	}
+	if scope.environment != "" {
+		if o.OK() && o.RecordedAt.IsZero() || o.Duration < 0 || o.Failure != "" && !o.Failure.Valid() {
+			return ErrCorrupt
+		}
+		meta.Environment, meta.View, meta.Count = scope.environment, scope.view, len(c.Outputs)
 	}
 	body, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {

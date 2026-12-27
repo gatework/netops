@@ -5,8 +5,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/iface"
 )
 
 // Kind is the change kind of Change.

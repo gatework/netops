@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/job"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/job"
 )
 
 // WatchSession binds declared watch operations to the lifetime of a local

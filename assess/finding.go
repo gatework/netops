@@ -8,7 +8,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // ErrInvalid reports invalid metadata, policy or findings.

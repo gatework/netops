@@ -8,10 +8,10 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // LoadMember reconstructs the verified evidence for a device in a pinned run.
@@ -77,76 +77,69 @@ func currentMemberRefs(ctx context.Context, db *sql.DB, module string, keys map[
 	return refs, errors.Join(rows.Err())
 }
 
-// Legacy imports may carry only dimension summaries. Preserve these for
-// callers reporting gaps, but never ignore a conflicting command witness.
 func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error) {
 	v, err := loadVerifiedMember(ctx, db, id, key)
-	if errors.Is(err, ErrUnattestedCommand) && !hasCommandReceipts(v.Receipt) {
-		return v.Member, nil
-	}
-	if err != nil {
-		return Member{}, err
-	}
-	return v.Member, nil
-}
-
-func hasCommandReceipts(r cache.Receipt) bool {
-	for _, dim := range r.Dimensions {
-		if len(dim.Commands) != 0 {
-			return true
-		}
-	}
-	return false
+	return v.Member, err
 }
 
 // Verify identities and proofs on every replay path, in the same SQLite
 // generation as the raw bytes. Never derive a receipt from those bytes.
 func loadVerifiedMember(ctx context.Context, db *sql.DB, id, key string) (VerifiedMember, error) {
 	var v VerifiedMember
-	m, err := readMember(ctx, db, id, key)
-	if err != nil {
-		return v, err
-	}
-	v.Member = m
-	if m.Receipt.DeviceKey() != key {
-		if m.Receipt.Device.ID == "" && !m.Receipt.Device.Mgmt.IsValid() && !hasCommandReceipts(m.Receipt) {
-			return v, ErrUnattestedCommand
-		}
-		return VerifiedMember{}, integrityError("receipt_identity_mismatch")
-	}
-	v.Proofs, err = MatchCommands(m.Receipt, m.Capture)
-	return v, err
-}
-
-func readMember(ctx context.Context, db *sql.DB, id, key string) (Member, error) {
 	var m Member
+	var digest evidence.Digest
 	var device, receipt []byte
-	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt FROM private_members WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt); err != nil {
-		return m, fmt.Errorf("environment: replay member: %w", err)
+	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt,witness_sha256 FROM private_members WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt, &digest); err != nil {
+		return v, fmt.Errorf("environment: replay member: %w", err)
 	}
 	if err := json.Unmarshal(device, &m.Device); err != nil {
-		return m, fmt.Errorf("environment: replay identity: %w", err)
+		return v, integrityError("invalid_identity")
 	}
 	if err := json.Unmarshal(receipt, &m.Receipt); err != nil {
-		return m, fmt.Errorf("environment: replay receipt: %w", err)
+		return v, integrityError("invalid_receipt")
 	}
 	if cache.DeviceKey(m.Device, m.Device.Labels["view"]) != key {
-		return m, integrityError("replay_identity_mismatch")
+		return v, integrityError("replay_identity_mismatch")
+	}
+	if m.Receipt.DeviceKey() != key || !m.Receipt.BatchStored {
+		return v, integrityError("receipt_identity_mismatch")
+	}
+	if err := checkCoverage(m.Receipt); err != nil {
+		return v, err
+	}
+	if memberDigest(id, key, device, receipt, m.Capture.Prompt) != digest {
+		return v, integrityError("member_integrity_mismatch")
 	}
 	m.Capture.Host, m.Capture.DeviceKey = m.Device.Mgmt, key
 	rows, err := db.QueryContext(ctx, `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body FROM observations o LEFT JOIN private_outputs p USING(observation_id) LEFT JOIN bodies b ON b.digest=p.digest WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`, id, key)
 	if err != nil {
-		return m, fmt.Errorf("environment: replay commands: %w", err)
+		return v, fmt.Errorf("environment: replay commands: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		o, err := loadOutput(rows, id, key, len(m.Capture.Outputs))
 		if err != nil {
-			return m, err
+			return v, err
 		}
 		m.Capture.Outputs = append(m.Capture.Outputs, o)
 	}
-	return m, errors.Join(rows.Err())
+	if err := rows.Err(); err != nil {
+		return v, err
+	}
+	proofs, err := alignCommands(m.Receipt, m.Capture)
+	if err != nil {
+		return v, err
+	}
+	// Only reconstruct session evidence after the receipt digest and
+	// physical command positions have both been verified.
+	for i, proof := range proofs {
+		if proof.Digest == "" {
+			return v, ErrUnattestedCommand
+		}
+		m.Capture.Outputs[i].CollectionID = proof.CollectionID
+		m.Capture.Outputs[i].Identity = proof.Identity
+	}
+	return VerifiedMember{Member: m, Proofs: proofs}, nil
 }
 
 func loadOutput(rows *sql.Rows, id, key string, pos int) (capture.Output, error) {

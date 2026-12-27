@@ -3,7 +3,7 @@ package ipset
 import (
 	"net/netip"
 
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // Builder accumulates ranges for a single sort and merge. An invalid

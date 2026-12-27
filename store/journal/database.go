@@ -14,8 +14,8 @@ import (
 
 	_ "modernc.org/sqlite" // register the SQLite driver
 
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 //go:embed schema.sql

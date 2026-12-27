@@ -9,14 +9,30 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // MergeCommands persists the winning observations for fresh's commands. It
 // publishes their sidecars and bodies together and shares unchanged files with
 // the previous generation without reading their bodies.
 func (s *Store) MergeCommands(ctx context.Context, fresh capture.Capture) error {
+	_, err := s.MergeCommandsReport(ctx, fresh)
+	return err
+}
+
+// MergeCommandsReport commits a selective update and returns the winning
+// decisions made under the generation lock, in input order.
+func (s *Store) MergeCommandsReport(ctx context.Context, fresh capture.Capture) (cache.MergeReport, error) {
+	report := newReport(fresh)
+	if err := s.mergeCommands(ctx, fresh, report); err != nil {
+		return failed(report), err
+	}
+	return report, nil
+}
+
+func (s *Store) mergeCommands(ctx context.Context, fresh capture.Capture, report cache.MergeReport) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -38,7 +54,7 @@ func (s *Store) MergeCommands(ctx context.Context, fresh capture.Capture) error 
 	}
 	defer lock.Close()
 
-	return s.mergeCommandFiles(ctx, s.dir(fresh.Host), fresh)
+	return s.mergeCommandFiles(ctx, s.dir(fresh.Host), fresh, report)
 }
 
 // commandDirectory also locates the surviving generation after an interrupted swap.
@@ -70,7 +86,7 @@ type commandFile struct {
 	output capture.Output
 }
 
-func (s *Store) mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture) error {
+func (s *Store) mergeCommandFiles(ctx context.Context, dir string, fresh capture.Capture, report cache.MergeReport) error {
 	source, entries, err := commandDirectory(dir)
 	if err != nil {
 		return err
@@ -95,9 +111,10 @@ func (s *Store) mergeCommandFiles(ctx context.Context, dir string, fresh capture
 		return err
 	}
 	merged := old.Merge(fresh)
+	classify(report, old, fresh, merged)
 	updates := merged.Outputs[:0]
 	for _, o := range merged.Outputs {
-		if prev, ok := files[o.Command]; ok && prev.output == o {
+		if prev, ok := files[o.Command]; ok && sameOutput(prev.output, o) {
 			delete(replaced, prev.base+".json")
 			delete(replaced, prev.base+".output")
 			delete(replaced, prev.base+".txt")
@@ -123,7 +140,7 @@ func (s *Store) mergeCommandFiles(ctx context.Context, dir string, fresh capture
 				base = outputName(next, o.Command)
 				next++
 			}
-			if err := writeOutput(ctx, filepath.Join(staging, base), merged, o); err != nil {
+			if err := writeOutput(ctx, filepath.Join(staging, base), merged, o, exportScope{}); err != nil {
 				return err
 			}
 		}

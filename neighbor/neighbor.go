@@ -5,7 +5,7 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/gatework/netops/iface"
+	"github.com/gatework/netops/v2/iface"
 )
 
 // ErrParse reports output a probe cannot account for completely.

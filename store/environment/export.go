@@ -15,8 +15,8 @@ import (
 
 	"modernc.org/sqlite"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // Export copies the committed database to a new file. Public copies are

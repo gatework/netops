@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 type model struct{ Loss float64 }

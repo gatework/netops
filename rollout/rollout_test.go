@@ -7,8 +7,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/rollout"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/rollout"
 )
 
 func devs() []device.Device {

@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/facts"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/facts"
 )
 
 func TestProbe(t *testing.T) {

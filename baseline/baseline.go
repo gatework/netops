@@ -13,11 +13,11 @@ import (
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/drift"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/drift"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // Setting is the expected value set of one keyed setting, such as
@@ -284,25 +284,24 @@ func (r Resolved) CheckConfig(doc *config.Document) []Violation {
 
 func (rule Rule) check(doc *config.Document, blk *parse.Node) []Violation {
 	var out []Violation
-	lines := blk.Children
+	seq := blk.Children()
 	if len(rule.section) == 0 {
-		lines = slices.Collect(blk.Walk())
+		seq = blk.Walk()
 	}
-	path := slices.Clone(blk.Path())
-	for i, line := range path {
-		path[i] = doc.Dialect().Mask(line)
-	}
+	lines := slices.Collect(seq)
+	dialect := doc.Dialect()
+	path := dialect.MaskPath(blk.Path())
 	for i, re := range rule.require {
-		if !slices.ContainsFunc(lines, func(n *parse.Node) bool { return re.MatchString(n.Text) }) {
+		if !slices.ContainsFunc(lines, func(n *parse.Node) bool { return re.MatchString(n.Text()) }) {
 			out = append(out, Violation{Rule: rule.ID, Title: rule.Title, Block: path, Kind: drift.KindMissing,
-				Pattern: rule.Require[i], Line: blk.Line.Number})
+				Pattern: rule.Require[i], Line: blk.Line().Number})
 		}
 	}
 	for i, re := range rule.forbid {
 		for _, n := range lines {
-			if re.MatchString(n.Text) {
+			if re.MatchString(n.Text()) {
 				out = append(out, Violation{Rule: rule.ID, Title: rule.Title, Block: path, Kind: drift.KindUnexpected,
-					Pattern: rule.Forbid[i], Line: n.Line.Number, Text: doc.Dialect().Mask(n.Text)})
+					Pattern: rule.Forbid[i], Line: n.Line().Number, Text: dialect.MaskAt(n.Parent().Path(), n.Text())})
 			}
 		}
 	}
@@ -316,8 +315,8 @@ func blocks(root *parse.Node, section []*regexp.Regexp) []*parse.Node {
 	for _, re := range section {
 		var next []*parse.Node
 		for _, n := range cur {
-			for _, c := range n.Children {
-				if re.MatchString(c.Text) {
+			for c := range n.Children() {
+				if re.MatchString(c.Text()) {
 					next = append(next, c)
 				}
 			}

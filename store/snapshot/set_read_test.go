@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestPinnedCommandsVerifyOnlyRequestedBodies(t *testing.T) {
@@ -28,7 +28,7 @@ func TestPinnedCommandsVerifyOnlyRequestedBodies(t *testing.T) {
 		{Command: "show clock", Raw: "midnight", RecordedAt: at},
 	}}
 	source, env := t.TempDir(), t.TempDir()
-	if err := snapshot.WriteDir(ctx, filepath.Join(source, dev.Mgmt.String()), observed); err != nil {
+	if err := snapshot.WriteExport(ctx, filepath.Join(source, dev.Mgmt.String()), "lab", dev, observed); err != nil {
 		t.Fatal(err)
 	}
 	cache := filepath.Join(env, "cache")

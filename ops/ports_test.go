@@ -5,9 +5,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/ops"
 )
 
 func TestCommandsPreservesFirstOccurrenceAndNil(t *testing.T) {

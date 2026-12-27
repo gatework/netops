@@ -5,7 +5,7 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 func TestNewRange(t *testing.T) {

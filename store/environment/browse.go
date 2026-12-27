@@ -7,9 +7,9 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // BatchSummary is public metadata about an immutable run. Failure counts

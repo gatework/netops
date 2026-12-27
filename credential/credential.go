@@ -6,9 +6,9 @@ import (
 
 	"strings"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // ErrNotFound reports that a provider has no credentials for a device.

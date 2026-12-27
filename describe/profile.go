@@ -8,10 +8,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/iface"
-	"github.com/gatework/netops/neighbor"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/iface"
+	"github.com/gatework/netops/v2/neighbor"
 )
 
 var (

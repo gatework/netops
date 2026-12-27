@@ -7,11 +7,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"time"
 
 	"go.yaml.in/yaml/v3"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // ErrInvalid reports an invalid inventory file or source configuration.
@@ -25,11 +26,14 @@ type Source interface {
 
 // Report accounts for the records of one source.
 type Report struct {
-	Source  string         `json:"source"`
-	Rows    int            `json:"rows"`
-	Dropped map[string]int `json:"dropped,omitempty"` // reason -> count
-	// Stale is set when the records came from a cache after a failed
-	// refresh.
+	Source      string         `json:"source"`
+	Rows        int            `json:"rows"`
+	Dropped     map[string]int `json:"dropped,omitempty"` // reason -> count
+	CacheStatus CacheStatus    `json:"cache_status,omitempty"`
+	FetchedAt   time.Time      `json:"fetched_at,omitzero"`
+	RefreshErr  error          `json:"-" yaml:"-"`
+	WriteErr    error          `json:"-" yaml:"-"`
+	// Stale reports historical rows outside their reuse TTL.
 	Stale bool `json:"stale,omitempty"`
 }
 

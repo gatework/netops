@@ -28,7 +28,9 @@ func checkRoutes(root *cobra.Command, routes []Route) error {
 }
 
 func checkRoute(root *cobra.Command, route Route) error {
-
+	if route.ExecutionIDOnly && (route.Path != "change" || route.Action != "verify") {
+		return errors.New("operator: execution ID restriction requires change.verify")
+	}
 	cmd := root
 	for path := range strings.SplitSeq(route.Path, ".") {
 		if path == "" && route.Path == "" {

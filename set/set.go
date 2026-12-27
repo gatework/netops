@@ -8,7 +8,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // Integer permits every built-in integer type and types derived from them.

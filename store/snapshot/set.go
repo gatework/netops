@@ -10,19 +10,20 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/backup"
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/backup"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // Member binds a device identity and view to its imported evidence.
@@ -212,25 +213,36 @@ func (i *importer) runtime(ctx context.Context, dirs []string) error {
 		}
 	}
 	i.missing()
+	// Never promote any member when another selected export failed validation.
+	// Expected missing/partial members can still be documented in a fixed set.
+	for _, row := range rows {
+		if row.m.Status == "invalid" || row.cacheErr != nil {
+			i.result.Updated = 0
+			return errors.Join(ErrCorrupt, errors.Join(i.failures...))
+		}
+	}
+	if len(i.failures) > 0 {
+		i.result.Updated = 0
+	}
 	return nil
 }
 
 func (i *importer) runtimeMember(ctx context.Context, path string, d device.Device) (Member, bool, error, error) {
 	m := Member{Device: d, Status: "available"}
-	if d.Labels["view"] != "" {
-		m.Status = "identity_conflict"
-		return m, false, nil, nil
-	}
-	c, err := ReadLegacyDir(ctx, path, nil)
-	if err != nil || len(c.Outputs) == 0 {
+	scope := exportScope{environment: i.set.Manifest.Environment, view: d.Labels["view"]}
+	key := store.DeviceKey(d, scope.view)
+	c, err := readCapture(ctx, path, d.Mgmt, nil, readOptions{stored: true, key: key, export: scope})
+	if err != nil || len(c.Outputs) == 0 || filepath.Base(path) != d.Mgmt.String() {
 		m.Status, m.Reason = "invalid", "invalid_capture"
 		return m, false, nil, ctx.Err()
 	}
-	if c.DeviceKey != "" && c.DeviceKey != store.DeviceKey(d, d.Labels["view"]) {
-		m.Status, m.Reason = "identity_conflict", "identity_conflict"
-		return m, false, nil, nil
+	// A file from outside this process cannot attest a live session. Preserve
+	// adverse evidence, but do not upgrade a file claim to a trusted match.
+	for n := range c.Outputs {
+		if c.Outputs[n].Identity == evidence.IdentityMatched {
+			c.Outputs[n].Identity = evidence.IdentityUnavailable
+		}
 	}
-	c.DeviceKey = store.DeviceKey(d, d.Labels["view"])
 	m.Digest, m.ObservedAt = captureDigest(c), c.RecordedAt()
 	if len(c.Failures()) != 0 {
 		m.Status = "partial"
@@ -244,7 +256,7 @@ func (i *importer) runtimeMember(ctx context.Context, path string, d device.Devi
 	if err != nil {
 		return m, false, nil, err
 	}
-	updated, err := importCapture(ctx, dst, c, i.staging == nil)
+	updated, err := importCapture(ctx, dst, c, true)
 	return m, updated, err, ctx.Err()
 }
 
@@ -271,6 +283,9 @@ func captureHash(host netip.Addr, prompt string) *evidence.Hasher {
 func hashCommand(h *evidence.Hasher, o capture.Output, digest evidence.Digest) {
 	h.String("command", o.Command).String("body", string(digest)).String("failure", string(o.Failure)).
 		String("at", o.RecordedAt.UTC().Format(time.RFC3339Nano)).Int("duration_ms", o.Duration.Milliseconds())
+	if o.CollectionID != "" || o.Identity != "" {
+		h.String("collection", o.CollectionID).String("identity", string(o.Identity))
+	}
 	if o.RecordedPrompts != nil {
 		h.String("before", o.RecordedPrompts.Before).String("after", o.RecordedPrompts.After)
 	}
@@ -408,6 +423,9 @@ func ImportSet(ctx context.Context, cacheDir, environment string, inventory *dev
 		}
 	}
 	if len(dirs) > 0 {
+		if strings.TrimSpace(environment) == "" || strings.TrimSpace(environment) != environment {
+			return i.result, nil, ErrCorrupt
+		}
 		err = i.runtime(ctx, dirs)
 	} else {
 		err = i.configurations(ctx, src)
@@ -418,6 +436,10 @@ func ImportSet(ctx context.Context, cacheDir, environment string, inventory *dev
 	if err = ctx.Err(); err != nil {
 		return i.result, nil, err
 	}
+	return i.finish(ctx, root, preview)
+}
+
+func (i *importer) finish(ctx context.Context, root string, preview bool) (ImportResult, *Set, error) {
 	i.set.Manifest.Skipped = i.result.Skipped
 	if err := i.set.indexMembers(); err != nil {
 		return i.result, nil, err
@@ -429,10 +451,42 @@ func ImportSet(ctx context.Context, cacheDir, environment string, inventory *dev
 	i.set.ID = string(evidence.DigestOf(body))
 	if !preview {
 		if err := i.publish(ctx, root, body); err != nil {
+			if i.set.Manifest.Kind == "runtime" {
+				i.result.Updated = 0
+			}
 			return i.result, nil, err
+		}
+		if i.set.Manifest.Kind == "runtime" && len(i.failures) == 0 {
+			if err := i.installRuntime(ctx); err != nil {
+				return i.result, &i.set, err
+			}
 		}
 	}
 	return i.result, &i.set, errors.Join(i.failures...)
+}
+
+// Install only verified, frozen members, never a second read of an external
+// directory. Recheck update winners under the per-device generation lock.
+func (i *importer) installRuntime(ctx context.Context) error {
+	i.result.Updated = 0
+	for _, m := range i.set.Manifest.Members {
+		dst, err := deviceRoot(i.cacheDir, m.Device)
+		if err != nil {
+			return err
+		}
+		c, err := i.set.ReadCommands(ctx, m.Device.Mgmt, nil)
+		if err != nil {
+			return err
+		}
+		updated, err := importCapture(ctx, dst, c, false)
+		if err != nil {
+			return err
+		}
+		if updated {
+			i.result.Updated++
+		}
+	}
+	return nil
 }
 
 func (i *importer) publish(ctx context.Context, dir string, manifest []byte) error {

@@ -19,10 +19,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/secret"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/secret"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/term"
 )
 
 // ErrInvalid reports an invalid sink configuration.

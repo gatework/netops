@@ -1,6 +1,6 @@
 # netops 平台能力设计（对标商用产品）
 
-本文记录平台能力引入前的差距分析。当前接口和运行规则见[设计](design.md)与 [v1 手册](v1.md)。
+本文记录平台能力引入前的差距分析。当前接口和运行规则见[设计](design.md)与 [v2 手册](v2.md)。
 
 ## 1. 目标
 
@@ -101,7 +101,7 @@ var ErrHeld  // 包含当前持有者，供 CLI 提示"被 fabric/alice 的 chg-
 - 租约按归一化的设备管理地址互斥。`Acquire` 在工具、操作者及用途三者都相同时允许重入。`Renew` 只延长仍有效且令牌一致的租约。
 - `Acquire` 先校验全部设备名。中途失败时，只回收这次新增的租约，保留原先持有的租约。回收使用独立的 10 秒总时限，回收错误与获取错误一并返回。
 - `store/lease` 用文件锁保证比较并交换，一台设备一个 JSON 文件。
-- `ops.DeployRequest.Leases` 启用后，每波先整体获取租约，再开始设备操作。未指定 `Holder.Purpose` 时，用变更集摘要加随机值区分执行。指定时，请传入该次执行独有的标识。
+- `ops.DeployRequest.Leases` 在正式执行时必填，每波先整体获取租约，再开始设备操作。未指定 `Holder.Purpose` 时，用变更集摘要加随机值区分执行。指定时，请传入该次执行独有的标识。
 - 每波按剩余有效期的三分之一续租。续租失败或租约到期时，取消本波任务，等待其退出，停止后续波次，标记待复核的回执。释放租约使用独立的限时上下文。已发送命令不会自动重发。
 
 ### 3.4 lifecycle：软件生命周期合规
@@ -134,7 +134,7 @@ func (Policy) Permits(actor string, p Permission) bool                     // �
 ```
 
 - `admin` 隐含全部权限；Scope 为空表示全部设备。
-- `ops.DeployRequest` 新增可选 `Authorize func(device.Device) error`，在打开会话前拒绝越权设备；`governance` 审批只计入拥有 `approve` 权限的审批人，由调用方先用 Policy 过滤。
+- `ops.DeployRequest` 正式执行要求提供 `Authorize func(device.Device) error`、`Governance` 和 `Leases`，在打开会话前拒绝越权设备；`governance` 审批只计入拥有 `approve` 权限的审批人，由调用方先用 Policy 过滤。
 
 ### 3.6 report：统一报表
 

@@ -17,7 +17,7 @@ import (
 	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 //go:embed schema.sql

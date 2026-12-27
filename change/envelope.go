@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"reflect"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // SchemaVersion is the version of the Envelope document.
@@ -71,6 +71,17 @@ func (e Envelope) CheckDigest() error {
 		return fmt.Errorf("%w: envelope digest mismatch", ErrInvalid)
 	}
 	return nil
+}
+
+// SaveMemberDigest binds one reviewed plan (including its target and baseline)
+// to the procedure approved for that target ID. Submit the resulting member
+// digests to SetDigest. The domain versions the persistence policy.
+func SaveMemberDigest(plan evidence.Digest, target string, procedure evidence.Digest) (evidence.Digest, error) {
+	if !plan.Valid() || target == "" || !procedure.Valid() {
+		return "", fmt.Errorf("%w: invalid save member", ErrInvalid)
+	}
+	return evidence.NewHasher("netops/deploy/save/v1").
+		String("plan", string(plan)).String("target", target).String("procedure", string(procedure)).Sum(), nil
 }
 
 // SetDigest identifies a nonempty set of distinct reviewed plans. The order

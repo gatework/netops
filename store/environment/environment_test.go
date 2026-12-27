@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func TestEvidenceAndPublication(t *testing.T) {
@@ -40,7 +40,9 @@ func TestEvidenceAndPublication(t *testing.T) {
 	at := time.Now().UTC()
 	private := "private\r\nexact\x00evidence"
 	raw := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show config", Raw: private, RecordedAt: at}}}
-	c := environment.Collection{ID: "a", Module: "wireless", Started: at, Finished: at, Devices: []environment.Member{{Device: d, Capture: raw}}}
+	proof := cache.CommandReceipt{Command: raw.Outputs[0].Command, Source: cache.SourceCollected, Digest: raw.Outputs[0].Digest(), ObservedAt: at}
+	receipt := cache.Receipt{Device: d, Source: proof.Source, Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: proof.Source, ObservedAt: at, Commands: []cache.CommandReceipt{proof}}}}
+	c := environment.Collection{ID: "a", Module: "wireless", Started: at, Finished: at, Devices: []environment.Member{{Device: d, Capture: raw, Receipt: receipt}}}
 	var committed []string
 	ctx = evidence.ObservePublications(ctx, func(module, field, id string) {
 		committed = append(committed, module+"/"+field+"/"+id)

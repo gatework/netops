@@ -4,7 +4,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Backup is one configuration taken from a device, ready to archive.

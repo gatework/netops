@@ -10,9 +10,9 @@ import (
 	"regexp"
 	"slices"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 type object = map[string]any
@@ -70,7 +70,7 @@ var gapCode = regexp.MustCompile("^[a-z][a-z0-9_.-]{0,79}$")
 
 func operation[T any](s scope, action, description, effect string, fields object, required []string, run func(context.Context, query) (T, []string, []string, error)) operator.Operation {
 	if !s.bound {
-		fields["environment"] = object{"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"}
+		fields["environment"] = object{"type": "string", "pattern": bootstrap.EnvironmentNamePattern}
 	}
 	schema := object{"type": "object", "properties": fields, "additionalProperties": false}
 	if len(required) > 0 {

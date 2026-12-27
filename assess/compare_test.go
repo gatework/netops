@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 )
 
 func TestCompare(t *testing.T) {

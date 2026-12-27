@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Notify publishes the events of an operation. The zero value publishes

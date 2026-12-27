@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gatework/netops/lease"
+	"github.com/gatework/netops/v2/lease"
 )
 
 // memStore is an in-memory lease.Store for the example.

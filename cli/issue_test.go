@@ -10,8 +10,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cli"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/term"
 )
 
 func TestEarlyMachineFailureUsesDeclaredContract(t *testing.T) {
@@ -54,16 +54,42 @@ func TestEarlyMachineFailureUsesDeclaredContract(t *testing.T) {
 				return
 			}
 			var got struct {
-				Schema string
-				Result json.RawMessage
-				Issues []term.Issue
+				Schema, Operation string
+				Version           int `json:"result_version"`
+				Result            json.RawMessage
+				Issues            []term.Issue
 			}
-			if err := json.Unmarshal(buf.Bytes(), &got); err != nil || got.Schema != "tool.export.v2" || string(got.Result) != "null" || len(got.Issues) != 1 || got.Issues[0].Code != tc.want {
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil || got.Schema != term.OperationSchema || got.Operation != "tool.export" || got.Version != 2 || string(got.Result) != "null" || len(got.Issues) != 1 || got.Issues[0].Code != tc.want {
 				t.Fatalf("document: %v %s", err, buf.Bytes())
 			}
 			if tc.name == "required" && (got.Issues[0].Field != "output" || got.Issues[0].Reason != "required") {
 				t.Fatal(got.Issues)
 			}
 		})
+	}
+}
+
+func TestStartupFormatRespectsTerminatorAndFlagValues(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args []string
+		want bool
+	}{
+		{[]string{"export", "-o", "--json"}, false},
+		{[]string{"export", "--output", "--json"}, false},
+		{[]string{"export", "--output=x", "--json=1"}, true},
+		{[]string{"export", "--unknown", "--json=TRUE"}, true},
+		{[]string{"export", "--json=1", "--json=0"}, false},
+		{[]string{"export", "--", "--json"}, false},
+		{[]string{"--env-file", "--json", "export"}, false},
+	} {
+		root := &cobra.Command{Use: "tool"}
+		child := &cobra.Command{Use: "export", Run: func(*cobra.Command, []string) {}}
+		child.Flags().StringP("output", "o", "", "")
+		root.AddCommand(child)
+		cli.Configure(root)
+		if got := cli.MachineOutput(root, tc.args); got != tc.want {
+			t.Errorf("%v: %t", tc.args, got)
+		}
 	}
 }

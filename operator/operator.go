@@ -2,10 +2,8 @@
 package operator
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"maps"
 	"math"
@@ -16,9 +14,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Operation binds a stable ID and public data contract to an in-process handler.
@@ -47,14 +44,16 @@ type Operation struct {
 // callers. Other flags, including scripts, credentials and output paths, cannot
 // be supplied. Fixed flags are supplied by the module, never by the caller.
 type Route struct {
-	Path     string
-	Action   string
-	Effect   string
-	Operands string // required string properties in positional order
-	Tail     string // optional additional positional string values after Operands
-	Flags    string // property names matching flags, separated by spaces
-	Required string // required flag properties
-	Fixed    []string
+	// ExecutionIDOnly narrows change.verify for providers without legacy plan receipts.
+	ExecutionIDOnly bool
+	Path            string
+	Action          string
+	Effect          string
+	Operands        string // required string properties in positional order
+	Tail            string // optional additional positional string values after Operands
+	Flags           string // property names matching flags, separated by spaces
+	Required        string // required flag properties
+	Fixed           []string
 }
 
 // Runner executes a fresh in-process invocation with isolated I/O.
@@ -98,7 +97,9 @@ func Catalog(root *cobra.Command, run Runner, routes []Route) []Operation {
 	return ops
 }
 
-var safeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+var environmentID = regexp.MustCompile(bootstrap.EnvironmentNamePattern)
+var batchID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+var planOrAttemptID = regexp.MustCompile("^([a-f0-9]{32}|[a-f0-9]{64})$")
 var attemptID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 var digest = regexp.MustCompile(`^[a-f0-9]{64}$`)
 
@@ -114,13 +115,14 @@ type binding struct {
 	tail               string
 	fields             map[string]any
 	changeAction, id   string
+	executionIDOnly    bool
 }
 
 func bind(cmd *cobra.Command, run Runner, r Route) Operation {
 	path := strings.Fields(cmd.CommandPath())
 	id := strings.Join(path, ".")
 	route := slices.Clone(path)
-	b := binding{command: slices.Clone(path[1:]), fixed: slices.Clone(r.Fixed), operands: strings.Fields(r.Operands), fields: map[string]any{}}
+	b := binding{executionIDOnly: r.ExecutionIDOnly, command: slices.Clone(path[1:]), fixed: slices.Clone(r.Fixed), operands: strings.Fields(r.Operands), fields: map[string]any{}}
 	if r.Action != "" {
 		id += "." + r.Action
 		if cmd.Name() == "change" {
@@ -172,7 +174,12 @@ func (b *binding) declare(cmd *cobra.Command, r Route) {
 	}
 	names := strings.Fields(r.Flags)
 	if r.Effect != "operator_cli" {
-		names = append(names, "environment", "select", "exclude")
+		names = append(names, "environment")
+		// An immutable review or verification is scoped by its reference.
+		// The change command also has selectors, but only planning accepts them.
+		if b.changeAction != "show" && b.changeAction != "verify" {
+			names = append(names, "select", "exclude")
+		}
 	}
 	for _, name := range names {
 		if f := cmd.Flag(name); f != nil {
@@ -182,15 +189,25 @@ func (b *binding) declare(cmd *cobra.Command, r Route) {
 		}
 	}
 	if b.changeAction == "show" || b.changeAction == "verify" {
-		b.fields["reference"] = map[string]any{"type": "string", "pattern": "^([a-f0-9]{32}|[a-f0-9]{64})$", "description": "计划或执行回执 ID"}
+		description := "计划或执行回执 ID"
+		if b.changeAction == "verify" && b.executionIDOnly {
+			description = "执行回执 ID"
+		}
+		b.fields["reference"] = b.schema("reference", "string", description)
 		b.required = append(b.required, "reference")
 	}
 }
 
 func (b *binding) format(name string) *regexp.Regexp {
 	switch {
-	case name == "environment" || name == "batch":
-		return safeID
+	case name == "environment":
+		return environmentID
+	case name == "batch":
+		return batchID
+	case name == "reference" && b.changeAction == "verify" && b.executionIDOnly:
+		return attemptID
+	case name == "reference" && (b.changeAction == "show" || b.changeAction == "verify"):
+		return planOrAttemptID
 	case name == "snapshot" || b.id == "fabric.diff" && name == "from" || strings.HasSuffix(b.id, ".snapshot.show") && name == "target":
 		return digest
 	default:
@@ -222,7 +239,7 @@ func (b *binding) arguments(input map[string]any) ([]string, error) {
 	switch b.changeAction {
 	case "verify", "show":
 		ref, ok := input["reference"].(string)
-		if !ok || !(attemptID.MatchString(ref) || digest.MatchString(ref)) {
+		if !ok || !b.accept("reference", ref) {
 			return nil, argumentIssue("reference", "invalid_value")
 		}
 		args = append(args, "--"+b.changeAction+"="+ref)
@@ -379,84 +396,16 @@ func integer(value any) (string, bool) {
 
 // ResultSchema describes the common result contract.
 func ResultSchema() map[string]any {
-	return map[string]any{"type": "object", "required": []string{"schema", "status", "result", "evidence", "issues", "next_actions"}, "properties": map[string]any{
-		"schema": map[string]any{"type": "string"}, "status": map[string]any{"type": "string"}, "result": map[string]any{}, "evidence": map[string]any{}, "issues": map[string]any{"type": "array"}, "next_actions": map[string]any{"type": "array"},
+	return map[string]any{"type": "object", "required": []string{"schema", "operation", "request_id", "result_version", "status", "result", "evidence", "issues", "next_actions"}, "properties": map[string]any{
+		"schema":         map[string]any{"type": "string", "const": term.OperationSchema},
+		"operation":      map[string]any{"type": "string", "minLength": 1},
+		"request_id":     map[string]any{"type": "string", "minLength": 1},
+		"result_version": map[string]any{"type": "integer", "minimum": 1},
+		"status":         map[string]any{"type": "string", "enum": term.Statuses()},
+		"result":         map[string]any{}, "evidence": map[string]any{}, "issues": map[string]any{"type": "array"}, "next_actions": map[string]any{"type": "array"},
 	}}
 }
 
 func result(id, status string, value, evidence, issues, next any) map[string]any {
-	return map[string]any{"schema": id + ".v1", "status": status, "result": value, "evidence": evidence, "issues": issues, "next_actions": next}
-}
-
-type limitedBuffer struct {
-	data  bytes.Buffer
-	limit int64
-	err   error
-}
-
-func (b *limitedBuffer) Write(p []byte) (int, error) {
-	if b.err != nil || int64(len(p)) > b.limit-int64(b.data.Len()) {
-		b.err = failure.New(failure.CodeLimit, "operator").Because("result_budget")
-		return 0, b.err
-	}
-	return b.data.Write(p)
-}
-
-func execute(ctx context.Context, run Runner, id string, args []string) (map[string]any, error) {
-	if run == nil {
-		return nil, fmt.Errorf("%s has no runner", id)
-	}
-	out := limitedBuffer{limit: 32 << 20}
-	if b := budget.FromContext(ctx); b != nil {
-		out.limit = min(out.limit, b.ResultRemaining())
-	}
-	code := run(ctx, args, &out, io.Discard)
-	if out.err != nil {
-		return nil, out.err
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	var doc struct {
-		Schema      string
-		Status      string
-		Evidence    json.RawMessage
-		Issues      []any
-		NextActions []any `json:"next_actions"`
-		Result      json.RawMessage
-		Freshness   json.RawMessage
-	}
-	err := json.Unmarshal(out.data.Bytes(), &doc)
-	if err != nil || doc.Result == nil || doc.Schema == "" {
-		return nil, fmt.Errorf("%s returned an invalid result document", id)
-	}
-	status := term.OutcomeStatus(code)
-	if doc.Status != "" && doc.Status != "unreported" && (code == 0 || status == doc.Status) {
-		status = doc.Status
-	}
-	issues := doc.Issues
-	if issues == nil {
-		issues = []any{}
-	}
-	if code != 0 && len(issues) == 0 {
-		issues = append(issues, map[string]any{"code": status, "exit_code": code})
-	}
-	if doc.NextActions != nil && len(doc.Evidence) > 0 {
-		return result(id, status, doc.Result, doc.Evidence, issues, doc.NextActions), nil
-	}
-	var e any = []any{}
-	var next []any
-	if len(doc.Freshness) > 0 && string(doc.Freshness) != "null" {
-		e = doc.Freshness
-		var action struct {
-			Next map[string]any `json:"next_action"`
-		}
-		if json.Unmarshal(doc.Freshness, &action) == nil && action.Next != nil {
-			next = append(next, action.Next)
-		}
-	}
-	if next == nil {
-		next = []any{}
-	}
-	return result(id, status, doc.Result, e, issues, next), nil
+	return term.OperationDocument(id, "", map[string]any{"schema": id + ".v1", "status": status, "result": value, "evidence": evidence, "issues": issues, "next_actions": next})
 }

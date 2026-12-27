@@ -21,6 +21,19 @@ type SettingsFile struct {
 	Body   []byte
 }
 
+// Resolve the file link without rewriting parent paths such as /var on
+// macOS. Non-linked settings retain the absolute spelling their owner chose.
+func documentPath(path string) (string, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return filepath.EvalSymlinks(path)
+	}
+	return path, nil
+}
+
 // ReadSettings selects one document. A path supplied by a flag or the
 // environment must exist. Automatic discovery permits an absent document.
 func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (SettingsFile, error) {
@@ -52,13 +65,9 @@ func (e Env) ReadSettings(ctx context.Context, explicit string, disabled bool) (
 	if err != nil {
 		return SettingsFile{}, err
 	}
-	if info, err := os.Lstat(abs); err != nil {
+	abs, err = documentPath(abs)
+	if err != nil {
 		return SettingsFile{}, err
-	} else if info.Mode()&os.ModeSymlink != 0 {
-		abs, err = filepath.EvalSymlinks(abs)
-		if err != nil {
-			return SettingsFile{}, err
-		}
 	}
 	body, _, err := ReadFile(ctx, abs, false)
 	if err != nil {

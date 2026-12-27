@@ -9,15 +9,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/collection"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/collection"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type dialer struct {
@@ -26,7 +26,7 @@ type dialer struct {
 	closeErr error
 }
 
-func (*dialer) CanConnect(context.Context, device.Device) bool {
+func (*dialer) CheckCredentials(context.Context, device.Device) error {
 	panic("credential checks must be deferred to Open")
 }
 

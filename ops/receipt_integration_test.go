@@ -7,15 +7,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestReceiptPublication(t *testing.T) {
@@ -133,8 +133,8 @@ func TestEventsAndProbePredicatesCannotChangeEvidence(t *testing.T) {
 
 type failedMerge struct{ ops.Snapshots }
 
-func (failedMerge) Merge(context.Context, capture.Capture) (capture.Capture, error) {
-	return capture.Capture{}, errors.New("disk unavailable")
+func (failedMerge) MergeReport(context.Context, capture.Capture) (capture.Capture, cache.MergeReport, error) {
+	return capture.Capture{}, nil, errors.New("disk unavailable")
 }
 
 func TestCaptureHookAndStorageAndCloseFailure(t *testing.T) {
@@ -182,5 +182,52 @@ func TestSkippedReceiptCannotChangeBatch(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || len(got.Results) != 1 || got.Results[0].Device.Labels["view"] != "inside" {
 		t.Fatalf("cancelled result rewritten: %+v %v", got, err)
+	}
+}
+
+func TestBatchPreservesSupersededLiveObservation(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	d := devices(1)[0]
+	d.Platform = "example"
+	st, err := snapshot.OpenDevice(t.TempDir(), d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winning := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show clients", Raw: "winner", RecordedAt: t0.Add(time.Second)}}}
+	if err := st.Save(ctx, winning); err != nil {
+		t.Fatal(err)
+	}
+	attempt := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show clients", Raw: "delayed", RecordedAt: t0}}}
+	result, err := ops.Refresh(ctx, ops.RefreshRequest{
+		Devices: []device.Device{d}, Dimensions: []evidence.Dimension{"clients"}, Probes: probes,
+		Dialer: attributedSession{response: attempt}, Snapshots: st, Policy: cache.Policy{Mode: cache.ModeLive, DefaultTTL: time.Minute},
+	})
+	if err != nil || len(result.Receipts) != 1 {
+		t.Fatal(err)
+	}
+	r := result.Receipts[0]
+	if r.Stored || r.BatchStored || len(r.Snapshot) != 1 || r.Snapshot[0].Outcome != cache.MergeSuperseded {
+		t.Fatalf("false storage claim %+v", r)
+	}
+	members, err := environment.ReceiptMembers(result.Receipts, result.Captures)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := environment.Publish(ctx, root, "lab", environment.Collection{ID: "delayed", Module: "sample", Devices: members}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := environment.Path(root, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := environment.LoadMember(ctx, path, "delayed", r.DeviceKey())
+	if err != nil || m.Receipt.Stored || !m.Receipt.BatchStored || members[0].Receipt.BatchStored || m.Capture.Outputs[0].Raw != attempt.Outputs[0].Raw || m.Capture.Outputs[0].CollectionID == "" || !m.Capture.Outputs[0].SameObservation(result.Captures[0].Outputs[0]) {
+		t.Fatalf("batch claim or evidence lost: %v", err)
+	}
+	got, ok, err := st.Load(ctx, d.Mgmt)
+	if err != nil || !ok || !got.Outputs[0].SameObservation(winning.Outputs[0]) {
+		t.Fatalf("current snapshot changed: %v", err)
 	}
 }

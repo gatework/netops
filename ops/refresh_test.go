@@ -11,15 +11,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 type credentialChecks struct {
@@ -27,9 +27,9 @@ type credentialChecks struct {
 	checks int
 }
 
-func (d *credentialChecks) CanConnect(ctx context.Context, target device.Device) bool {
+func (d *credentialChecks) CheckCredentials(ctx context.Context, target device.Device) error {
 	d.checks++
-	return d.Dialer.CanConnect(ctx, target)
+	return d.Dialer.CheckCredentials(ctx, target)
 }
 
 func TestReadProbes(t *testing.T) {
@@ -641,5 +641,45 @@ func TestAutoPreservesReadErrorWhenCollectionSkipped(t *testing.T) {
 	f := got.Freshness[0]
 	if f.Skipped != cache.SkipNoCredentials || f.Failure != failure.CodeStorage || f.Receipt.StorageFailure != failure.CodeStorage || len(got.Captures) != 0 {
 		t.Error("missing credentials obscured snapshot corruption")
+	}
+}
+
+type failingCredentials struct {
+	*credentialChecks
+	err error
+}
+
+func (d *failingCredentials) CheckCredentials(context.Context, device.Device) error {
+	d.checks++
+	return d.err
+}
+
+func TestRefreshPreservesCredentialFailure(t *testing.T) {
+	t.Parallel()
+	for _, want := range []failure.Code{failure.CodeAuth, failure.CodeInvalid, failure.CodeNoCreds, failure.CodeTimeout, failure.CodeCancelled} {
+		t.Run(string(want), func(t *testing.T) {
+			t.Parallel()
+			st, err := snapshot.Open(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dial, _ := lab(1)
+			d := &failingCredentials{credentialChecks: &credentialChecks{Dialer: dial}, err: failure.New(want, "provider")}
+			targets := devices(1)
+			req := ops.RefreshRequest{Devices: targets, Dimensions: []evidence.Dimension{"clients"}, Probes: probes, Snapshots: st, Dialer: d,
+				Policy: cache.Policy{Mode: cache.ModeAuto, DefaultTTL: time.Hour}, Now: func() time.Time { return t0 }}
+			got, err := ops.Refresh(t.Context(), req)
+			if err != nil || len(got.Receipts) != 1 || got.Receipts[0].Failure != want || got.Freshness[0].Failure != want ||
+				(got.Freshness[0].Skipped == cache.SkipNoCredentials) != (want == failure.CodeNoCreds) || d.checks != 1 || dial.Opens() != 0 {
+				t.Fatalf("preflight changed %s: %+v, err=%v checks=%d", want, got, err, d.checks)
+			}
+			if err := st.Save(t.Context(), capture.Capture{Host: targets[0].Mgmt, Outputs: []capture.Output{{Command: "show clients", Raw: "cached", RecordedAt: t0}}}); err != nil {
+				t.Fatal(err)
+			}
+			got, err = ops.Refresh(t.Context(), req)
+			if err != nil || len(got.Captures) != 1 || got.Receipts[0].Failure != "" || d.checks != 1 || dial.Opens() != 0 {
+				t.Fatalf("fresh cache queried credentials: %+v, %v", got, err)
+			}
+		})
 	}
 }

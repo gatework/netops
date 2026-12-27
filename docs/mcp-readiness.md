@@ -1,5 +1,7 @@
 # 固定批次与只读刷新
 
+操作结果、权限和脚本迁移见 [CLI 与 MCP 操作结果 v2](operation-v2.md)。接入业务仓前请核对[迁移清单](consumer-migration.md)。
+
 ## 责任分工
 
 | 包 | 公开能力 | 必须保持的条件 |
@@ -35,6 +37,8 @@ go test -race -shuffle=on ./operator/... ./cache ./evidence ./store/environment
 ## 采集、诊断及命令交付契约
 
 - 调用方冻结必选命令。会话只返回该次请求内的输出。`ops.Collect` 和 `ops.RunProbes` 复制命令切片、验证设备与逻辑视图，超范围结果返回 `protocol`，不会进入保存钩子。`ops.OptionalProbes` 由探针定义，必选成功后单独调用和验收，允许可选维度被拒绝。多次响应按同一命令的最后一次判定，引用仍用捕获中的原始序号。
+- `ops.RefreshRequest.RequireIdentity` 要求缓存绑定设备、平台和视图。会话身份由 `ops.IdentityReporter` 单独报告。`capture.Output` 与 `cache.CommandReceipt` 保存相同的采集 ID 和会话结论。只有所需命令全部成功、带可核对的采集 ID 且均匹配时，汇总身份才是 `matched`。任何不符优先报告 `mismatch`，其余缺口为 `unavailable`。最近一次尝试只影响退避和诊断。
+- 使用 `cache.SummarizeCommands` 汇总命令证明。完整维度按最早成功命令计算观测时间。混合来源按采集、回退、复用、历史的顺序展示，逐命令保留原来源。回放核对正文、设备与实际执行位置。规划仍需分别验证身份、时效、命令完整性和业务解析结果。
 - 跨模块私有查询在入口绑定 `environment.WithPrivateEnvironment`。在执行每次 `Read` 的查询前，用同一只读视图检查环境与私有标记。不要用不识别环境的 `ReadSQLite` 读取跨域私有视图。失去身份或跨代读取时丢弃本次结论。
 - 库函数向上返回带原因的错误。复合错误用 `errors.Join` 保留各分支，由 `failure.Classify` 给出公共类别，无效枚举归入 `internal`。不要把原始回显、路径、目标、身份、命令参数或错误文本放进可公开的结构化事件。
 - 前台 CLI 用 `cli.RunProcess` 统一信号和日志。在单次执行内使用 `cli.NewDelivery`，将 `Output` 交给命令，`defer delivery.Finish(&exitCode)` 包住包括 JSON 尾部在内的最后一次写入。已发送变更时用 `Sent` 标记本地执行 ID。读取输出丢失返回 1，已下发而回执丢失返回 4，先查执行记录。执行 ID 须由本地生成。
@@ -49,7 +53,7 @@ go test -race -shuffle=on ./operator/... ./cache ./evidence ./store/environment
 ## 在宿主中启用限额
 
 - 每次顶层请求创建一个 `budget.New(budget.Limits{})`，通过 `budget.WithContext` 传给全部阶段。嵌套操作继承同一额度。默认每地址 128 MiB、整次采集 256 MiB、注册表编码结果累计 32 MiB。负数无效，未安装预算时保留原行为。
-- 设备适配器可实现 `ops.BoundedSession`，在读取前按余额缩小上限，完成后对实际接收的字节调用 `Charge`。并发请求可能在检查后消耗余额，必须检查扣减结果。旧 `ops.Session` 在返回后按顺序核算，无法限制驱动内部的峰值分配。
+- 设备适配器统一实现 `ops.Session.Collect(ctx, commands, b)`。读取前调用 `b.Acquire` 取得临时额度，按返回上限收紧待匹配输入和输出，保留结果前按实际字节调用 `Charge`，退出时释放额度。并发时需复核扣减结果。独立的 `Limits.InFlight` 默认与请求总额相同。
 - `operator.Registry.Call` 对编码后的结果计费。该限额控制注册表接受的结果，不限制序列化前的内存、文件传输或传输协议开销。已提交的批次独立有效。遇到超限先核查已发布引用，避免盲目重试。
 - `batch.Options.Timeout` 从提交设备任务起覆盖等待工作协程、分区、重试和退避。持久化收尾使用 `SinkTimeout`。对有可变字段的结果设置 `CloneValue`，避免观察者和持久化回调共享可修改状态。
 - 限额模式下后台监听在返回任务 ID 后保留调用时的截止时间和额度，客户端可显式取消。无预算的调用方继续使用原会话生命周期。设备驱动和回调必须响应上下文取消。

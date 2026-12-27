@@ -4,8 +4,8 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // bounce is an imperative change: it succeeds when the uptime restarted.

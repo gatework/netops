@@ -4,7 +4,7 @@ import (
 	"errors"
 	"strings"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 // ErrUnrecognized reports output that is not this platform's facts.

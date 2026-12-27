@@ -7,18 +7,19 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 type storedDevice struct {
 	cache.Entry
-	capture capture.Capture
-	readErr error
+	capture       capture.Capture
+	readErr       error
+	credentialErr error
 }
 
 // activeDimensions is the collection profile. Read-only dimensions never
@@ -135,7 +136,7 @@ func (r RefreshRequest) chooseAuto(e storedDevice, decision cache.Decision, resu
 		}
 		source := cache.SourceReused
 		if slices.Contains(decision.Stale, dim) {
-			if current.Failure == failure.CodeCancelled || e.readErr != nil {
+			if current.Failure == failure.CodeCancelled || failure.Primary(e.credentialErr) == failure.CodeCancelled || e.readErr != nil {
 				continue
 			}
 			source = cache.SourceFallback
@@ -190,7 +191,7 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 	if r.Policy.Mode == cache.ModeAuto {
 		chosen, origins, allowed = r.chooseAuto(e, decision, result, current)
 	}
-	err := e.readErr
+	err := errors.Join(e.readErr, e.credentialErr)
 	if attempted {
 		err = result.Err
 	}
@@ -203,6 +204,7 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 	if r.Policy.Mode == cache.ModeAuto {
 		applyOrigins(&receipt, origins, allowed, recorded)
 		if attempted {
+			receipt.Snapshot = slices.Clone(current.Snapshot)
 			receipt.Failure = current.Failure
 			receipt.CloseFailure, receipt.StorageFailure = current.CloseFailure, current.StorageFailure
 			if receipt.Source == cache.SourceCollected {
@@ -254,7 +256,6 @@ func applyOrigins(r *cache.Receipt, origins map[string]cache.Source, allowed map
 	r.Source = cache.SourceUnavailable
 	for i := range r.Dimensions {
 		dim := &r.Dimensions[i]
-		dim.Source = cache.SourceUnavailable
 		var excluded bool
 		for j := range dim.Commands {
 			cmd := &dim.Commands[j]
@@ -269,26 +270,13 @@ func applyOrigins(r *cache.Receipt, origins map[string]cache.Source, allowed map
 			}
 			if source != "" {
 				cmd.Source = source
-				dim.Source = readSource(dim.Source, source)
 			}
 		}
+		*dim = cache.SummarizeCommands(dim.Dimension, dim.Commands)
 		if excluded {
-			summarizeCommands(dim)
 			delete(recorded, dim.Dimension)
 		}
-		r.Source = readSource(r.Source, dim.Source)
+		r.Source = cache.MergeSource(r.Source, dim.Source)
 	}
-}
-
-func readSource(a, b cache.Source) cache.Source {
-	switch {
-	case a == cache.SourceCollected || b == cache.SourceCollected:
-		return cache.SourceCollected
-	case a == cache.SourceFallback || b == cache.SourceFallback:
-		return cache.SourceFallback
-	case a == cache.SourceReused || b == cache.SourceReused:
-		return cache.SourceReused
-	default:
-		return cache.SourceUnavailable
-	}
+	r.Identity = cache.ObservationIdentity(r.Dimensions)
 }

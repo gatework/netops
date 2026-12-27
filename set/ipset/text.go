@@ -6,7 +6,7 @@ import (
 	"net/netip"
 	"strings"
 
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // ErrLimit reports text over 8 MiB or a list of more than 65,536 items.

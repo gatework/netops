@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
 )
 
 // ModelTable exercises one real table through both registry forms. It requires

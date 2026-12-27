@@ -10,8 +10,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // SchemaVersion is the version of the Summary document.

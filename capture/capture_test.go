@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestOutput_Body(t *testing.T) {

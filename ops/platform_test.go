@@ -6,19 +6,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/authz"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/rollout"
-	"github.com/gatework/netops/store/archive"
-	filelease "github.com/gatework/netops/store/lease"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/authz"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/rollout"
+	"github.com/gatework/netops/v2/store/archive"
+	filelease "github.com/gatework/netops/v2/store/lease"
 )
 
 func notifier(t *testing.T) (ops.Notify, *event.Memory) {
@@ -58,7 +58,7 @@ func TestDeploy_authorizeLeaseNotify(t *testing.T) {
 
 	denied := base
 	denied.Authorize = func(d device.Device) error { return pol.Authorize("alice", authz.PermDeploy, d) }
-	rep, err := ops.Deploy(t.Context(), denied)
+	rep, err := deployForTest(t.Context(), denied)
 	if !errors.Is(err, ops.ErrUnauthorized) || rep.Succeeded() || len(rep.Denied) != 1 || dialer.Opens() != 0 {
 		t.Fatalf("authorization: %v %v opens=%d", err, rep.Denied, dialer.Opens())
 	}
@@ -76,10 +76,10 @@ func TestDeploy_authorizeLeaseNotify(t *testing.T) {
 	waveDevices := devices(2)
 	waveDevices[1].Mgmt = waveDevices[0].Mgmt.Next().Next()
 	stale.Waves = []rollout.Wave{{Devices: waveDevices}}
-	if _, err := ops.Deploy(t.Context(), stale); err == nil || dialer.Opens() != 0 {
+	if _, err := deployForTest(t.Context(), stale); err == nil || dialer.Opens() != 0 {
 		t.Fatalf("mismatched wave target: %v, opens %d", err, dialer.Opens())
 	}
-	rep, _ = ops.Deploy(t.Context(), busy)
+	rep, _ = deployForTest(t.Context(), busy)
 	o := rep.Waves[0].Outcomes
 	if rep.Succeeded() || len(o) != 2 || o[0].Codes[0] != failure.CodeBusy || dialer.Opens() != 0 {
 		t.Fatalf("lease conflict: %+v opens=%d", rep, dialer.Opens())
@@ -91,7 +91,7 @@ func TestDeploy_authorizeLeaseNotify(t *testing.T) {
 
 	notify, mem = notifier(t)
 	busy.Notify = notify
-	rep, err = ops.Deploy(t.Context(), busy)
+	rep, err = deployForTest(t.Context(), busy)
 	if err != nil || !rep.Succeeded() {
 		t.Fatalf("deploy after release: %v %+v", err, rep)
 	}

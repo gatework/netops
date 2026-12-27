@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/parse"
 )
 
 // Kind classifies a keyed or structural change.
@@ -62,28 +62,31 @@ func compareNodes(a, b *parse.Node, path []string, o TreeOptions, out *[]Change)
 		pairs = unorderedPairs(ac, bc, path, out)
 	}
 	for _, p := range pairs {
-		compareNodes(p[0], p[1], append(slices.Clone(path), p[1].Text), o, out)
+		compareNodes(p[0], p[1], append(slices.Clone(path), p[1].Text()), o, out)
 	}
 }
 
 func filterChildren(n *parse.Node, path []string, o TreeOptions) []*parse.Node {
-	if o.Ignore == nil {
-		return n.Children
+	children := make([]*parse.Node, 0, n.ChildCount())
+	for c := range n.Children() {
+		if o.Ignore == nil || !o.Ignore(path, c.Text()) {
+			children = append(children, c)
+		}
 	}
-	return slices.DeleteFunc(slices.Clone(n.Children), func(c *parse.Node) bool { return o.Ignore(path, c.Text) })
+	return children
 }
 
 // unorderedPairs matches children by text as multisets.
 func unorderedPairs(ac, bc []*parse.Node, path []string, out *[]Change) [][2]*parse.Node {
 	free := map[string][]*parse.Node{}
 	for _, n := range bc {
-		free[n.Text] = append(free[n.Text], n)
+		free[n.Text()] = append(free[n.Text()], n)
 	}
 	matched := map[*parse.Node]*parse.Node{} // b -> a
 	for _, n := range ac {
-		if c := free[n.Text]; len(c) > 0 {
+		if c := free[n.Text()]; len(c) > 0 {
 			matched[c[0]] = n
-			free[n.Text] = c[1:]
+			free[n.Text()] = c[1:]
 			continue
 		}
 		*out = append(*out, change(KindRemoved, path, n, true))
@@ -121,31 +124,31 @@ func orderedPairs(ac, bc []*parse.Node, path []string, out *[]Change) [][2]*pars
 func texts(nodes []*parse.Node) []string {
 	out := make([]string, len(nodes))
 	for i, n := range nodes {
-		out[i] = n.Text
+		out[i] = n.Text()
 	}
 	return out
 }
 
 func change(k Kind, path []string, n *parse.Node, sideA bool) Change {
-	c := Change{Kind: k, Path: slices.Clone(path), Line: n.Text, Block: block(n)}
+	c := Change{Kind: k, Path: slices.Clone(path), Line: n.Text(), Block: block(n)}
 	if c.Path == nil {
 		c.Path = []string{}
 	}
 	if sideA {
-		c.LineA = n.Line.Number
+		c.LineA = n.Line().Number
 	} else {
-		c.LineB = n.Line.Number
+		c.LineB = n.Line().Number
 	}
 	return c
 }
 
 func block(n *parse.Node) []string {
-	if len(n.Children) == 0 {
+	if n.ChildCount() == 0 {
 		return nil
 	}
-	out := []string{n.Text}
+	out := []string{n.Text()}
 	for c := range n.Walk() {
-		out = append(out, strings.Repeat(" ", c.Depth-n.Depth)+c.Text)
+		out = append(out, strings.Repeat(" ", c.Depth()-n.Depth())+c.Text())
 	}
 	return out
 }

@@ -4,7 +4,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/set"
+	"github.com/gatework/netops/v2/set"
 )
 
 func TestExhaustiveSmallDomain(t *testing.T) {

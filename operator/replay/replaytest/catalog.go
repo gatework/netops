@@ -11,11 +11,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/operator/replay"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/operator/replay"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 // Publish isolates runtime paths and publishes a single synthetic observation.

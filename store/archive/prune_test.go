@@ -8,10 +8,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 func TestArchive_PruneValidatesEveryReferenceBeforeDeleting(t *testing.T) {

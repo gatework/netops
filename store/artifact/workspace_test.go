@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/store/artifact"
+	"github.com/gatework/netops/v2/store/artifact"
 )
 
 func TestInputShapeBudgetAndPublication(t *testing.T) {

@@ -1,5 +1,5 @@
 // Package set represents immutable integer sets using closed ranges.
-// For IPv4 and IPv6 addresses use github.com/gatework/netops/set/ipset.
+// For IPv4 and IPv6 addresses use github.com/gatework/netops/v2/set/ipset.
 //
 // A Set is a small value. The zero value is empty. Ranges are sorted,
 // disjoint, and non-adjacent. Costs depend on the number of ranges, even

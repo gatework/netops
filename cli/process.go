@@ -2,24 +2,32 @@ package cli
 
 import (
 	"context"
-	"crypto/rand"
 	"fmt"
 	"io"
 	"log/slog"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/term"
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/term"
 )
 
 // RunProcess runs a foreground command with signal cancellation and restores
 // the terminal before returning the process exit code.
 func RunProcess(run func(context.Context) int) int {
+	return RunCommandProcess(nil, run)
+}
+
+// RunCommandProcess also recognizes command-specific flag values when
+// process configuration fails before Cobra starts. The factory is lazy.
+func RunCommandProcess(commands func() *cobra.Command, run func(context.Context) int) int {
 	// Keep a broken stdout pipe on the normal write-error path. Stopping
 	// notification restores the caller's signal handling after this run.
 	brokenPipe := make(chan os.Signal, 1)
@@ -27,28 +35,61 @@ func RunProcess(run func(context.Context) int) int {
 	defer signal.Stop(brokenPipe)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runLogged(ctx, os.Stderr, os.Getenv("GATEWORK_LOG_LEVEL"), func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
+	ctx = term.WithRequest(ctx)
+	level := os.Getenv("GATEWORK_LOG_LEVEL")
+	if _, err := bootstrap.OperationLogger(io.Discard, level); err != nil {
+		root := &cobra.Command{}
+		if commands != nil {
+			root = commands()
+		}
+		if !MachineOutput(root, os.Args[1:]) {
+			_, _ = fmt.Fprintln(os.Stderr, invalidLogLevel)
+			return term.ExitUsage
+		}
+		output := term.NewCommandOutput(os.Stdout)
+		output.SetRequestID(term.RequestID(ctx))
+		output.Failure(filepath.Base(os.Args[0])+".settings.v1", term.Issue{Code: "invalid_config", Field: "GATEWORK_LOG_LEVEL"})
+		code := term.ExitUsage
+		output.Finish(&code)
+		return code
+	}
+	return runLogged(ctx, os.Stderr, level, func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
 }
 
+const invalidLogLevel = "GATEWORK_LOG_LEVEL 仅允许 off、debug、info、warn 或 error"
+
 type processKey struct{}
+type commandRecord struct {
+	name   string
+	output *term.CommandOutput
+}
 
 // Only a process entry point enables logging. Linked providers run in
 // process too, so emit one completion after output and terminal cleanup.
 func runLogged(ctx context.Context, diag io.Writer, level string, run func(context.Context) int) int {
+	ctx = term.WithRequest(ctx)
 	log, err := bootstrap.OperationLogger(diag, level)
 	if err != nil {
-		_, _ = fmt.Fprintln(diag, "GATEWORK_LOG_LEVEL 仅允许 off、debug、info、warn 或 error")
+		_, _ = fmt.Fprintln(diag, invalidLogLevel)
 		return term.ExitUsage
 	}
 	if !log.Enabled(ctx, slog.LevelError) {
 		return run(ctx)
 	}
-	var operation atomic.Pointer[string]
+	var operation atomic.Pointer[commandRecord]
 	start := time.Now()
 	code := run(context.WithValue(ctx, processKey{}, &operation))
 	name := "cli"
-	if id := operation.Load(); id != nil {
-		name = *id
+	status := term.OutcomeStatus(code)
+	var lost bool
+	if record := operation.Load(); record != nil {
+		name = record.name
+		if record.output != nil {
+			if final := record.output.FinalStatus(); final != "" {
+				status = final
+			}
+			lost = record.output.DeliveryFailed()
+		}
 	}
 	module, _, _ := strings.Cut(name, ".")
 	severity := slog.LevelInfo
@@ -59,15 +100,14 @@ func runLogged(ctx context.Context, diag io.Writer, level string, run func(conte
 		severity = slog.LevelWarn
 	}
 	log.LogAttrs(context.WithoutCancel(ctx), severity, "operation",
-		slog.String("request_id", rand.Text()), slog.String("module", module), slog.String("operation", name),
-		slog.String("stage", "finished"), slog.String("status", term.OutcomeStatus(code)),
+		slog.String("request_id", term.RequestID(ctx)), slog.String("module", module), slog.String("operation", name),
+		slog.String("stage", "finished"), slog.String("status", status), slog.Bool("delivery_failed", lost),
 		slog.Int("code", code), slog.Int64("duration_ms", time.Since(start).Milliseconds()))
 	return code
 }
 
-func recordCommand(ctx context.Context, path string) {
-	if dest, ok := ctx.Value(processKey{}).(*atomic.Pointer[string]); ok {
-		name := strings.ReplaceAll(path, " ", ".")
-		dest.Store(&name)
+func recordCommand(ctx context.Context, name string, output *term.CommandOutput) {
+	if dest, ok := ctx.Value(processKey{}).(*atomic.Pointer[commandRecord]); ok {
+		dest.Store(&commandRecord{name, output})
 	}
 }

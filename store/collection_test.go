@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/backup"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/backup"
 )
 
 func TestCollectionPublicationAndReplay(t *testing.T) {

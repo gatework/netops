@@ -5,7 +5,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/assess"
+	"github.com/gatework/netops/v2/assess"
 )
 
 // KV is one summary line.

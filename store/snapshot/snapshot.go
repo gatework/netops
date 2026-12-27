@@ -15,12 +15,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store"
 )
 
 // Schema is the sidecar schema written by this package.
@@ -243,7 +243,7 @@ func (s *Store) Save(ctx context.Context, c capture.Capture) error {
 // Merge combines fresh with the stored capture of the same device under the
 // device lock and saves the result, which it returns.
 func (s *Store) Merge(ctx context.Context, fresh capture.Capture) (capture.Capture, error) {
-	merged, _, err := s.merge(ctx, fresh, false)
+	merged, _, err := s.merge(ctx, fresh, false, nil)
 	return merged, err
 }
 
@@ -394,7 +394,7 @@ func importCapture(ctx context.Context, dst string, fresh capture.Capture, previ
 		return false, err
 	}
 	st.host, st.key = fresh.Host, fresh.DeviceKey
-	_, updated, err := st.merge(ctx, fresh, true)
+	_, updated, err := st.merge(ctx, fresh, true, nil)
 	return updated, err
 }
 
@@ -447,7 +447,7 @@ func captureKey(host netip.Addr) string { return "capture/" + host.Unmap().Strin
 
 // merge reports whether it wrote a capture. Import checks freshness under
 // the same lock as the write so concurrent imports count each update once.
-func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool) (capture.Capture, bool, error) {
+func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool, report cache.MergeReport) (capture.Capture, bool, error) {
 	if err := s.bind(&fresh); err != nil {
 		return capture.Capture{}, false, err
 	}
@@ -475,7 +475,11 @@ func (s *Store) merge(ctx context.Context, fresh capture.Capture, onlyNewer bool
 				return old, false, err
 			}
 		}
-		fresh = old.Merge(fresh)
+		merged := old.Merge(fresh)
+		if report != nil {
+			classify(report, old, fresh, merged)
+		}
+		fresh = merged
 	}
 	if err := WriteDir(ctx, dir, fresh); err != nil {
 		return capture.Capture{}, false, err
@@ -489,6 +493,33 @@ func (s *Store) dir(host netip.Addr) string {
 
 // WriteDir atomically replaces dir with the capture.
 func WriteDir(ctx context.Context, dir string, c capture.Capture) error {
+	return writeDir(ctx, dir, c, exportScope{})
+}
+
+type exportScope struct {
+	environment string
+	view        string
+}
+
+// WriteExport writes one device in a transferable runtime set. The enclosing
+// environment, inventory key, logical view and complete command count are
+// required on import. WriteDir remains the private, local representation.
+func WriteExport(ctx context.Context, dir, environment string, d device.Device, c capture.Capture) error {
+	d = d.Normalize()
+	if d.Validate() != nil || d.Platform == "" || c.Host.Unmap() != d.Mgmt || c.Empty() || strings.TrimSpace(environment) == "" ||
+		strings.TrimSpace(environment) != environment || filepath.Base(dir) != d.Mgmt.String() {
+		return ErrCorrupt
+	}
+	scope := exportScope{environment: environment, view: d.Labels["view"]}
+	key := store.DeviceKey(d, scope.view)
+	if c.DeviceKey != "" && c.DeviceKey != key {
+		return ErrCorrupt
+	}
+	c.DeviceKey = key
+	return writeDir(ctx, dir, c, scope)
+}
+
+func writeDir(ctx context.Context, dir string, c capture.Capture, scope exportScope) error {
 	if !c.Host.IsValid() || c.Host.Zone() != "" {
 		return errors.New("snapshot: invalid capture address")
 	}
@@ -498,7 +529,7 @@ func WriteDir(ctx context.Context, dir string, c capture.Capture) error {
 	return writeGeneration(ctx, dir, func(staging string) error {
 		for i, o := range c.Outputs {
 			base := filepath.Join(staging, outputName(i+1, o.Command))
-			if err := writeOutput(ctx, base, c, o); err != nil {
+			if err := writeOutput(ctx, base, c, o, scope); err != nil {
 				return err
 			}
 		}

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // SchemaVersion is the version of the Assessment JSON document.

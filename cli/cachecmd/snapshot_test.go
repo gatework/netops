@@ -12,11 +12,11 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cli"
-	"github.com/gatework/netops/cli/cachecmd"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/cli/cachecmd"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestSnapshotShowChecksBodiesAndMissingEvidence(t *testing.T) {

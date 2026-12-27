@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestPinnedImport(t *testing.T) {
@@ -23,7 +23,7 @@ func TestPinnedImport(t *testing.T) {
 	c := capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{{Command: "show clock", Raw: "one", RecordedAt: time.Unix(100, 0).UTC()}}}
 	write := func() {
 		t.Helper()
-		if err := snapshot.WriteDir(ctx, path, c); err != nil {
+		if err := snapshot.WriteExport(ctx, path, "lab", d, c); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/gatework/netops/job"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/job"
+	"github.com/gatework/netops/v2/store"
 )
 
 // DefaultKeep is the number of runs kept per job.

@@ -2,19 +2,20 @@ package ops
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"slices"
-	"time"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
-// CommandSet groups read commands by the dimension they jointly observe.
+// CommandSet groups the logical reads needed by each dimension. Repeating a
+// string does not request a second execution in this round.
 type CommandSet map[evidence.Dimension][]string
 
 // Commands returns all commands for a dimension.
@@ -70,6 +71,8 @@ type ProbeStage struct {
 
 // RunProbes keeps successful and rejected outputs and stops issuing commands
 // on a session error. Rejected commands do not abort independent stages.
+// An observed command is shared across stages, including a failed answer.
+// Call RunProbes again for a new physical sample and distinct collection ID.
 func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStage) (capture.Capture, error) {
 	all := capture.Capture{Host: d.Mgmt.Unmap(), DeviceKey: cache.DeviceKey(d, d.Labels["view"])}
 	var errs []error
@@ -109,16 +112,13 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 
 func readCommands(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
 	b := budget.FromContext(ctx)
-	if b == nil {
-		return s.Collect(ctx, commands)
-	}
-	if bounded, ok := s.(BoundedSession); ok {
-		return bounded.CollectBounded(ctx, commands, b)
-	}
-	// A legacy Session may forward to a budget-aware connector.
-	// Track charges on this call only, including nested collectors.
+	// Reconcile the returned capture against charges made during the call.
+	// An external session that forgets a charge cannot publish excess output.
 	scoped, charge := budget.Track(ctx, d.Mgmt)
-	c, err := s.Collect(scoped, commands)
+	c, err := s.Collect(scoped, commands, b)
+	if b == nil {
+		return c, err
+	}
 	for i, o := range c.Outputs {
 		if limit := charge(int64(len(o.Raw))); limit != nil {
 			c.Outputs = slices.Clone(c.Outputs[:i])
@@ -140,10 +140,19 @@ func collectCommands(ctx context.Context, s Session, d device.Device, commands [
 	for _, cmd := range commands {
 		allowed[cmd] = true
 	}
+	// Identity belongs to this collection, never to the latest status file.
+	identity := cache.IdentityUnavailable
+	if reporter, ok := s.(IdentityReporter); ok {
+		if observed := reporter.Identity(); observed.Valid() {
+			identity = observed
+		}
+	}
+	id := rand.Text()
 	out := c
 	out.Outputs = make([]capture.Output, 0, len(c.Outputs))
 	for _, o := range c.Outputs {
 		if allowed[o.Command] {
+			o.Identity, o.CollectionID = identity, id
 			out.Outputs = append(out.Outputs, o)
 		}
 	}
@@ -176,12 +185,11 @@ func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Cap
 	outputs := commandOutputs(c)
 	digests := make(map[string]evidence.Digest)
 	for _, dim := range dims {
-		dr := cache.DimensionReceipt{Dimension: dim, Source: source, Status: evidence.StatusUnsupported}
 		cmds := dimensionCommands(p, d, dim)
-		var answered int
+		proofs := make([]cache.CommandReceipt, 0, len(cmds))
 		for _, cmd := range cmds {
 			o, ok := outputs[cmd]
-			cr := cache.CommandReceipt{Command: cmd, Source: source, ObservedAt: o.RecordedAt, Failure: o.Failure}
+			cr := cache.CommandReceipt{CollectionID: o.CollectionID, Identity: o.Identity, Command: cmd, Source: source, ObservedAt: o.RecordedAt, Failure: o.Failure}
 			if !ok {
 				cr.Source = cache.SourceUnavailable
 				cr.Failure = r.Failure
@@ -193,48 +201,13 @@ func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Cap
 					digests[cmd] = o.Digest()
 				}
 				cr.Digest = digests[cmd]
-				answered++
 			}
-			dr.Commands = append(dr.Commands, cr)
+			proofs = append(proofs, cr)
 		}
-		if answered == 0 {
-			dr.Source = cache.SourceUnavailable
-		}
-		summarizeCommands(&dr)
-		r.Dimensions = append(r.Dimensions, dr)
+		r.Dimensions = append(r.Dimensions, cache.SummarizeCommands(dim, proofs))
 	}
+	r.Identity = cache.ObservationIdentity(r.Dimensions)
 	return r
-}
-
-// summarizeCommands derives coverage from the commands admitted for this dimension.
-func summarizeCommands(dim *cache.DimensionReceipt) {
-	successes := 0
-	timed := true
-	var oldest time.Time
-	for _, cmd := range dim.Commands {
-		if cmd.Failure != "" {
-			continue
-		}
-		successes++
-		timed = timed && !cmd.ObservedAt.IsZero()
-		if oldest.IsZero() || cmd.ObservedAt.Before(oldest) {
-			oldest = cmd.ObservedAt
-		}
-	}
-	dim.ObservedAt = time.Time{}
-	if timed {
-		dim.ObservedAt = oldest
-	}
-	switch {
-	case len(dim.Commands) == 0:
-		dim.Status = evidence.StatusUnsupported
-	case successes == 0:
-		dim.Status = evidence.StatusFailed
-	case successes < len(dim.Commands):
-		dim.Status = evidence.StatusPartial
-	default:
-		dim.Status = evidence.StatusComplete
-	}
 }
 
 // BindCapture checks asserted identities before assigning missing fields.

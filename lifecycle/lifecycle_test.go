@@ -7,8 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/lifecycle"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/lifecycle"
 )
 
 func TestVersion_Compare(t *testing.T) {

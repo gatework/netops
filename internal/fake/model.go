@@ -7,10 +7,10 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/ops"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/ops"
 )
 
 // Config is the model of a fake device: its configuration lines.
@@ -23,7 +23,7 @@ func Fingerprint(c Config) evidence.Digest {
 
 // Read reads the configuration through a session.
 func Read(ctx context.Context, s ops.Session, _ *change.Plan[Config]) (Config, error) {
-	c, err := s.Collect(ctx, []string{ShowConfig})
+	c, err := s.Collect(ctx, []string{ShowConfig}, nil)
 	if err != nil {
 		return nil, err
 	}

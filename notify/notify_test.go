@@ -17,10 +17,10 @@ import (
 	"testing/synctest"
 	"time"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/notify"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/notify"
+	"github.com/gatework/netops/v2/secret"
 )
 
 func events(t *testing.T) []event.Event {

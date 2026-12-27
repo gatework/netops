@@ -11,11 +11,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func handoffMember(t *testing.T) environment.Member {
@@ -211,5 +211,43 @@ func TestPrivateReadsCannotBeRebound(t *testing.T) {
 		if !errors.Is(err, environment.ErrReplayUnavailable) {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestHandoffKeepsOnlyBoundSessionEvidence(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	m := handoffMember(t)
+	p := &m.Receipt.Dimensions[0].Commands[0]
+	p.CollectionID, p.Identity = "read-a", cache.IdentityMatched
+	m.Receipt.Dimensions[0].Identity = p.Identity
+	m.Receipt.Identity = p.Identity
+	if _, err := environment.AttestedMember(m.Receipt, m.Capture); err == nil {
+		t.Fatal("receipt supplied a missing collection identity")
+	}
+	out := &m.Capture.Outputs[0]
+	out.CollectionID, out.Identity = "read-b", cache.IdentityMatched
+	if _, err := environment.MatchCommands(m.Receipt, m.Capture); err == nil {
+		t.Fatal("accepted proof for another execution")
+	}
+	out.CollectionID = p.CollectionID
+	c := environment.NewCollection("fabric", time.Now().UTC())
+	c.Devices = []environment.Member{m}
+	path, err := environment.Path(t.TempDir(), "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := environment.OpenWriter(ctx, path, "prod")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if err := db.Save(ctx, c); err != nil {
+		t.Fatal(err)
+	}
+	ref := environment.CollectionRef{ID: c.ID, Module: c.Module, Environment: "prod"}
+	got, err := environment.LoadHandoff(ctx, path, ref, m.Receipt.DeviceKey())
+	if err != nil || len(got.Capture.Outputs) != 1 || !got.Capture.Outputs[0].SameObservation(*out) || got.Receipt.Identity != p.Identity {
+		t.Fatalf("private replay lost the original session: %+v %v", got, err)
 	}
 }

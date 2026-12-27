@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // ErrInvalid reports an invalid window or policy.

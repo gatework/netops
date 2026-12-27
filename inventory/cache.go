@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"path/filepath"
+	"strings"
 	"time"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 // CacheMode selects how the Netdisco source uses its local cache.
@@ -18,10 +21,9 @@ type CacheMode string
 // Cache modes.
 const (
 	// CachePrefer uses a fresh entry and otherwise fetches; a failed fetch
-	// falls back to a stale entry.
+	// may reuse history only within an explicit fallback max age.
 	CachePrefer CacheMode = "prefer"
-	// CacheRefresh always fetches; a failed fetch falls back to a stale
-	// entry.
+	// CacheRefresh always fetches and never substitutes history.
 	CacheRefresh CacheMode = "refresh"
 	// CacheOnly reads the cache without contacting the source.
 	CacheOnly CacheMode = "only"
@@ -41,6 +43,9 @@ const (
 // ErrCacheEmpty reports a cache-only read without a valid entry.
 var ErrCacheEmpty = errors.New("inventory: no cached inventory; refresh the source first")
 
+// ErrCacheCorrupt means an entry failed validation. Only a live refresh may replace it.
+var ErrCacheCorrupt = errors.New("inventory: corrupt cache")
+
 type cacheResult struct {
 	Rows      []Row
 	Status    CacheStatus
@@ -58,18 +63,22 @@ type cacheEntry struct {
 	Rows      []Row     `json:"rows"`
 }
 
-const cacheSchema = 2
+const cacheSchema = 3
 
 // cache is a private, identity-keyed file cache in front of a fetcher. A
 // zero dir disables it.
 type cache struct {
-	source fetcher
-	dir    string
-	ttl    time.Duration
-	now    func() time.Time
+	source      fetcher
+	dir         string
+	ttl         time.Duration
+	fallbackAge time.Duration
+	now         func() time.Time
 }
 
 func (c *cache) fetch(ctx context.Context, mode CacheMode) (cacheResult, error) {
+	if err := ctx.Err(); err != nil {
+		return cacheResult{}, err
+	}
 	if c.dir == "" {
 		if mode == CacheOnly {
 			return cacheResult{}, fmt.Errorf("%w: cache_mode only needs cache_directory", ErrInvalid)
@@ -83,7 +92,10 @@ func (c *cache) fetch(ctx context.Context, mode CacheMode) (cacheResult, error) 
 		}
 	}
 	path := filepath.Join(c.dir, c.source.Identity()+".json")
-	prev := c.read(ctx, path)
+	prev, err := c.read(ctx, path)
+	if err != nil && !(mode == CacheRefresh && errors.Is(err, ErrCacheCorrupt)) {
+		return cacheResult{}, err
+	}
 	if mode == CacheOnly {
 		if prev == nil {
 			return cacheResult{}, ErrCacheEmpty
@@ -99,7 +111,13 @@ func (c *cache) fetch(ctx context.Context, mode CacheMode) (cacheResult, error) 
 	}
 	defer func() { _ = lock.Close() }()
 	// Another process may have refreshed while we waited.
-	if prev = c.read(ctx, path); mode == CachePrefer && prev != nil && c.fresh(prev) {
+	if mode == CachePrefer {
+		prev, err = c.read(ctx, path)
+		if err != nil {
+			return cacheResult{}, err
+		}
+	}
+	if mode == CachePrefer && prev != nil && c.fresh(prev) {
 		return c.deliver(prev), nil
 	}
 	rows, err := c.source.Rows(ctx)
@@ -107,18 +125,30 @@ func (c *cache) fetch(ctx context.Context, mode CacheMode) (cacheResult, error) 
 		return cacheResult{}, ctx.Err()
 	}
 	if err != nil {
-		if prev == nil {
+		if mode != CachePrefer || prev == nil || c.fallbackAge <= 0 || c.now().Sub(prev.FetchedAt) > c.fallbackAge || !transient(err) {
 			return cacheResult{}, err
 		}
 		r := c.deliver(prev)
 		r.Status, r.RefreshErr = CacheStale, err
 		return r, nil
 	}
+	return c.publish(ctx, path, rows)
+}
+
+func (c *cache) publish(ctx context.Context, path string, rows []Row) (cacheResult, error) {
+	// Both an empty SQL cursor and a first JSON [] page can produce nil.
+	// Keep null reserved for missing or corrupt data on disk.
+	if rows == nil {
+		rows = []Row{}
+	}
 	e := cacheEntry{Schema: cacheSchema, Identity: c.source.Identity(), FetchedAt: c.now().UTC(), Rows: rows}
 	r := cacheResult{Rows: rows, Status: CacheRefreshed, FetchedAt: e.FetchedAt}
 	body, err := json.Marshal(e)
 	if err == nil {
 		_, err = disk.WriteFile(ctx, path, body)
+	}
+	if ctx.Err() != nil {
+		return cacheResult{}, ctx.Err()
 	}
 	r.WriteErr = err
 	return r, nil
@@ -134,19 +164,29 @@ func (c *cache) deliver(e *cacheEntry) cacheResult {
 	return cacheResult{Rows: e.Rows, Status: st, FetchedAt: e.FetchedAt}
 }
 
-// read returns the valid entry at path, or nil. Anything unreadable, of
-// another identity or schema, or from the future is a miss.
-func (c *cache) read(ctx context.Context, path string) *cacheEntry {
+// Only absence is a cache miss. Propagate cancellation and filesystem errors.
+func (c *cache) read(ctx context.Context, path string) (*cacheEntry, error) {
 	body, _, err := disk.ReadFile(ctx, path, c.source.Limits().MaxBytes*2)
 	if err != nil {
-		return nil // missing or unreadable: a miss either way
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil //nolint:nilnil // A missing cache entry is the only miss.
+		}
+		return nil, fmt.Errorf("inventory: read cache: %w", err)
 	}
 	var e cacheEntry
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.DisallowUnknownFields()
-	if dec.Decode(&e) != nil || e.Schema != cacheSchema || e.Identity != c.source.Identity() ||
+	if !json.RawMessage(body).IsValid() || dec.Decode(&e) != nil || dec.Decode(new(any)) != io.EOF || e.FetchedAt.IsZero() || e.Schema != cacheSchema || e.Identity != c.source.Identity() ||
 		e.Rows == nil || e.FetchedAt.After(c.now()) || len(e.Rows) > c.source.Limits().MaxDevices {
-		return nil
+		return nil, ErrCacheCorrupt
 	}
-	return &e
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for _, row := range e.Rows {
+		if strings.TrimSpace(row.IP) == "" {
+			return nil, ErrCacheCorrupt
+		}
+	}
+	return &e, nil
 }

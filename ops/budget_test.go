@@ -6,22 +6,22 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
-type legacyCollector struct {
+type responseCollector struct {
 	host   netip.Addr
 	nested bool
 }
 
-func (s legacyCollector) Collect(ctx context.Context, commands []string) (capture.Capture, error) {
+func (s responseCollector) Collect(ctx context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	c := capture.Capture{Host: s.host}
 	for _, name := range commands {
 		if s.nested {
@@ -35,22 +35,22 @@ func (s legacyCollector) Collect(ctx context.Context, commands []string) (captur
 }
 
 type nativeCollector struct {
-	legacyCollector
+	responseCollector
 	called bool
 }
 
-func (s *nativeCollector) CollectBounded(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error) {
+func (s *nativeCollector) Collect(ctx context.Context, commands []string, b *budget.Budget) (capture.Capture, error) {
 	s.called = true
 	if b != budget.FromContext(ctx) {
 		return capture.Capture{}, failure.New(failure.CodeProtocol, "budget")
 	}
-	return s.Collect(ctx, commands)
+	return s.responseCollector.Collect(ctx, commands, b)
 }
 
 func TestCollectorBudget(t *testing.T) {
 	t.Parallel()
 	d := devices(1)[0]
-	for _, name := range []string{"legacy", "nested", "native", "unlimited"} {
+	for _, name := range []string{"omitted", "nested", "native", "unlimited"} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
 			b, err := budget.New(budget.Limits{Device: 5})
@@ -59,7 +59,7 @@ func TestCollectorBudget(t *testing.T) {
 			}
 			ctx := t.Context()
 			collector := &nativeCollector{host: d.Mgmt, nested: name == "nested" || name == "native"}
-			var s ops.Session = collector.legacyCollector
+			var s ops.Session = collector.responseCollector
 			if name == "native" || name == "unlimited" {
 				s = collector
 			}
@@ -67,8 +67,8 @@ func TestCollectorBudget(t *testing.T) {
 				ctx = budget.WithContext(ctx, b)
 			}
 			got, err := ops.RunProbes(ctx, s, d, []ops.ProbeStage{{Commands: []string{"abc"}}, {Commands: []string{"de", "f"}}})
-			if collector.called != (name == "native") {
-				t.Error("wrong optional interface")
+			if collector.called != (name == "native" || name == "unlimited") {
+				t.Error("unexpected collection call")
 			}
 			if name == "unlimited" {
 				if err != nil || len(got.Outputs) != 3 {
@@ -88,7 +88,7 @@ type optionalBudgetSession struct{ attributedSession }
 func (s optionalBudgetSession) Open(ctx context.Context, _ device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	return fn(ctx, s), nil
 }
-func (s optionalBudgetSession) Collect(_ context.Context, commands []string) (capture.Capture, error) {
+func (s optionalBudgetSession) Collect(_ context.Context, commands []string, _ *budget.Budget) (capture.Capture, error) {
 	return capture.Capture{Outputs: []capture.Output{{Command: commands[0], Raw: "abc", RecordedAt: t0}}}, nil
 }
 

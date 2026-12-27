@@ -7,9 +7,9 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 
-	"github.com/gatework/netops/cache"
+	"github.com/gatework/netops/v2/cache"
 )
 
 // ErrNoData marks a valid request for unavailable evidence.

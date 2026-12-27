@@ -11,22 +11,37 @@ import tempfile
 
 COMMAND = re.compile(r"^  ([a-z][a-z0-9-]*) +\S")
 COMMON = {"settings", "cache", "snapshot", "completion"}
-CHANGE_TOOLS = {"baseline", "fabric", "firemon", "netops"}
+CHANGE_TOOLS = {"baseline", "fabric", "firemon", "netops", "bam"}
+RESULT_VERSIONS = {"firemon.settings.show": 2}
+
+
+def operation_document(output, operation, status):
+    doc = json.loads(output)
+    if (not isinstance(doc, dict) or doc.get("schema") != "gatework.operation.v2"
+            or doc.get("operation") != operation or type(doc.get("result_version")) is not int
+            or doc["result_version"] != RESULT_VERSIONS.get(operation, 1) or doc.get("status") != status
+            or not isinstance(doc.get("request_id"), str) or not doc["request_id"].strip()
+            or not doc.get("generated") or "result" not in doc or "evidence" not in doc
+            or not isinstance(doc.get("issues"), list) or not isinstance(doc.get("next_actions"), list)):
+        raise ValueError(f"{operation}: invalid v2 operation document ({status})")
+    return doc
 
 
 def check(binary, home):
     env = {"HOME": home, "PATH": os.defpath, "TERM": "dumb", "NO_COLOR": "1"}
 
-    def run(*args, code=0, failure_schema=None):
-        p = subprocess.run([str(binary), *args], stdin=subprocess.DEVNULL, capture_output=True,
+    def run(*args, code=0, failure_operation=None):
+        p = subprocess.run([binary.name, *args], executable=str(binary), stdin=subprocess.DEVNULL, capture_output=True,
                            cwd=home, env=env, encoding="utf-8", timeout=10)
-        if p.returncode != code or (code == 0 and p.stderr) or (code == 2 and failure_schema is None and p.stdout):
+        if p.returncode != code or (code == 0 and p.stderr) or (code == 2 and failure_operation is None and p.stdout):
             raise ValueError(f"{binary.name} {' '.join(args)}: exit {p.returncode}, stderr {p.stderr[:240]!r}")
-        if failure_schema:
-            doc = json.loads(p.stdout)
-            issues = doc.get("issues") or []
-            if doc.get("schema") != failure_schema or not issues or issues[0].get("code") != "invalid_arguments" or issues[0].get("exit_code") != code:
-                raise ValueError(f"{binary.name}: missing structured argument error for {failure_schema}")
+        if failure_operation:
+            status, issue = ("invalid", "invalid_arguments") if code == 2 else ("failed", "operation_failed")
+            doc = operation_document(p.stdout, failure_operation, status)
+            issues = doc["issues"]
+            if (doc["result"] is not None or not issues or not isinstance(issues[0], dict)
+                    or issues[0].get("code") != issue or issues[0].get("exit_code") != code):
+                raise ValueError(f"{binary.name}: missing structured error for {failure_operation}")
         return p.stdout
 
     help_text = run("--help")
@@ -39,11 +54,14 @@ def check(binary, home):
         examples = []
         for line in content.splitlines():
             if line and not line[0].isspace():
-                heading = line
+                heading = line.rstrip("：")
                 continue
-            if heading == "示例：" and line.lstrip().startswith(name + " "):
-                examples.append(shlex.split(line.strip()))
-            elif heading not in ("用法：", "示例：", "操作选项：", "全局参数："):
+            if heading == "示例" and line.lstrip().startswith(name + " "):
+                example = line.strip()
+                if name == "bam":
+                    example = re.split(r"  +", example, maxsplit=1)[0]
+                examples.append(shlex.split(example))
+            elif heading not in ("用法", "示例", "操作选项", "全局参数", "选项", "全局选项"):
                 if item := COMMAND.match(line):
                     child = item[1]
                     if child in children:
@@ -52,7 +70,14 @@ def check(binary, home):
         return children, examples
 
     children, examples = sections(help_text)
-    if len(examples) < 2 or children.get("help") != "其他命令：" or children.get("completion") != "其他命令：":
+    if name == "bam":
+        # BAM has an API-specific help page and a local config command.
+        # The help topic itself is hidden from its command list.
+        run("help", "config")
+        help_ok = children.get("completion") == "更多功能"
+    else:
+        help_ok = children.get("help") == children.get("completion") == "其他命令"
+    if len(examples) < 2 or not help_ok:
         raise ValueError(f"{name}: missing root examples or help/completion section")
 
     paths = set()
@@ -72,6 +97,8 @@ def check(binary, home):
     walk((), help_text)
     expected = {(c,) for c in COMMON} | {("cache","import"), ("cache","status"), ("snapshot","list"),
                ("snapshot","show"), ("settings","show"), ("settings","validate"), ("settings","import")}
+    if name == "bam":
+        expected = {("config",), ("config", "show"), ("config", "check"), ("completion",)}
     if name in CHANGE_TOOLS:
         expected.add(("change",))
     if ("change",) in paths:
@@ -85,15 +112,19 @@ def check(binary, home):
         before = set(Path(home).rglob("*"))
         # These calls run offline with closed stdin and an empty home.
         # Every conflict must be rejected before reading a plan or opening an attempt.
-        for args in (
+        conflicts = (
             (),
+            ("--plan", "--show", digest),
+            ("--apply", digest, "--verify", "attempt", "--confirm", digest),
+        )
+        # The same reference and confirmation contract applies to BAM's
+        # API object parser, including before any environment exists.
+        device_errors = (
             ("--plan=false",),
             ("--apply=",),
             ("--show=",),
             ("--show", "--plan"),
             ("--verify=",),
-            ("--plan", "--show", digest),
-            ("--apply", digest, "--verify", "attempt", "--confirm", digest),
             ("--show", digest, "--confirm", digest),
             ("--verify", "invalid-attempt"),
             ("--apply", digest),
@@ -104,8 +135,16 @@ def check(binary, home):
             ("show", digest),
             ("apply", digest, "--confirm", digest),
             ("verify", "attempt"),
-        ):
+        )
+        for args in conflicts:
             run("change", *args, code=2)
+        for args in device_errors:
+            if name == "bam":
+                action = args[0].partition("=")[0]
+                operation = "bam.change." + action[2:] if action.startswith("--") else "bam.change"
+                run("change", *args, "--json", code=2, failure_operation=operation)
+            else:
+                run("change", *args, code=2)
         run("help", "change", "apply", code=2)
         if set(Path(home).rglob("*")) != before:
             raise ValueError(f"{name}: rejected change arguments modified local state")
@@ -121,14 +160,24 @@ def check(binary, home):
                                 stderr=subprocess.PIPE, timeout=10)
     if broken.returncode != 1 or not broken.stderr:
         raise ValueError(f"{name}: closed output pipe returned {broken.returncode}")
+    command = "config" if name == "bam" else "settings"
+    if name == "bam":
+        config = Path(home) / ".gatework" / "bam.yml"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text("bam: {url: https://bam.example.test, configuration_id: 1}\n", encoding="utf-8")
+    operation = f"{name}.{command}.show"
     for flags in (("--format", "json"), ("--json",)):
-        data = json.loads(run("settings", "show", *flags))
-        if data.get("schema") != f"{name}.settings.show.v1" or not data.get("generated") or "result" not in data:
+        data = operation_document(run(command, "show", *flags), operation, "ok")
+        if data["result"] is None or data["issues"]:
             raise ValueError(f"{name}: invalid settings result")
-    run("settings", "show", "--format", "text", "--json", code=2, failure_schema=f"{name}.settings.show.v1")
-    run("settings", "show", "--not-an-option", code=2)
-    run("cache", "unknown-subcommand", "--help", code=2)
+    run(command, "show", "--format", "text", "--json", code=2, failure_operation=operation)
+    run(command, "show", "--json", "--not-an-option", code=2, failure_operation=operation)
+    run(command, "show", "--not-an-option", code=2)
     run("help", "unknown-subcommand", code=2)
+    if name == "bam":
+        run("config", "check")
+        return len(paths)
+    run("cache", "unknown-subcommand", "--help", code=2)
     run("snapshot", "show", "invalid-id", code=2)
     run("cache", "import", str(Path(home) / "missing"), code=2)
     profiles = Path(home) / ".gatework" / "environments"
@@ -149,7 +198,7 @@ def main():
                 count = check(file.resolve(strict=True), home)
             except (OSError, ValueError, subprocess.TimeoutExpired, IndexError) as err:
                 cli.exit(1, f"{err}\n")
-            print(f"{file.name}: {count} help pages; settings JSON and exit codes OK")
+            print(f"{file.name}: {count} help pages; gatework.operation.v2 settings JSON and exit codes OK")
 
 
 if __name__ == "__main__":

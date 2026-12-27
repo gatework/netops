@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/store/environment"
-	"github.com/gatework/netops/store/recording"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/store/recording"
 )
 
 func TestRequiresExplicitOptIn(t *testing.T) {
@@ -53,7 +53,7 @@ func write(t *testing.T, open func(string) (*recording.Session, error)) {
 func TestPrivateFilesAndEncoding(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
-	target := recording.Target{Root: filepath.Join(home, "v1"), Home: home, Module: "demo", Environment: "lab"}
+	target := recording.Target{Root: filepath.Join(home, "v2"), Home: home, Module: "demo", Environment: "lab"}
 	open, err := target.Recorder(map[string]string{"EXPECT_RECORD": "on", "EXPECT_RECORD_DIR": "~/custom", "EXPECT_RECORD_FORMATS": "log,cast,JSONL,log", "EXPECT_RECORD_REQUIRED": "on"})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +62,7 @@ func TestPrivateFilesAndEncoding(t *testing.T) {
 	if _, err := os.Stat(target.Root); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("directory override also wrote database: %v", err)
 	}
-	paths, err := filepath.Glob(filepath.Join(home, "custom", "v1", "*", "*"))
+	paths, err := filepath.Glob(filepath.Join(home, "custom", "v2", "*", "*"))
 	if err != nil || len(paths) != 3 {
 		t.Fatalf("files = %v, err = %v", paths, err)
 	}
@@ -171,8 +171,8 @@ func TestRetentionIsolatedFromOlderLayouts(t *testing.T) {
 	const day = "2000-01-01"
 	const name = "peer_120000_ABCDEFGHIJKLMNOPQRSTUVWXYZ.log"
 	old := filepath.Join(root, day, name)
-	expired := filepath.Join(root, "v1", day, name)
-	unrelated := filepath.Join(root, "v1", day, "unrelated.log")
+	expired := filepath.Join(root, "v2", day, name)
+	unrelated := filepath.Join(root, "v2", day, "unrelated.log")
 	for _, path := range []string{old, expired, unrelated} {
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 			t.Fatal(err)

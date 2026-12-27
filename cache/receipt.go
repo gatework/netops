@@ -4,9 +4,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // DeviceKey identifies observations for an inventory device and logical view.
@@ -36,15 +36,18 @@ func (s Source) Available() bool {
 
 // CommandReceipt contains metadata only. Device responses stay in the private store.
 type CommandReceipt struct {
-	Digest     evidence.Digest `json:"sha256,omitempty"`
-	Source     Source          `json:"source"`
-	Command    string          `json:"command"`
-	ObservedAt time.Time       `json:"observed_at,omitzero"`
-	Failure    failure.Code    `json:"failure,omitempty"`
+	CollectionID string          `json:"collection_id,omitempty"`
+	Identity     IdentityStatus  `json:"identity,omitempty"`
+	Digest       evidence.Digest `json:"sha256,omitempty"`
+	Source       Source          `json:"source"`
+	Command      string          `json:"command"`
+	ObservedAt   time.Time       `json:"observed_at,omitzero"`
+	Failure      failure.Code    `json:"failure,omitempty"`
 }
 
 // DimensionReceipt records command coverage independently for each dimension.
 type DimensionReceipt struct {
+	Identity   IdentityStatus     `json:"identity,omitempty"`
 	Dimension  evidence.Dimension `json:"dimension"`
 	Status     evidence.Status    `json:"status"`
 	Source     Source             `json:"source"`
@@ -63,15 +66,30 @@ func (d DimensionReceipt) MatchesCommand(command string) bool {
 	return c.Command == command && c.Digest.Valid() && c.Source == d.Source && c.ObservedAt.Equal(d.ObservedAt)
 }
 
+// IdentityStatus is the identity proof carried by a physical command observation.
+type IdentityStatus = evidence.IdentityStatus
+
+// Results of comparing the connected device and the selected inventory entry.
+const (
+	IdentityMatched     = evidence.IdentityMatched
+	IdentityMismatch    = evidence.IdentityMismatch
+	IdentityUnavailable = evidence.IdentityUnavailable
+)
+
 // Receipt reports the evidence and persistence outcome for one selected device.
 type Receipt struct {
-	CloseFailure   failure.Code       `json:"close_failure,omitempty"`
-	StorageFailure failure.Code       `json:"storage_failure,omitempty"`
-	Device         device.Device      `json:"device"`
-	Source         Source             `json:"source"`
-	Stored         bool               `json:"stored"`
-	Failure        failure.Code       `json:"failure,omitempty"`
-	Dimensions     []DimensionReceipt `json:"dimensions"`
+	Identity       IdentityStatus `json:"identity,omitempty"`
+	CloseFailure   failure.Code   `json:"close_failure,omitempty"`
+	StorageFailure failure.Code   `json:"storage_failure,omitempty"`
+	Device         device.Device  `json:"device"`
+	Source         Source         `json:"source"`
+	Snapshot       MergeReport    `json:"snapshot,omitempty"`
+	BatchStored    bool           `json:"batch_stored"`
+	// Stored summarizes the current snapshot only. Use Snapshot for the
+	// outcome of each attempted observation, BatchStored on a published copy.
+	Stored     bool               `json:"stored"`
+	Failure    failure.Code       `json:"failure,omitempty"`
+	Dimensions []DimensionReceipt `json:"dimensions"`
 }
 
 // Clone makes an independent receipt so a decoder can refine its evidence
@@ -79,6 +97,7 @@ type Receipt struct {
 func (r *Receipt) Clone() Receipt {
 	out := *r
 	out.Device = r.Device.Clone()
+	out.Snapshot = slices.Clone(r.Snapshot)
 	out.Dimensions = slices.Clone(r.Dimensions)
 	for i := range out.Dimensions {
 		out.Dimensions[i].Commands = slices.Clone(r.Dimensions[i].Commands)
@@ -96,25 +115,41 @@ func (r *Receipt) ApplyAttempt(current Receipt) {
 	if r.DeviceKey() != current.DeviceKey() || current.Source != SourceCollected {
 		return
 	}
-	collected := make(map[CommandReceipt]bool)
+	// Source is a claim about a particular occurrence. Counting only live
+	// entries would shift a later live claim over an earlier historical one.
+	type occurrence struct {
+		key        physical
+		collection string
+		identity   IdentityStatus
+		ordinal    int
+	}
+	witnessed := make(map[occurrence]Source)
 	for _, dim := range current.Dimensions {
+		used := make(map[physical]int)
 		for _, cmd := range dim.Commands {
-			if cmd.Source == SourceCollected && cmd.Failure == "" && cmd.Digest.Valid() && !cmd.ObservedAt.IsZero() {
-				cmd.ObservedAt = cmd.ObservedAt.UTC()
-				collected[cmd] = true
+			if !cmd.Source.Available() || cmd.Command == "" || cmd.Failure != "" || !cmd.Digest.Valid() || cmd.ObservedAt.IsZero() {
+				continue
 			}
+			key := cmd.physical()
+			used[key]++
+			pos := occurrence{key, cmd.CollectionID, cmd.Identity, used[key]}
+			if prior := witnessed[pos]; prior != "" && (prior == SourceCollected) != (cmd.Source == SourceCollected) {
+				return
+			}
+			witnessed[pos] = cmd.Source
 		}
 	}
 	// Callers commonly refine a shallow copy of a freshness receipt.
 	*r = r.Clone()
 	for i, dim := range r.Dimensions {
+		used := make(map[physical]int)
 		for j, cmd := range dim.Commands {
 			if !cmd.Source.Available() {
 				continue
 			}
-			cmd.Source = SourceCollected
-			cmd.ObservedAt = cmd.ObservedAt.UTC()
-			if collected[cmd] {
+			key := cmd.physical()
+			used[key]++
+			if witnessed[occurrence{key, cmd.CollectionID, cmd.Identity, used[key]}] == SourceCollected {
 				r.Dimensions[i].Commands[j].Source = SourceCollected
 				r.Dimensions[i].Source = SourceCollected
 				r.Source = SourceCollected

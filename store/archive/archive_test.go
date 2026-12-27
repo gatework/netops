@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 var day = time.Date(2026, 11, 1, 2, 0, 0, 0, time.UTC)

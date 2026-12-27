@@ -1,6 +1,6 @@
 package set
 
-import "github.com/gatework/netops/set/internal/interval"
+import "github.com/gatework/netops/v2/set/internal/interval"
 
 // Builder collects integer ranges for a single sort and merge at Build.
 // The zero value is ready for use. Do not copy a Builder after first use.

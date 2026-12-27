@@ -9,8 +9,8 @@ import (
 
 	"github.com/gobwas/glob"
 
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // Classifier maps an inventory identity to a platform key. It is the port

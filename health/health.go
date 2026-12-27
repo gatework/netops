@@ -5,8 +5,8 @@ import (
 	"maps"
 	"slices"
 
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // Fact is one keyed operational state.

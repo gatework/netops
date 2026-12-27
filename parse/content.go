@@ -12,7 +12,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/gatework/netops/evidence"
+	"github.com/gatework/netops/v2/evidence"
 )
 
 const (
@@ -56,7 +56,7 @@ func (l Limits) Normalize() (Limits, error) {
 // LimitError reports which limit a source exceeded. Observed may be a lower
 // bound because indexing stops early.
 type LimitError struct {
-	Resource string // "bytes" or "lines"
+	Resource string // "bytes", "lines" or "depth"
 	Limit    int
 	Observed int
 }
@@ -89,6 +89,9 @@ type Content struct {
 // New indexes text under limits. It checks ctx between chunks so that a
 // huge source can be abandoned.
 func New(ctx context.Context, text string, limits Limits) (*Content, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	limits, err := limits.Normalize()
 	if err != nil {
 		return nil, err
@@ -105,8 +108,10 @@ func New(ctx context.Context, text string, limits Limits) (*Content, error) {
 		end := min(start+scanChunk, len(text))
 		_, _ = io.WriteString(h, text[start:end])
 	}
+	checkAt := 0
 	for i := 0; i < len(text); i++ {
-		if i%scanChunk == 0 {
+		if i >= checkAt {
+			checkAt = i + scanChunk
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
@@ -130,6 +135,9 @@ func New(ctx context.Context, text string, limits Limits) (*Content, error) {
 			return nil, &LimitError{Resource: "lines", Limit: limits.MaxLines, Observed: len(ends) + 1}
 		}
 		ends = append(ends, len(text))
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &Content{text: text, ends: ends, digest: evidence.Digest(hex.EncodeToString(h.Sum(nil)))}, nil
 }

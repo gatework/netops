@@ -9,19 +9,19 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/assess"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/health"
-	"github.com/gatework/netops/lease"
-	"github.com/gatework/netops/rollout"
-	"github.com/gatework/netops/secret"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/health"
+	"github.com/gatework/netops/v2/lease"
+	"github.com/gatework/netops/v2/rollout"
+	"github.com/gatework/netops/v2/secret"
 )
 
 // Governance is the change-control check of a deployment.
@@ -51,7 +51,7 @@ type DeployRequest[C any] struct {
 	// change in the same session; Policy gates on it.
 	Health       func(ctx context.Context, s Session, d device.Device) (health.Snapshot, error)
 	HealthPolicy health.Policy
-	// Governance, when set, must allow the change set before each wave.
+	// Governance is mandatory for execution and is checked before each wave.
 	Governance *Governance
 	Strategy   rollout.Strategy
 	// Waves, when set, is a reviewed schedule used instead of scheduling
@@ -64,17 +64,20 @@ type DeployRequest[C any] struct {
 	Checkpoint bool
 	rollback   *RollbackPlan[C]
 	// Save persists the configuration after a verified, healthy change.
-	Save   bool
-	Redact secret.Redactor
-	Events batch.Events[Outcome]
-	// Authorize, when set, must allow every planned device before anything
-	// runs; one refusal refuses the whole change set.
+	Save bool
+	// SaveProcedures freezes one reviewed procedure digest per target ID when
+	// Save is set. Use DeployRequest.ChangeSet to issue approvals.
+	SaveProcedures map[string]evidence.Digest
+	Redact         secret.Redactor
+	Events         batch.Events[Outcome]
+	// Authorize is mandatory for execution. One refusal before the first
+	// wave refuses the whole change set.
 	Authorize func(device.Device) error
 	// Reauthorize is an optional live grant check. Pass Authorize here as
 	// well for revocable grants. Different targets may call it concurrently.
 	// A refusal stops this device and counts against the wave failure budget.
 	Reauthorize func(device.Device) error
-	// Leases, when set, leases each wave's devices (by lease.Key, the
+	// Leases is mandatory for execution. It leases each wave's devices (by lease.Key, the
 	// management address) before any session opens
 	// and releases them after the wave, so other tools cannot change them
 	// meanwhile. A conflict fails the wave's devices with session_busy.
@@ -162,8 +165,8 @@ var ErrDenied = errors.New("ops: change denied by governance")
 // not change.
 var ErrUnauthorized = errors.New("ops: change not authorized")
 
-// ChangeSet returns the digest identifying a set of plans, the subject of
-// approvals: the digest of the sorted plan digests.
+// ChangeSet identifies a set of plans without saving. For a deployment with
+// persistence, use DeployRequest.ChangeSet to bind the reviewed procedures.
 func ChangeSet[C any](plans []*change.Plan[C]) (evidence.Digest, error) {
 	digests := make([]evidence.Digest, len(plans))
 	for i, p := range plans {
@@ -203,7 +206,7 @@ func Deploy[C any](ctx context.Context, r DeployRequest[C]) (DeployReport, error
 		byID[t.ID] = p
 		targets = append(targets, t)
 	}
-	set, err := ChangeSet(r.Plans)
+	set, err := r.ChangeSet()
 	if err != nil {
 		return DeployReport{}, fmt.Errorf("ops: deploy: %w", err)
 	}
@@ -250,6 +253,7 @@ func Deploy[C any](ctx context.Context, r DeployRequest[C]) (DeployReport, error
 
 func (r *DeployRequest[C]) freeze() {
 	r.Plans = slices.Clone(r.Plans)
+	r.SaveProcedures = maps.Clone(r.SaveProcedures)
 	r.Waves = cloneWaves(r.Waves)
 	r.Strategy.Tiers = slices.Clone(r.Strategy.Tiers)
 	if r.Governance != nil {
@@ -281,6 +285,16 @@ func (r DeployRequest[C]) validateAffinity(byID map[string]*change.Plan[C]) erro
 func (r DeployRequest[C]) validate() error {
 	if r.Mode != apply.ModeExecute && r.Mode != apply.ModeDryRun {
 		return fmt.Errorf("%w: deployment mode %q", apply.ErrProtocol, r.Mode)
+	}
+	if r.Mode == apply.ModeExecute {
+		switch {
+		case r.Authorize == nil:
+			return failure.Wrap(failure.CodeInvalid, "ops: deploy", apply.ErrProtocol).Because("missing_authorization")
+		case r.Leases == nil:
+			return failure.Wrap(failure.CodeInvalid, "ops: deploy", apply.ErrProtocol).Because("missing_leases")
+		case r.Governance == nil:
+			return failure.Wrap(failure.CodeInvalid, "ops: deploy", apply.ErrProtocol).Because("missing_governance")
+		}
 	}
 	if r.LeaseTTL < 0 || r.HealthPolicy.Tolerance < 0 {
 		return apply.ErrProtocol
@@ -490,7 +504,7 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 		}
 	}
 	reader := func(ctx context.Context) (C, error) { return r.Read(ctx, s, p) }
-	sess := sessionApplier[C]{s: s, read: reader, checkpoint: req.Checkpoint, save: r.Save}
+	sess := sessionApplier[C]{s: s, read: reader, checkpoint: req.Checkpoint, procedure: r.SaveProcedures[d.ID]}
 	rec, err := a.Execute(ctx, sess)
 	if err != nil || rec.Status != apply.StatusVerified {
 		return rec.Stage, err
@@ -507,11 +521,7 @@ func (r DeployRequest[C]) session(ctx context.Context, s Session, p *change.Plan
 		}
 	}
 	if r.Save {
-		saver, ok := s.(Saver)
-		if !ok {
-			return apply.StageSave, failure.New(failure.CodeUnsupported, "save")
-		}
-		return apply.StageSave, a.Save(ctx, saver.Save)
+		return apply.StageSave, a.Save(ctx, sess.persist)
 	}
 	return apply.StageVerify, nil
 }
@@ -525,7 +535,7 @@ type sessionApplier[C any] struct {
 	s          Session
 	read       func(context.Context) (C, error)
 	checkpoint string
-	save       bool
+	procedure  evidence.Digest
 }
 
 func (a sessionApplier[C]) Read(ctx context.Context) (C, error) { return a.read(ctx) }
@@ -540,14 +550,20 @@ func (a sessionApplier[C]) PrepareWrites(ctx context.Context, commands []change.
 	if _, ok := a.s.(Writer); !ok {
 		return failure.New(failure.CodeUnsupported, "write")
 	}
-	if _, ok := a.s.(Saver); a.save && !ok {
-		return failure.New(failure.CodeUnsupported, "save")
-	}
 	if cp, ok := a.s.(Checkpointer); a.checkpoint != "" && (!ok || !cp.CanCheckpoint()) {
 		return failure.New(failure.CodeUnsupported, "checkpoint")
 	}
 	if pf, ok := a.s.(Preflighter); ok {
-		return pf.Preflight(ctx, commands, a.checkpoint, a.save)
+		if err := pf.Preflight(ctx, commands, a.checkpoint, a.procedure != ""); err != nil {
+			return err
+		}
+	}
+	if a.procedure != "" {
+		saver, ok := a.s.(ReviewedSaver)
+		if !ok {
+			return failure.New(failure.CodeUnsupported, "reviewed save")
+		}
+		return saver.CheckSave(ctx, a.procedure)
 	}
 	return nil
 }

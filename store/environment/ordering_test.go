@@ -8,12 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
@@ -33,7 +33,7 @@ func TestLatestUsesUTCNanosecondsAndCollectionID(t *testing.T) {
 		m := environment.Member{Device: d, Capture: capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{o}},
 			Receipt: cache.Receipt{Device: d, Source: cache.SourceCollected, Stored: true, Dimensions: []cache.DimensionReceipt{{
 				Dimension: "configuration", Status: evidence.StatusComplete, ObservedAt: at,
-				Commands: []cache.CommandReceipt{{Command: o.Command, Digest: o.Digest(), ObservedAt: at}},
+				Commands: []cache.CommandReceipt{{Command: o.Command, Source: cache.SourceCollected, Digest: o.Digest(), ObservedAt: at}},
 			}}}}
 		if err := db.Save(ctx, environment.Collection{ID: id, Module: "backup", Started: at, Finished: at, Devices: []environment.Member{m}}); err != nil {
 			t.Fatal(err)

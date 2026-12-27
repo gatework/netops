@@ -6,14 +6,14 @@ import (
 	"fmt"
 	"io/fs"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/inventory"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/inventory"
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/cli"
-	"github.com/gatework/netops/store/snapshot"
-	"github.com/gatework/netops/term"
+	"github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/store/snapshot"
+	"github.com/gatework/netops/v2/term"
 )
 
 // Factory constructs evidence commands using the application's environment resolver.

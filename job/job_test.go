@@ -1,17 +1,20 @@
 package job_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/gatework/netops/event"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/job"
+	"github.com/gatework/netops/v2/event"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/job"
 )
 
 func TestSpec_Next(t *testing.T) {
@@ -29,7 +32,12 @@ func TestSpec_Next(t *testing.T) {
 		{"*/15 * * * *", "2026-11-21 10:15:00"},
 		{"0 9 1 * *", "2026-12-01 09:00:00"},
 		{"0 0 13 * 5", "2026-11-27 00:00:00"}, // Friday or the 13th, whichever first
-		{"0 0 * * 7", "2026-11-22 00:00:00"},  // 7 is Sunday
+		{"0 0 * * 0", "2026-11-22 00:00:00"},
+		{"@weekly", "2026-11-22 00:00:00"},
+		{"@midnight", "2026-11-22 00:00:00"},
+		{"@monthly", "2026-12-01 00:00:00"},
+		{"0 0 31 * *", "2026-12-31 00:00:00"},
+		{"0 0 29 2 *", "2028-02-29 00:00:00"},
 	}
 	for _, tc := range tests {
 		s, err := job.ParseSpec(tc.expr, shanghai)
@@ -172,6 +180,87 @@ func FuzzScheduleProgress(f *testing.F) {
 		}
 		if next := spec.Next(start); !next.IsZero() && !next.After(start) {
 			t.Fatal("schedule did not advance")
+		}
+	})
+}
+
+func TestRejectCronExtensions(t *testing.T) {
+	t.Parallel()
+	for _, expr := range []string{
+		"0 0 * * 7", "0 0 * * 1-7", "0 0 * * 0,7", "0 0 * * 07",
+		"CRON_TZ=UTC 0 0 * * *", "TZ=UTC 0 * * *", "0 0 * * MON", "0 0 * DEC *", "0 0 ? * *",
+		"* * * * * *", "@yearly", "0,,5 * * * *", "0, * * * *", "*/61 * * * *", "* * * * */8",
+	} {
+		if _, err := job.ParseSpec(expr, nil); !errors.Is(err, job.ErrInvalid) {
+			t.Errorf("accepted %q", expr)
+		}
+	}
+	if _, err := job.ParseSpec("0 0 * * 7", nil); !strings.Contains(err.Error(), "0 for Sunday") {
+		t.Errorf("missing migration guidance: %v", err)
+	}
+}
+
+type brokenHistory struct{ memHistory }
+
+func (*brokenHistory) Record(_ context.Context, r job.Run) error {
+	r.Codes[0] = failure.CodeTimeout
+	panic("private-history")
+}
+
+type brokenPublisher struct{}
+
+func (brokenPublisher) Publish(context.Context, ...event.Event) error {
+	panic("private-publisher")
+}
+
+func TestSchedulerCallbackIsolation(t *testing.T) {
+	t.Parallel()
+	var log bytes.Buffer
+	s, err := job.NewScheduler(nil, job.Options{
+		Source: "test", Logger: slog.New(slog.NewJSONHandler(&log, nil)), History: &brokenHistory{}, Events: brokenPublisher{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := job.Observe(t.Context(), func(r job.Run) {
+		r.Codes[0] = failure.CodeTimeout
+		panic("private-observer")
+	})
+	r := s.RunNow(ctx, job.Job{Name: "backup", Run: func(context.Context) (string, error) { panic("private-run") }})
+	if r.Status != job.StatusFailed || len(r.Codes) != 1 || r.Codes[0] != failure.CodeInternal || r.Summary != "" {
+		t.Fatalf("panic result: %+v", r)
+	}
+	if strings.Contains(log.String(), "private-") || strings.Count(log.String(), "internal") != 3 {
+		t.Fatalf("unsafe or missing callback diagnostics: %s", log.String())
+	}
+}
+
+func TestSchedulerContinuesAfterPanic(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		spec, _ := job.Every(time.Second)
+		h := &memHistory{}
+		n := 0
+		s, err := job.NewScheduler([]job.Job{{
+			Name: "sample", Spec: spec, Run: func(context.Context) (string, error) {
+				n++
+				if n == 1 {
+					panic("private-run")
+				}
+				cancel()
+				return "ok", nil
+			},
+		}}, job.Options{History: h, Source: "test", Now: func() time.Time { return time.Now().Add(24 * time.Hour) }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		start := time.Now()
+		err = s.Run(ctx)
+		runs := h.snapshot()
+		if !errors.Is(err, context.Canceled) || time.Since(start) != 2*time.Second || len(runs) != 2 || runs[0].Status != job.StatusFailed || runs[1].Status != job.StatusSucceeded {
+			t.Fatalf("after panic: %+v %v", runs, err)
 		}
 	})
 }

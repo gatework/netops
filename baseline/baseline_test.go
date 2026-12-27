@@ -6,11 +6,11 @@ import (
 	"net/netip"
 	"testing"
 
-	"github.com/gatework/netops/baseline"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/drift"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/baseline"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/drift"
+	"github.com/gatework/netops/v2/parse"
 )
 
 const profile = `

@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gatework/netops/store/disk"
+	"github.com/gatework/netops/v2/store/disk"
 )
 
 var (

@@ -8,8 +8,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/store"
-	"github.com/gatework/netops/store/archive"
+	"github.com/gatework/netops/v2/store"
+	"github.com/gatework/netops/v2/store/archive"
 )
 
 func TestCrossProcessPublicationLock(t *testing.T) {

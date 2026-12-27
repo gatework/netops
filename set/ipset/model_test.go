@@ -6,8 +6,8 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/gatework/netops/set"
-	"github.com/gatework/netops/set/ipset"
+	"github.com/gatework/netops/v2/set"
+	"github.com/gatework/netops/v2/set/ipset"
 )
 
 // The low and high halves represent 32 individual points in different

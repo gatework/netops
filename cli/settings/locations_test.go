@@ -12,8 +12,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cli/settings"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cli/settings"
 )
 
 func TestShowEnvironmentSelection(t *testing.T) {
@@ -66,7 +66,7 @@ func TestShowEnvironmentSelection(t *testing.T) {
 			if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
 				t.Fatal(err)
 			}
-			root := filepath.Join(data, "v1")
+			root := filepath.Join(data, "v2")
 			area := filepath.Join(root, "environments", tc.name)
 			want := settings.Locations{
 				Database: filepath.Join(root, tc.name+".sqlite"),
@@ -106,9 +106,9 @@ func TestDescribeStandaloneLocations(t *testing.T) {
 		environ                                                        map[string]string
 	}{
 		{"no home", "", "", "unavailable", "", "unavailable", "unavailable", nil},
-		{"home defaults", home, filepath.Join(home, ".gatework"), "default", filepath.Join(home, ".local/share/gatework/v1"), "default", "default", nil},
+		{"home defaults", home, filepath.Join(home, ".gatework"), "default", filepath.Join(home, ".local/share/gatework/v2"), "default", "default", nil},
 		{"only config root", "", config, "GATEWORK_CONFIG_HOME", "", "unavailable", "unavailable", map[string]string{"GATEWORK_CONFIG_HOME": config}},
-		{"only data root", "", "", "unavailable", filepath.Join(data, "v1"), "GATEWORK_DATA_HOME", "default", map[string]string{"GATEWORK_DATA_HOME": data}},
+		{"only data root", "", "", "unavailable", filepath.Join(data, "v2"), "GATEWORK_DATA_HOME", "default", map[string]string{"GATEWORK_DATA_HOME": data}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()

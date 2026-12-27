@@ -3,15 +3,16 @@ package operator
 import (
 	"context"
 	"io"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/budget"
-	"github.com/gatework/netops/failure"
+	"github.com/gatework/netops/v2/budget"
+	"github.com/gatework/netops/v2/failure"
 )
 
 func TestSharedResultBudget(t *testing.T) {
-	b, err := budget.New(budget.Limits{Result: 2})
+	b, err := budget.New(budget.Limits{Result: 146})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -28,7 +29,7 @@ func TestSharedResultBudget(t *testing.T) {
 		t.Errorf("nested native result bypassed limit: %v", err)
 	}
 	_, err = execute(ctx, func(_ context.Context, _ []string, w, _ io.Writer) int {
-		_, _ = io.WriteString(w, "oversize")
+		_, _ = io.WriteString(w, strings.Repeat("x", 147))
 		return 0
 	}, op.ID, nil)
 	if failure.Primary(err) != failure.CodeLimit {

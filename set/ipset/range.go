@@ -5,7 +5,7 @@ import (
 	"math/bits"
 	"net/netip"
 
-	"github.com/gatework/netops/set/internal/interval"
+	"github.com/gatework/netops/v2/set/internal/interval"
 )
 
 // Range is a closed interval of addresses of one family. The zero value is

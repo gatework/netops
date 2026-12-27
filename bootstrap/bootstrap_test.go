@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/bootstrap"
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 func TestLoadEnv(t *testing.T) {
@@ -16,13 +16,19 @@ func TestLoadEnv(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "tool.yml")
 	env := filepath.Join(dir, ".env")
-	if err := os.WriteFile(env, []byte("NC_DEVICE_USERNAME=admin\nNC_DEVICE_PASSWORD=file\n"), 0o644); err != nil {
+	if err := os.WriteFile(env, []byte("NC_DEVICE_USERNAME=admin\nNC_DEVICE_PASSWORD=file\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Establish the invalid mode even if the caller uses a restrictive umask.
+	if err := os.Chmod(env, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := bootstrap.LoadEnv(t.Context(), "", cfg, nil); !errors.Is(err, bootstrap.ErrConfig) {
 		t.Errorf("readable .env accepted: %v", err)
 	}
-	_ = os.Chmod(env, 0o600)
+	if err := os.Chmod(env, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	got, err := bootstrap.LoadEnv(t.Context(), "", cfg, map[string]string{"NC_DEVICE_PASSWORD": "process"})
 	if err != nil || got["NC_DEVICE_USERNAME"] != "admin" || got["NC_DEVICE_PASSWORD"] != "process" {
 		t.Errorf("env %v %v", got, err)
@@ -73,9 +79,9 @@ func TestEnv_DataDir(t *testing.T) {
 		env  bootstrap.Env
 		want string
 	}{
-		{"home", bootstrap.Env{App: "tool", Home: "/home/ops"}, "/home/ops/.local/share/gatework/v1/environments/default/tools/tool"},
+		{"home", bootstrap.Env{App: "tool", Home: "/home/ops"}, "/home/ops/.local/share/gatework/v2/environments/default/tools/tool"},
 		{"xdg ignored", bootstrap.Env{App: "tool", Home: "/home/ops", Environ: map[string]string{"XDG_DATA_HOME": "/data"}},
-			"/home/ops/.local/share/gatework/v1/environments/default/tools/tool"},
+			"/home/ops/.local/share/gatework/v2/environments/default/tools/tool"},
 		{"no home", bootstrap.Env{App: "tool"}, ""},
 	}
 	for _, tt := range tests {
@@ -102,11 +108,11 @@ func ExampleResolvePath() {
 func TestCollectionDir(t *testing.T) {
 	t.Parallel()
 	env := bootstrap.Env{Home: "/home/ops", App: "tool"}
-	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/v1/environments/default/tools/tool" {
+	if got := env.CollectionDir(); got != "/home/ops/.local/share/gatework/v2/environments/default/tools/tool" {
 		t.Fatal(got)
 	}
 	env.Environ = map[string]string{"GATEWORK_COLLECTIONS_DIR": "~/captures"}
-	if got := env.CollectionDir(); got != "/home/ops/captures/v1/tool" {
+	if got := env.CollectionDir(); got != "/home/ops/captures/v2/tool" {
 		t.Fatal(got)
 	}
 	if got := (bootstrap.Env{App: "tool"}).CollectionDir(); got != "" {
@@ -114,7 +120,7 @@ func TestCollectionDir(t *testing.T) {
 	}
 	env.Home = ""
 	env.Environ["GATEWORK_COLLECTIONS_DIR"] = "/srv/collections"
-	if got := env.CollectionDir(); got != "/srv/collections/v1/tool" {
+	if got := env.CollectionDir(); got != "/srv/collections/v2/tool" {
 		t.Fatalf("explicit collection root without HOME = %q", got)
 	}
 	env.App = ""
@@ -130,7 +136,7 @@ func TestEnvironmentRoots(t *testing.T) {
 	e := bootstrap.Env{App: "tool", Environ: map[string]string{
 		"GATEWORK_CONFIG_HOME": conf, "GATEWORK_DATA_HOME": data, "GATEWORK_ENVIRONMENT": "east",
 	}}
-	data = filepath.Join(data, "v1")
+	data = filepath.Join(data, "v2")
 	east, west := filepath.Join(data, "environments", "east"), filepath.Join(data, "environments", "west")
 	for _, p := range [][2]string{
 		{e.ConfigDir(), conf}, {e.ConfigPath(), filepath.Join(conf, "tool.yml")}, {e.DataRoot(), data},
@@ -169,11 +175,11 @@ func TestEnvironmentRoots(t *testing.T) {
 func TestEnv_SharedDir(t *testing.T) {
 	t.Parallel()
 	e := bootstrap.Env{App: "fabric", Home: "/home/ops", Environ: map[string]string{}}
-	if got := e.SharedDir(bootstrap.LeaseArea); got != filepath.Join("/home/ops", ".local", "share", "gatework", "v1", "leases") {
+	if got := e.SharedDir(bootstrap.LeaseArea); got != filepath.Join("/home/ops", ".local", "share", "gatework", "v2", "leases") {
 		t.Errorf("SharedDir = %q", got)
 	}
 	e.Environ["GATEWORK_LEASES_DIR"] = "/srv/gatework/leases"
-	if got := e.SharedDir(bootstrap.LeaseArea); got != "/srv/gatework/leases/v1" {
+	if got := e.SharedDir(bootstrap.LeaseArea); got != "/srv/gatework/leases/v2" {
 		t.Errorf("override = %q", got)
 	}
 }

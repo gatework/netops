@@ -9,9 +9,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
 )
 
 // Fleet routes runtime evidence by inventory identity within an environment.

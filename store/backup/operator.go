@@ -9,7 +9,7 @@ import (
 	"net/netip"
 	"time"
 
-	"github.com/gatework/netops/device"
+	"github.com/gatework/netops/v2/device"
 )
 
 // operatorReport reads immutable reports produced before configuration batches

@@ -2,19 +2,20 @@ package replay
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/netip"
 	"slices"
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/bootstrap"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/operator"
-	"github.com/gatework/netops/store/environment"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
 )
 
 func fixture(t *testing.T) (string, environment.Member) {
@@ -178,9 +179,22 @@ func TestModelRejectsUnboundEvidence(t *testing.T) {
 
 func TestLegacyCaptureWithoutProof(t *testing.T) {
 	root, m := fixture(t)
-	m.Receipt.Source = cache.SourceStored
-	m.Receipt.Dimensions[0].Commands = nil
 	if err := environment.Publish(t.Context(), root, "lab", environment.Collection{ID: "legacy", Module: "unit", Devices: []environment.Member{m}}); err != nil {
+		t.Fatal(err)
+	}
+	path, err := environment.Path(root, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := environment.OpenWriter(t.Context(), path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Write(t.Context(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(t.Context(), "UPDATE private_members SET receipt_json=json_remove(receipt_json,'$.dimensions[0].commands')")
+		return err
+	}); err != nil {
 		t.Fatal(err)
 	}
 	op := Model("unit", "legacy", "lab", true, []string{"facts"}, func(context.Context, Request) (Page[string], error) {

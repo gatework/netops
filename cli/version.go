@@ -3,7 +3,7 @@ package cli
 import "runtime/debug"
 
 // releaseVersion is set by source-archive builds with
-// -ldflags "-X github.com/gatework/netops/cli.releaseVersion=<tag>".
+// -ldflags "-X github.com/gatework/netops/v2/cli.releaseVersion=<tag>".
 var releaseVersion string
 
 // Version reports the executable's module version from Go build metadata.

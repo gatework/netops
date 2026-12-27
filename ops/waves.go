@@ -3,7 +3,7 @@ package ops
 import (
 	"context"
 
-	"github.com/gatework/netops/rollout"
+	"github.com/gatework/netops/v2/rollout"
 )
 
 // RunWaves runs a reviewed schedule in order. The caller owns each wave's

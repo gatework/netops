@@ -12,23 +12,23 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/apply"
-	"github.com/gatework/netops/baseline"
-	"github.com/gatework/netops/batch"
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/change"
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/governance"
-	"github.com/gatework/netops/health"
-	"github.com/gatework/netops/internal/fake"
-	"github.com/gatework/netops/ops"
-	"github.com/gatework/netops/rollout"
-	"github.com/gatework/netops/store/archive"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/apply"
+	"github.com/gatework/netops/v2/baseline"
+	"github.com/gatework/netops/v2/batch"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/change"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/governance"
+	"github.com/gatework/netops/v2/health"
+	"github.com/gatework/netops/v2/internal/fake"
+	"github.com/gatework/netops/v2/ops"
+	"github.com/gatework/netops/v2/rollout"
+	"github.com/gatework/netops/v2/store/archive"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 var t0 = time.Date(2026, 11, 19, 10, 0, 0, 0, time.UTC)
@@ -255,7 +255,7 @@ func plans(t *testing.T, n int, line string, devs map[string]*fake.Device) []*ch
 }
 
 func healthOf(ctx context.Context, s ops.Session, d device.Device) (health.Snapshot, error) {
-	c, err := s.Collect(ctx, []string{"show bgp"})
+	c, err := s.Collect(ctx, []string{"show bgp"}, nil)
 	if err != nil {
 		return health.Snapshot{}, err
 	}
@@ -373,7 +373,7 @@ func TestDeploy(t *testing.T) {
 				tc.prepare(devs)
 			}
 			j := &journals{}
-			rep, _ := ops.Deploy(t.Context(), ops.DeployRequest[fake.Config]{
+			rep, _ := deployForTest(t.Context(), ops.DeployRequest[fake.Config]{
 				Plans: ps, Dialer: dialer, Read: fake.Read, Journal: j.For,
 				Health: healthOf, HealthPolicy: health.Policy{
 					Dimensions: []evidence.Dimension{"bgp"},
@@ -411,7 +411,7 @@ func (s configSession) ConfigCapture(context.Context) (string, capture.Capture, 
 	return s.d.text, capture.Capture{Outputs: []capture.Output{{Command: "config", Raw: s.d.text, RecordedAt: t0}}}, s.d.err
 }
 
-func (d *configDialer) CanConnect(context.Context, device.Device) bool { return true }
+func (d *configDialer) CheckCredentials(context.Context, device.Device) error { return nil }
 
 func (d *configDialer) Open(ctx context.Context, target device.Device, fn func(context.Context, ops.Session) error) (error, error) {
 	if legacy := d.legacy[target.ID]; legacy != nil {
@@ -558,7 +558,7 @@ func TestDeployReportsFailedFinalJournal(t *testing.T) {
 	j := &journals{closePersistErr: errors.New("journal unavailable")}
 	dialer.CloseErr = failure.New(failure.CodeClosed, "logout")
 	req := ops.DeployRequest[fake.Config]{Mode: apply.ModeExecute, Plans: ps, Dialer: dialer, Read: fake.Read, Journal: j.For, Now: func() time.Time { return t0 }}
-	rep, err := ops.Deploy(t.Context(), req)
+	rep, err := deployForTest(t.Context(), req)
 	if err != nil {
 		t.Fatal(err)
 	}

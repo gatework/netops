@@ -9,11 +9,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/gatework/netops/cache"
-	"github.com/gatework/netops/capture"
-	"github.com/gatework/netops/device"
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 var (
@@ -227,9 +227,12 @@ func TestReadDirUsesLiteralDirectory(t *testing.T) {
 func TestStore_ImportAndPrune(t *testing.T) {
 	t.Parallel()
 	src, _ := snapshot.Open(t.TempDir())
-	_ = src.Save(t.Context(), capture.Capture{Host: host, Outputs: []capture.Output{{Command: "a", Raw: "x", RecordedAt: t0}}})
+	dev := device.Device{ID: "test", Mgmt: host, Platform: "nxos"}
+	if err := snapshot.WriteExport(t.Context(), filepath.Join(src.Root(), host.String()), "lab", dev, capture.Capture{Host: host, Outputs: []capture.Output{{Command: "a", Raw: "x", RecordedAt: t0}}}); err != nil {
+		t.Fatal(err)
+	}
 	dst, _ := snapshot.Open(t.TempDir())
-	inv, _ := device.New([]device.Device{{ID: "test", Mgmt: host, Platform: "nxos"}})
+	inv, _ := device.New([]device.Device{dev})
 	results := make(chan snapshot.ImportResult, 2)
 	for range cap(results) {
 		go func() {

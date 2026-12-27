@@ -103,17 +103,17 @@ func (e Env) Discover() string {
 // ConfigDir returns GATEWORK_CONFIG_HOME or ~/.gatework without creating it.
 func (e Env) ConfigDir() string { return e.root("GATEWORK_CONFIG_HOME", ConfigHome) }
 
-// DataRoot isolates all runtime data from the pre-v1 storage formats.
+// DataRoot isolates all runtime data from the earlier storage formats.
 // Configuration and credential paths are independent of this directory.
 func (e Env) DataRoot() string { return VersionedDir(e.root("GATEWORK_DATA_HOME", DataHome)) }
 
-// VersionedDir resolves a caller-supplied private data root for netops v1.
+// VersionedDir resolves a caller-supplied private data root for netops v2.
 // Pass the original setting, never the result of Env.DataRoot or Env.ToolDir.
 func VersionedDir(root string) string {
 	if root == "" {
 		return ""
 	}
-	return filepath.Join(root, "v1")
+	return filepath.Join(root, "v2")
 }
 
 // ConfigPath returns the default tool settings file, whether or not it exists.
@@ -201,7 +201,7 @@ func (e Env) root(key, fallback string) string {
 }
 
 // ResolvePath expands "~" and "~/..." with home and makes a relative path
-// relative to base.
+// relative to base. A process-relative base is resolved to an absolute path.
 func ResolvePath(p, base, home string) string {
 	switch {
 	case p == "":
@@ -212,6 +212,13 @@ func ResolvePath(p, base, home string) string {
 		return filepath.Join(home, p[2:])
 	case filepath.IsAbs(p):
 		return filepath.Clean(p)
+	}
+	if base == "." || base == "" {
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return ""
+		}
+		return abs
 	}
 	return filepath.Join(base, p)
 }

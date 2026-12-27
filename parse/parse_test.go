@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/parse"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/parse"
 )
 
 func texts(lines []parse.Line) []string {
@@ -139,12 +139,15 @@ func TestColumns(t *testing.T) {
 func TestTree(t *testing.T) {
 	t.Parallel()
 	c, _ := parse.New(t.Context(), "#\n sysname AC\n#\ninterface V1\n ip address 1\n#\n ssh enable\n", parse.Limits{})
-	root := parse.Tree(c.All(), parse.TreeOptions{Reset: func(l parse.Line) bool { return strings.TrimSpace(l.Text) == "#" }})
-	if got := texts2(root.Children); !slices.Equal(got, []string{"sysname AC", "interface V1", "ssh enable"}) {
+	root, err := parse.Tree(t.Context(), c.All(), parse.TreeOptions{Reset: func(l parse.Line) bool { return strings.TrimSpace(l.Text) == "#" }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := texts2(slices.Collect(root.Children())); !slices.Equal(got, []string{"sysname AC", "interface V1", "ssh enable"}) {
 		t.Errorf("top level = %v", got)
 	}
 	n, ok := root.Find("interface V1", "ip address 1")
-	if !ok || !slices.Equal(n.Path(), []string{"interface V1", "ip address 1"}) || n.Line.Number != 5 {
+	if !ok || !slices.Equal(n.Path(), []string{"interface V1", "ip address 1"}) || n.Line().Number != 5 {
 		t.Errorf("Find = %+v", n)
 	}
 }
@@ -152,7 +155,7 @@ func TestTree(t *testing.T) {
 func texts2(ns []*parse.Node) []string {
 	out := make([]string, len(ns))
 	for i, n := range ns {
-		out[i] = n.Text
+		out[i] = n.Text()
 	}
 	return out
 }
@@ -217,5 +220,38 @@ func TestLines_matchesContent(t *testing.T) {
 		if got, want := slices.Collect(parse.Lines(s)), c.Lines(); !slices.Equal(got, want) {
 			t.Errorf("%q: %v != %v", s, got, want)
 		}
+	}
+}
+
+func TestTreeDepthAndCancellation(t *testing.T) {
+	t.Parallel()
+	var b strings.Builder
+	for i := range parse.MaxDepth {
+		b.WriteString(strings.Repeat(" ", i) + "level\n")
+	}
+	valid := b.String() + strings.Repeat(" ", parse.MaxDepth-1) + "sibling\n"
+	root, err := parse.Tree(t.Context(), parse.Lines(valid), parse.TreeOptions{})
+	if err != nil || root.LastLine() != parse.MaxDepth+1 {
+		t.Fatalf("depth boundary rejected: %v", err)
+	}
+	over := valid + strings.Repeat(" ", parse.MaxDepth) + "private-deep-command\n"
+	root, err = parse.Tree(t.Context(), parse.Lines(over), parse.TreeOptions{})
+	limit, ok := errors.AsType[*parse.LimitError](err)
+	if root != nil || !ok || !errors.Is(err, parse.ErrLimit) || limit.Resource != "depth" || limit.Observed != parse.MaxDepth+1 || strings.Contains(err.Error(), "private") {
+		t.Fatalf("overflow: %v %v", root, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	root, err = parse.Tree(ctx, parse.Lines("a\nb\nc"), parse.TreeOptions{Skip: func(l parse.Line) bool {
+		if l.Number == 2 {
+			cancel()
+		}
+		return true
+	}})
+	if root != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled tree: %v %v", root, err)
+	}
+	if c, err := parse.New(ctx, "", parse.Limits{}); c != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled empty input: %v", err)
 	}
 }

@@ -11,9 +11,9 @@ import (
 	"slices"
 	"time"
 
-	"github.com/gatework/netops/config"
-	"github.com/gatework/netops/evidence"
-	"github.com/gatework/netops/store"
+	"github.com/gatework/netops/v2/config"
+	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/store"
 )
 
 // Writers lock the device first, then take a shared root lock during

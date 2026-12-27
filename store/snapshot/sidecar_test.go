@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/gatework/netops/failure"
-	"github.com/gatework/netops/store/disk"
-	"github.com/gatework/netops/store/snapshot"
+	"github.com/gatework/netops/v2/failure"
+	"github.com/gatework/netops/v2/store/disk"
+	"github.com/gatework/netops/v2/store/snapshot"
 )
 
 func TestReadSidecar(t *testing.T) {
