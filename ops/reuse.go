@@ -65,7 +65,7 @@ func loadCommands(ctx context.Context, snapshots Snapshots, host netip.Addr, com
 }
 
 func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.Time) storedDevice {
-	e := storedDevice{Entry: cache.Entry{Device: d}}
+	e := storedDevice{Device: d}
 	if err := ctx.Err(); err != nil {
 		e.readErr = err
 		return e

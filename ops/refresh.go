@@ -159,7 +159,7 @@ func (r RefreshRequest) refresh(ctx context.Context) (Refreshed, error) {
 	at := now()
 	for i, d := range devices {
 		if err := validateDevice(r.Snapshots, d); err != nil {
-			entries[i] = storedDevice{Entry: cache.Entry{Device: d}, readErr: err}
+			entries[i] = storedDevice{Device: d, readErr: err}
 			continue
 		}
 		entries[i], decisions[i] = r.plan(ctx, d, at)

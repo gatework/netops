@@ -265,7 +265,7 @@ func TestAttemptFreezesCommandsAndSkipsUnneededReviews(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			s := &batchSession{session: session{cfg: slices.Clone(tc.cfg)}}
+			s := &batchSession{cfg: slices.Clone(tc.cfg)}
 			r, err := run(t.Context(), s, apply.Request[fake.Config]{Plan: newPlan(t, base, "ntp 1"), Mode: tc.mode, Journal: &journal{}})
 			if err != nil || !r.Status.Success() || s.reviews != len(tc.want) || !slices.Equal(s.writes, tc.want) || !slices.Equal(r.Commands, []string{"ntp 1"}) {
 				t.Fatalf("reviews=%d writes=%v record=%+v err=%v", s.reviews, s.writes, r, err)
