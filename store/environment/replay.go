@@ -143,6 +143,17 @@ func loadVerifiedMember(ctx context.Context, db *sql.DB, id, key string) (Verifi
 	return loadMemberFor(ctx, db, id, key, nil, nil, nil)
 }
 
+// ReadReceipt verifies the pinned private member header in an existing Read
+// callback. It never fetches command bodies. Use LoadMember or PinnedMember
+// before interpreting any facts from those bodies.
+func ReadReceipt(ctx context.Context, db *sql.DB, id, key string) (cache.Receipt, error) {
+	m, err := readMemberHeader(ctx, db, id, key)
+	if err != nil {
+		return cache.Receipt{}, err
+	}
+	return m.Receipt, nil
+}
+
 func readMemberHeader(ctx context.Context, db historyReader, id, key string) (Member, error) {
 	var m Member
 	var digest evidence.Digest

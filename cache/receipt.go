@@ -111,6 +111,26 @@ func (r *Receipt) Clone() Receipt {
 // DeviceKey returns the observation identity of the device named in this receipt.
 func (r *Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Labels["view"]) }
 
+// IdentityConflict reports an explicit contradiction anywhere in a device
+// receipt. Missing identity proof and command-local failures are separate
+// concerns. A conflict in one command also invalidates its sibling tables.
+func (r *Receipt) IdentityConflict() bool {
+	if r.Identity == IdentityMismatch || r.Failure == failure.CodeDrifted {
+		return true
+	}
+	for _, dim := range r.Dimensions {
+		if dim.Identity == IdentityMismatch {
+			return true
+		}
+		for _, cmd := range dim.Commands {
+			if cmd.Identity == IdentityMismatch || cmd.Failure == failure.CodeDrifted {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ApplyAttempt marks selected observations as collected when attested by
 // the same device's current attempt. Attempts can contain failed or newer
 // responses. Never replace the bytes, time or status of a selected answer.

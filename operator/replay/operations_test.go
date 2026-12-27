@@ -361,3 +361,37 @@ func TestScopedBatchDirectory(t *testing.T) {
 		t.Fatal("unfiltered view opened")
 	}
 }
+
+func TestCurrentReportsConflictAcrossPages(t *testing.T) {
+	root, first := fixture(t)
+	secondReceipt := first.Receipt.Clone()
+	secondReceipt.Device.ID = "two"
+	secondReceipt.Device.Mgmt = netip.MustParseAddr("192.0.2.12")
+	secondReceipt.Dimensions[0].Commands[0].Identity = cache.IdentityMismatch
+	outputs := slices.Clone(first.Capture.Outputs)
+	outputs[0].Identity = cache.IdentityMismatch
+	second, err := environment.AttestedMember(secondReceipt, capture.Capture{
+		Host: secondReceipt.Device.Mgmt, Outputs: outputs,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := environment.Collection{ID: "scope", Module: "unit", Started: time.Now(), Devices: []environment.Member{first, second}}
+	if err := environment.Publish(t.Context(), root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, offset := range []int{0, 1} {
+		doc, err := reg.Call(t.Context(), "unit.current", object{"limit": 1, "offset": offset}, nil)
+		if err != nil || doc["status"] != "partial" {
+			t.Fatalf("offset %d status=%v err=%v", offset, doc["status"], err)
+		}
+		row := doc["result"].(currentResult).Rows[0]
+		if valid := row.DeviceKey == first.Receipt.DeviceKey(); valid != row.Status.Complete() || valid != (row.CollectionID != "") {
+			t.Errorf("offset %d: %+v", offset, row)
+		}
+	}
+}

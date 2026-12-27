@@ -98,3 +98,34 @@ func TestSelectorRoutePreservesScope(t *testing.T) {
 		t.Fatal("unrepresentable filter must not be discarded", err)
 	}
 }
+
+func TestDependentArgumentIssue(t *testing.T) {
+	t.Parallel()
+	query := &cobra.Command{Use: "find", Run: func(*cobra.Command, []string) {}}
+	root := &cobra.Command{Use: "probe"}
+	root.AddCommand(query)
+	query.Flags().String("table", "", "")
+	query.Flags().String("filter", "", "")
+	op, err := operator.BindRoute(query, nil, operator.Route{Path: "find", Effect: "read", Flags: "table filter"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	op.InputSchema["dependentSchemas"] = map[string]any{
+		"filter": map[string]any{"properties": map[string]any{"table": map[string]any{"enum": []string{"items"}}}},
+	}
+	reg, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"table": "items", "filter": "private"}
+	if err := reg.ValidateArguments(op.ID, args); err != nil {
+		t.Fatal(err)
+	}
+	args["table"] = "unrelated"
+	err = reg.ValidateArguments(op.ID, args)
+	issue := operator.ErrorIssue(err)
+	if !errors.Is(err, operator.ErrArguments) || issue.Field != "filter" || issue.Reason != "constraint" ||
+		strings.Contains(err.Error(), "private") {
+		t.Fatal(err, issue)
+	}
+}

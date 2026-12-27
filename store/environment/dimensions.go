@@ -124,12 +124,106 @@ func currentSelection(ctx context.Context, path, name, module string, keys []str
 			}
 			out = append(out, d)
 		}
-		return rows.Err()
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return err
+		}
+		return verifyCurrentIdentities(ctx, db, module, out)
 	})
 	if err != nil {
 		return nil, 0, err
 	}
 	return out, total, nil
+}
+
+// Check both clocks. Late publication can make the last attempt different
+// from the newest observation. Only the selected headers need to be read,
+// once per member, without scanning bodies or decoding historical receipts.
+func verifyCurrentIdentities(ctx context.Context, db *sql.DB, module string, states []DimensionState) error {
+	type member struct{ id, key string }
+	conflicts := make(map[member]bool)
+	conflict := func(id, key string) (bool, error) {
+		ref := member{id: id, key: key}
+		if value, ok := conflicts[ref]; ok {
+			return value, nil
+		}
+		r, err := ReadReceipt(ctx, db, id, key)
+		if err != nil {
+			return false, err
+		}
+		value := r.IdentityConflict()
+		conflicts[ref] = value
+		return value, nil
+	}
+	for i := range states {
+		s := &states[i]
+		invalid, err := conflict(s.AttemptID, s.DeviceKey)
+		if err != nil {
+			return err
+		}
+		if invalid {
+			s.Status = evidence.StatusFailed
+			s.MemberFailure = failure.CodeDrifted
+		}
+		if s.CollectionID == "" {
+			continue
+		}
+		rejected, err := conflict(s.CollectionID, s.DeviceKey)
+		if err != nil {
+			return err
+		}
+		if rejected {
+			if err := previousObservation(ctx, db, module, s, conflict); err != nil {
+				return err
+			}
+		}
+		s.Fallback = s.CollectionID != "" && (!s.Status.Complete() ||
+			s.Source == cache.SourceFallback || s.Source == cache.SourceUnavailable)
+	}
+	return ctx.Err()
+}
+
+// Only a rejected winner needs a second ranking. Keep the latest attempt even
+// when a different member supplies the most recent trustworthy observation.
+func previousObservation(ctx context.Context, db *sql.DB, module string, s *DimensionState,
+	conflict func(string, string) (bool, error),
+) error {
+	const candidates = `SELECT v.collection_id,v.observed_at,v.source FROM coverage v
+	JOIN collections c USING(collection_id) WHERE c.module=? AND v.device_key=? AND v.dimension=?
+	AND v.collection_id<>? AND v.status='complete' AND v.source NOT IN ('fallback','unavailable')
+	AND v.observed_at<>'' ORDER BY v.observed_at DESC,v.collection_id DESC`
+	rows, err := db.QueryContext(ctx, candidates, module, s.DeviceKey, s.Dimension, s.CollectionID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type candidate struct {
+		id, observed string
+		source       cache.Source
+	}
+	var older []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.id, &c.observed, &c.source); err != nil {
+			return err
+		}
+		older = append(older, c)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	s.CollectionID, s.ObservedAt, s.ObservedSource = "", time.Time{}, ""
+	for _, c := range older {
+		rejected, err := conflict(c.id, s.DeviceKey)
+		if err != nil {
+			return err
+		}
+		if !rejected {
+			s.CollectionID, s.ObservedSource = c.id, c.source
+			s.ObservedAt, err = time.Parse(time.RFC3339Nano, c.observed)
+			return err
+		}
+	}
+	return nil
 }
 
 func scanDimension(rows *sql.Rows) (DimensionState, error) {
@@ -157,6 +251,5 @@ func scanDimension(rows *sql.Rows) (DimensionState, error) {
 			return DimensionState{}, err
 		}
 	}
-	d.Fallback = d.CollectionID != "" && (!d.Status.Complete() || d.Source == cache.SourceFallback || d.Source == cache.SourceUnavailable)
 	return d, nil
 }

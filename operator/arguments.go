@@ -74,6 +74,25 @@ func invalidArguments(schema, args map[string]any) error {
 			return argumentIssue(key, "invalid_value")
 		}
 	}
+	// Only name declared inputs. A dependent schema can narrow another
+	// property (for example, a table selector) without changing its type.
+	dependent, _ := schema["dependentSchemas"].(map[string]any)
+	for _, key := range slices.Sorted(maps.Keys(dependent)) {
+		if _, present := args[key]; !present {
+			continue
+		}
+		part, ok := dependent[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		check := map[string]any{"type": "object", "allOf": []any{part}}
+		if defs, ok := schema["$defs"]; ok {
+			check["$defs"] = defs
+		}
+		if sc, err := resolve(check); err == nil && !wireValid(sc, args) {
+			return argumentIssue(key, "constraint")
+		}
+	}
 	return argumentIssue("", "constraint")
 }
 

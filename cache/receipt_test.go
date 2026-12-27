@@ -98,3 +98,22 @@ func TestAttemptCountsPerDimensionRepetitions(t *testing.T) {
 		t.Fatal("historical prefix shifted a live claim")
 	}
 }
+
+func TestIdentityConflictScope(t *testing.T) {
+	t.Parallel()
+	r := cache.Receipt{Failure: failure.CodeTimeout, Dimensions: []cache.DimensionReceipt{
+		{Status: evidence.StatusComplete, Identity: cache.IdentityUnavailable},
+		{Status: evidence.StatusFailed, Commands: []cache.CommandReceipt{{Failure: failure.CodeTimeout}}},
+	}}
+	if r.IdentityConflict() {
+		t.Fatal("command-local timeout invalidated independent readings")
+	}
+	r.Dimensions[1].Commands[0].Identity = cache.IdentityMismatch
+	if !r.IdentityConflict() {
+		t.Fatal("ignored conflicting sibling")
+	}
+	r.Dimensions[1].Commands[0] = cache.CommandReceipt{Failure: failure.CodeDrifted}
+	if !r.IdentityConflict() {
+		t.Fatal("ignored explicit command drift")
+	}
+}
