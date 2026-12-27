@@ -257,7 +257,7 @@ rules:
 
   - name: collection joins inventory and evidence stores through ops ports
     packages: [./collection]
-    only_local: [./bootstrap, ./cache, ./capture, ./device, ./failure, ./inventory, ./ops,
+    only_local: [./bootstrap, ./cache, ./capture, ./device, ./evidence, ./failure, ./inventory, ./ops,
                  ./store/archive, ./store/environment, ./store/snapshot]
 
   - name: replay delegates domain projections to consumer callbacks

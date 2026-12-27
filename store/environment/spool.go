@@ -48,7 +48,7 @@ func (s *CaptureSpool) Put(ctx context.Context, c capture.Capture) (err error) {
 			return fmt.Errorf("environment: stage capture: %w", err)
 		}
 	}
-	f, err := os.OpenFile(s.path(c.Host), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	f, err := os.OpenFile(s.path(c.Host, c.DeviceKey), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return fmt.Errorf("environment: create staged capture: %w", err)
 	}
@@ -61,27 +61,7 @@ func (s *CaptureSpool) Put(ctx context.Context, c capture.Capture) (err error) {
 
 // Get returns the group for this host. An unstarted device has no outputs.
 func (s *CaptureSpool) Get(ctx context.Context, host netip.Addr) (c capture.Capture, err error) {
-	if err = ctx.Err(); err != nil {
-		return c, err
-	}
-	if s.dir == "" {
-		return c, nil
-	}
-	f, err := os.Open(s.path(host))
-	if errors.Is(err, fs.ErrNotExist) {
-		return c, nil
-	}
-	if err != nil {
-		return c, fmt.Errorf("environment: open staged capture: %w", err)
-	}
-	defer func() { err = errors.Join(err, f.Close()) }()
-	if err := gob.NewDecoder(f).Decode(&c); err != nil {
-		return c, fmt.Errorf("environment: decode staged capture: %w", err)
-	}
-	if c.Host != host {
-		return c, errors.New("environment: staged host mismatch")
-	}
-	return c, nil
+	return s.get(ctx, host, "")
 }
 
 // Close discards all temporary groups, including an interrupted collection.
@@ -96,7 +76,7 @@ func (s *CaptureSpool) Close() error {
 func (s *CaptureSpool) Members(ctx context.Context, rs []cache.Receipt, project func(*Member)) iter.Seq2[Member, error] {
 	return func(yield func(Member, error) bool) {
 		for _, r := range rs {
-			raw, err := s.Get(ctx, r.Device.Mgmt)
+			raw, err := s.get(ctx, r.Device.Mgmt, r.DeviceKey())
 			if err != nil {
 				yield(Member{}, err)
 				return
@@ -112,6 +92,33 @@ func (s *CaptureSpool) Members(ctx context.Context, rs []cache.Receipt, project 
 	}
 }
 
-func (s *CaptureSpool) path(host netip.Addr) string {
-	return filepath.Join(s.dir, string(evidence.DigestString(host.String())))
+func (s *CaptureSpool) path(host netip.Addr, key string) string {
+	return filepath.Join(s.dir, string(evidence.DigestString(host.String()+"\x00"+key)))
+}
+
+func (s *CaptureSpool) get(ctx context.Context, host netip.Addr, key string) (c capture.Capture, err error) {
+	if err = ctx.Err(); err != nil {
+		return c, err
+	}
+	if s.dir == "" {
+		return c, nil
+	}
+	f, err := os.Open(s.path(host, key))
+	if errors.Is(err, fs.ErrNotExist) && key != "" {
+		return s.get(ctx, host, "")
+	}
+	if errors.Is(err, fs.ErrNotExist) {
+		return c, nil
+	}
+	if err != nil {
+		return c, fmt.Errorf("environment: open staged capture: %w", err)
+	}
+	defer func() { err = errors.Join(err, f.Close()) }()
+	if err := gob.NewDecoder(f).Decode(&c); err != nil {
+		return c, fmt.Errorf("environment: decode staged capture: %w", err)
+	}
+	if c.Host != host || key != "" && c.DeviceKey != key {
+		return c, errors.New("environment: staged host mismatch")
+	}
+	return c, nil
 }

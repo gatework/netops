@@ -1,12 +1,26 @@
 package replay
 
-// Every suggested continuation is a read and carries its exact batch. A
+// Each continuation preserves its filters and any fixed batch. A
 // projection can remove a link if a caller lacks the downstream permission.
 type link struct {
 	action string
 	args   object
 }
 type continuation interface{ links(q query) []link }
+
+func (r currentResult) links(q query) []link {
+	if r.NextOffset == 0 {
+		return nil
+	}
+	args := object{"limit": q.Limit, "offset": r.NextOffset}
+	if q.DeviceKey != "" {
+		args["device_key"] = q.DeviceKey
+	}
+	if len(q.Dimension) > 0 {
+		args["dimension"] = q.Dimension
+	}
+	return []link{{"current", args}}
+}
 
 func (b batches) links(q query) []link {
 	var next []link

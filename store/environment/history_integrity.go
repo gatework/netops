@@ -1,0 +1,55 @@
+package environment
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+)
+
+// SQLite also executes ON DELETE CASCADE for dependents we don't own.
+// Refuse a new dependency before preview and again in the retiring transaction.
+func checkHistoryReferences(ctx context.Context, q querier) error {
+	const unknown = `WITH managed(name) AS (VALUES
+	 ('collections'),('members'),('coverage'),('observations'),('private_outputs'),
+	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),
+	 ('findings'),('private_outcomes'),('private_handoffs'))
+	 SELECT EXISTS(SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk
+	 WHERE s.type='table' AND lower(fk."table") IN managed
+	 AND lower(s.name) NOT IN managed AND lower(s.name)<>'private_collection_holds')`
+	var found bool
+	if err := q.QueryRowContext(ctx, unknown).Scan(&found); err != nil {
+		return err
+	}
+	if found {
+		return integrityError("unknown_history_dependency")
+	}
+	return nil
+}
+
+// Stream projections in the same snapshot as the receipt and the replay checks.
+// Old databases without projections require no schema changes.
+func verifyProjections(ctx context.Context, db *sql.DB, name string) error {
+	ok, err := tablePresent(ctx, db, "private_handoffs")
+	if err != nil || !ok {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT module,collection_id,device_key,p.receipt_json,h.payload,h.digest
+	FROM private_handoffs h JOIN private_members p USING(collection_id,device_key)
+	JOIN collections USING(collection_id)`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		ref := CollectionRef{Environment: name}
+		var key, digest string
+		var receipt, payload []byte
+		if err := rows.Scan(&ref.Module, &ref.ID, &key, &receipt, &payload, &digest); err != nil {
+			return err
+		}
+		if !json.Valid(payload) || string(projectionDigest(ref, key, receipt, payload)) != digest {
+			return integrityError("projection_integrity_mismatch")
+		}
+	}
+	return rows.Err()
+}

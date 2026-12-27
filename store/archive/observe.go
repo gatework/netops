@@ -17,6 +17,8 @@ import (
 
 // Observation identifies the bytes a configuration read actually used.
 type Observation struct {
+	// BatchID identifies the containing environment batch, distinct from a command's session.
+	BatchID string `json:"-"`
 	// Receipt describes the evidence used by this read.
 	Receipt *cache.Receipt `json:"receipt,omitempty"`
 	// Attempt describes this online attempt even if its write failed. A cache hit reports the latest persisted attempt.

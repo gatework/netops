@@ -44,7 +44,10 @@ func Path(dataRoot, name string) (string, error) {
 }
 
 // DB holds a private writer. Readers use Read instead.
-type DB struct{ db *sql.DB }
+type DB struct {
+	db         *sql.DB
+	path, name string
+}
 
 // OpenWriter opens an existing environment or initializes a private database.
 func OpenWriter(ctx context.Context, path, name string) (*DB, error) {
@@ -104,7 +107,7 @@ func openWriter(ctx context.Context, path, name string, adopt bool) (*DB, error)
 	if mode != "wal" {
 		return nil, errors.Join(errors.New("environment: SQLite did not enable WAL"), db.Close())
 	}
-	return &DB{db}, nil
+	return &DB{db: db, path: path, name: name}, nil
 }
 
 // Concurrent initializers can both hold read locks while switching to WAL.

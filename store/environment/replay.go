@@ -27,8 +27,8 @@ func LoadMember(ctx context.Context, path, id, key string) (Member, error) {
 }
 
 // CurrentMembers reads the most recent acquisition of each selected device in
-// a module in one stable generation. An empty selection includes all known
-// identities. A failed latest observation retains its failure instead of silently
+// a module in one stable generation. Only nil selects all known identities.
+// An explicitly empty selection reads none. A failed latest observation retains its failure instead of silently
 // returning an older success. Equal times select the greatest collection ID.
 func CurrentMembers(ctx context.Context, path, module string, targets []device.Device) ([]Member, error) {
 	rows, err := CurrentMembersFor(ctx, path, module, targets, nil)
@@ -58,8 +58,12 @@ type MemberRead struct {
 // latest attempt before filtering command bodies, so an absent dimension in
 // the latest attempt cannot resurrect history. Commands (if supplied) specify
 // the exact probes for domains whose receipt groups several dimensions.
+// A nil target slice selects all identities. A non-nil empty slice selects none.
 // With no dimensions or commands all command bodies are verified and returned.
 func CurrentMembersFor(ctx context.Context, path, module string, targets []device.Device, dims []evidence.Dimension, commands ...string) ([]MemberRead, error) {
+	if targets != nil && len(targets) == 0 {
+		return []MemberRead{}, ctx.Err()
+	}
 	keys := make([]string, len(targets))
 	for i, d := range targets {
 		keys[i] = cache.DeviceKey(d, d.Labels["view"])
@@ -139,7 +143,8 @@ func readMemberHeader(ctx context.Context, db *sql.DB, id, key string) (Member, 
 	var m Member
 	var digest evidence.Digest
 	var device, receipt []byte
-	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt,witness_sha256 FROM private_members WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt, &digest); err != nil {
+	var source, failure string
+	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt,witness_sha256,source,failure FROM private_members JOIN members USING(collection_id,device_key) WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt, &digest, &source, &failure); err != nil {
 		return Member{}, fmt.Errorf("environment: replay member: %w", err)
 	}
 	if err := json.Unmarshal(device, &m.Device); err != nil {
@@ -147,6 +152,9 @@ func readMemberHeader(ctx context.Context, db *sql.DB, id, key string) (Member, 
 	}
 	if err := json.Unmarshal(receipt, &m.Receipt); err != nil {
 		return Member{}, integrityError("invalid_receipt")
+	}
+	if string(m.Receipt.Source) != source || string(m.Receipt.Failure) != failure {
+		return Member{}, integrityError("member_summary_mismatch")
 	}
 	if cache.DeviceKey(m.Device, m.Device.Labels["view"]) != key {
 		return Member{}, integrityError("replay_identity_mismatch")
