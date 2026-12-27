@@ -136,17 +136,26 @@ func ReceiptMembers(receipts []cache.Receipt, captures []capture.Capture) ([]Mem
 
 // AttestedMember binds verified command bytes to the receipt's device and time.
 func AttestedMember(r cache.Receipt, c capture.Capture) (Member, error) {
+	m, _, err := AttestCommands(r, c)
+	return m, err
+}
+
+// AttestCommands verifies the input capture and returns the proofs in the
+// same order as the retained outputs, ready for domain projection.
+func AttestCommands(r cache.Receipt, c capture.Capture) (Member, []cache.CommandReceipt, error) {
 	m := Member{Device: r.Device.Clone(), Receipt: r.Clone(), Capture: capture.Capture{Host: r.Device.Mgmt, DeviceKey: r.DeviceKey(), Prompt: c.Prompt}}
 	proofs, err := matchCommands(r, c)
 	if err != nil {
-		return Member{}, err
+		return Member{}, nil, err
 	}
+	retained := proofs[:0]
 	for i, p := range proofs {
 		if p.Digest != "" {
+			retained = append(retained, p)
 			m.Capture.Outputs = append(m.Capture.Outputs, c.Outputs[i])
 		}
 	}
-	return m, nil
+	return m, retained, nil
 }
 
 // Keep the reason stable. Neither device labels nor command text belong in

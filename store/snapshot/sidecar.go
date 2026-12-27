@@ -209,7 +209,7 @@ func readCapture(ctx context.Context, dir string, host netip.Addr, keep func(str
 	if err != nil {
 		return capture.Capture{}, err
 	}
-	c := capture.Capture{Host: host.Unmap(), DeviceKey: opt.key, Outputs: []capture.Output{}}
+	c := capture.Capture{Host: host.Unmap(), DeviceKey: opt.key, Outputs: make([]capture.Output, 0, len(rows))}
 	for _, row := range rows {
 		c.DeviceKey = row.DeviceKey
 		if keep != nil && !keep(row.Command) {
@@ -293,10 +293,10 @@ func readOutputBody(ctx context.Context, path string, fields sidecarFields, lega
 	meta := fields.Sidecar
 	optional := legacy && meta.Schema == 0
 	outPath := BodyPath(path)
-	body, sha, err := disk.ReadFile(ctx, outPath, MaxOutput)
+	body, sha, err := readBodyFile(ctx, outPath, fields.DeclaredBytes, true)
 	if err == nil && strings.HasSuffix(outPath, ".txt") {
 		old := strings.TrimSuffix(path, ".json") + ".output"
-		_, other, oldErr := disk.ReadFile(ctx, old, MaxOutput)
+		_, other, oldErr := readBodyFile(ctx, old, fields.DeclaredBytes, false)
 		if oldErr == nil && other != sha {
 			return capture.Output{}, meta, fmt.Errorf("%w: conflicting .txt and .output", ErrCorrupt)
 		}
@@ -307,7 +307,7 @@ func readOutputBody(ctx context.Context, path string, fields sidecarFields, lega
 	declaredFailure := meta.Error != "" || fields.DeclaredSuccess != nil && !*fields.DeclaredSuccess
 	switch {
 	case errors.Is(err, fs.ErrNotExist) && meta.Schema == 0 && meta.Bytes == 0 && (!optional || fields.DeclaredBytes != nil || declaredFailure):
-		body = nil
+		body = ""
 		sha = string(evidence.DigestString(""))
 	case err != nil:
 		return capture.Output{}, meta, fmt.Errorf("snapshot: %s: %w", filepath.Base(outPath), err)
@@ -319,7 +319,7 @@ func readOutputBody(ctx context.Context, path string, fields sidecarFields, lega
 		meta.Success = true
 	}
 	o := meta.output(len(body))
-	o.Raw = string(body)
+	o.Raw = body
 	return o, meta, nil
 }
 
@@ -376,9 +376,10 @@ func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.
 	if o.RecordedPrompts != nil {
 		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
 	}
+	raw := []byte(o.Raw)
 	meta := Sidecar{
 		CollectionID: o.CollectionID, Identity: o.Identity, Schema: Schema, Host: c.Host.Unmap(), Sequence: sequence(filepath.Base(base)), DeviceKey: c.DeviceKey, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
-		Bytes: len(o.Raw), SHA256: string(evidence.DigestString(o.Raw)), PromptBefore: before, PromptAfter: after,
+		Bytes: len(o.Raw), SHA256: string(evidence.DigestOf(raw)), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
 	}
 	if scope.environment != "" {
@@ -394,7 +395,7 @@ func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.
 	if len(body) > maxSidecar || meta.Sequence == 0 {
 		return errors.New("snapshot: invalid command metadata")
 	}
-	if _, err := disk.WriteFile(ctx, base+".txt", []byte(o.Raw)); err != nil {
+	if _, err := disk.WriteFile(ctx, base+".txt", raw); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}
 	if _, err := disk.WriteFile(ctx, base+".json", body); err != nil {

@@ -167,6 +167,18 @@ func (e Env) ToolDir(environment string) string {
 	return ""
 }
 
+// ChangeRoot binds change records to the same runtime root as the module's
+// evidence. A legacy installation may supply only GATEWORK_DATA_HOME.
+func (e Env) ChangeRoot(environment string) string {
+	if e.Managed() {
+		return e.Paths(environment).Changes()
+	}
+	if dir := e.ToolDir(environment); dir != "" {
+		return filepath.Join(dir, "changes")
+	}
+	return ""
+}
+
 // DataDir returns the tool directory in the process's default environment.
 func (e Env) DataDir() string { return e.ToolDir("") }
 
