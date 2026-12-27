@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/netip"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/environment"
 )
@@ -21,6 +23,8 @@ import (
 func fixture(t *testing.T) (string, environment.Member) {
 	t.Helper()
 	home := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("GATEWORK_HOME", "")
 	t.Setenv("GATEWORK_DATA_HOME", home)
 	t.Setenv("GATEWORK_CONFIG_HOME", t.TempDir())
 	t.Setenv("GATEWORK_ENVIRONMENT", "other")
@@ -37,8 +41,8 @@ func fixture(t *testing.T) (string, environment.Member) {
 }
 
 func TestBoundDirectory(t *testing.T) {
-	t.Setenv("HOME", "")
 	root, m := fixture(t)
+	t.Setenv("HOME", "")
 	ctx := t.Context()
 	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
 	if err != nil {
@@ -258,6 +262,103 @@ func TestCurrentDimensionsAreCompletePerDevice(t *testing.T) {
 		if err != nil || doc["status"] != "partial" || doc["result"].(currentResult).Total != 2 {
 			t.Fatalf("offset %d: status=%v err=%v", offset, doc["status"], err)
 		}
+	}
+}
+
+func TestCurrentMissingMemberAndChangeBoundaries(t *testing.T) {
+	root, m := fixture(t)
+	t.Setenv("HOME", "")
+	ctx := t.Context()
+	d := device.Device{ID: "two", Mgmt: netip.MustParseAddr("192.0.2.12"), Platform: "example"}
+	failed := environment.Member{Device: d, Receipt: cache.Receipt{Device: d, Source: cache.SourceUnavailable, Failure: failure.CodeIncomplete}}
+	c := environment.Collection{ID: "sample", Module: "unit", Started: time.Now(), Devices: []environment.Member{m, failed}}
+	if err := environment.Publish(ctx, root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ask := func(args object, status, code string) currentResult {
+		t.Helper()
+		doc, err := reg.Call(ctx, "unit.current", args, nil)
+		if err != nil || doc["status"] != status || code != "" && !slices.ContainsFunc(doc["issues"].([]object), func(issue object) bool { return issue["code"] == code }) {
+			t.Fatalf("status %s reason %s: %v, err %v", status, code, doc, err)
+		}
+		return doc["result"].(currentResult)
+	}
+	args := object{"dimension": []string{"sample"}}
+	if got := ask(args, "partial", "observation_unavailable"); got.Total != 1 {
+		t.Fatal(got)
+	}
+	args["device_key"] = m.Receipt.DeviceKey()
+	if got := ask(args, "ok", ""); len(got.Rows) != 1 || got.Rows[0].CollectionID != c.ID {
+		t.Fatal(got)
+	}
+	layout := bootstrap.Env{App: "unit", Environ: bootstrap.Environ(os.Environ())}
+	for _, tc := range []struct {
+		at     time.Time
+		reason string
+	}{{time.Time{}, "change_pending"}, {m.Capture.Outputs[0].RecordedAt, "change_invalidated"}} {
+		if err := environment.RecordChangeBoundary(ctx, layout.ChangeRoot("lab"), "attempt", []device.Device{m.Device}, tc.at, nil); err != nil {
+			t.Fatal(err)
+		}
+		got := ask(args, "partial", tc.reason)
+		if len(got.Rows) != 1 || got.Rows[0].CollectionID != "" || !got.Rows[0].ObservedAt.IsZero() || got.Rows[0].AttemptID != c.ID {
+			t.Fatal(got)
+		}
+		history, err := reg.Call(ctx, "unit.members", object{"collection_id": c.ID}, nil)
+		if err != nil || len(history["result"].(members).Members) != 2 {
+			t.Fatal(history, err)
+		}
+	}
+}
+
+func TestScopedBatchDirectory(t *testing.T) {
+	root, m := fixture(t)
+	other := m
+	other.Receipt.Device.ID = "excluded"
+	other.Receipt.Device.Mgmt = netip.MustParseAddr("192.0.2.12")
+	other.Device = other.Receipt.Device.Clone()
+	other.Capture = capture.Capture{Host: other.Device.Mgmt, DeviceKey: other.Receipt.DeviceKey()}
+	other.Receipt.Source = cache.SourceUnavailable
+	other.Receipt.Dimensions = nil
+	other.Capture.Outputs = nil
+	at := time.Now()
+	for i, members := range [][]environment.Member{{m}, {other}, {m, other}} {
+		if err := environment.Publish(t.Context(), root, "lab", environment.Collection{Module: "unit", ID: []string{"a", "b", "c"}[i], Started: at, Devices: members}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reg, err := operator.NewRegistry(Operations(nil, "unit", "lab", true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	op, _ := reg.Lookup("unit.collections")
+	ctx := operator.WithCaller(t.Context(), operator.Caller{Environment: "lab", Managed: true})
+	ctx = op.WithDeviceAuthorization(ctx, func(module string, d device.Device) bool { return module == "unit" && d.ID == "one" })
+	for before, want := range map[string]string{"": "c", "c": "a", "b": ""} {
+		args := object{"limit": 1}
+		if before != "" {
+			args["before"] = before
+		}
+		doc, err := reg.Call(ctx, op.ID, args, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		p := doc["result"].(batches)
+		if want == "" {
+			if doc["status"] != "partial" || len(p.Collections) > 0 {
+				t.Fatalf("hidden cursor accepted %+v", doc)
+			}
+			continue
+		}
+		if len(p.Collections) != 1 || p.Collections[0].Members != 1 || p.Collections[0].ID != want || p.Collections[0].Failed != 0 || (p.NextBefore != "") != (want == "c") {
+			t.Fatalf("scope incorrect %+v", p)
+		}
+	}
+	if _, err := reg.Call(ctx, "unit.current", nil, nil); !errors.Is(err, operator.ErrDenied) {
+		t.Fatal("unfiltered view opened")
 	}
 }
 

@@ -44,6 +44,10 @@ func TestScopedReplayIsolatesDamagedMembers(t *testing.T) {
 	if err := db.Save(ctx, c); err != nil {
 		t.Fatal(err)
 	}
+	extraRows, err := environment.CurrentMembersFor(ctx, path, "test", []device.Device{a.Device}, []evidence.Dimension{"extra"})
+	if err != nil || len(extraRows) != 1 || len(extraRows[0].ObservationIDs) != 1 || extraRows[0].ObservationIDs[0] != environment.ObservationID(c.ID, a.Receipt.DeviceKey(), 1) {
+		t.Fatalf("scoped proof lost original command position: %v %v", extraRows, err)
+	}
 	if err := db.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, "UPDATE bodies SET body=? WHERE digest=?", []byte("broken"), extra.Digest())
 		return err

@@ -3,6 +3,7 @@ package replay
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/gatework/netops/v2/evidence"
 	"github.com/gatework/netops/v2/operator"
@@ -32,7 +33,11 @@ func readCurrent(ctx context.Context, q query) (currentResult, []string, []strin
 	if q.DeviceKey != "" {
 		keys = []string{q.DeviceKey}
 	}
-	rows, err := environment.CurrentDimensionKeys(ctx, q.path, q.Environment, q.Module, keys, dims)
+	rows, expected, err := environment.CurrentSelection(ctx, q.path, q.Environment, q.Module, keys, dims)
+	if err != nil {
+		return out, nil, nil, err
+	}
+	boundaries, err := environment.ReadBoundaries(ctx, q.changesRoot)
 	if err != nil {
 		return out, nil, nil, err
 	}
@@ -48,11 +53,18 @@ func readCurrent(ctx context.Context, q query) (currentResult, []string, []strin
 	}
 	counts := make(map[string]int)
 	incomplete := false
-	for _, v := range rows {
+	for i := range rows {
+		v := &rows[i]
+		if reason := boundaries.Reason(v.DeviceKey, v.ObservedAt); reason != "" {
+			gaps = append(gaps, reason)
+			// Keep the attempt for auditing but withdraw the current reference.
+			v.CollectionID, v.ObservedSource, v.Fallback = "", "", false
+			v.ObservedAt = time.Time{}
+		}
 		counts[v.DeviceKey]++
-		incomplete = incomplete || v.Fallback || !v.Status.Complete() || v.CollectionID == ""
+		incomplete = incomplete || v.MemberFailure != "" || v.Fallback || !v.Status.Complete() || v.CollectionID == ""
 	}
-	missing := len(rows) == 0
+	missing := len(rows) == 0 || len(counts) < expected
 	for _, count := range counts {
 		if count < len(requested) {
 			missing = true

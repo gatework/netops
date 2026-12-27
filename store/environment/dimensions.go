@@ -76,22 +76,42 @@ func CurrentDimensions(ctx context.Context, path, name, module string, targets [
 // CurrentDimensionKeys filters archived device keys before ranking attempts.
 // Like CurrentDimensions, only nil selects every key or dimension.
 func CurrentDimensionKeys(ctx context.Context, path, name, module string, keys []string, dims []evidence.Dimension) ([]DimensionState, error) {
+	rows, _, err := currentSelection(ctx, path, name, module, keys, dims, false)
+	return rows, err
+}
+
+// CurrentSelection also counts selected members that have never supplied
+// any requested dimension. Both results come from one database generation.
+func CurrentSelection(ctx context.Context, path, name, module string, keys []string, dims []evidence.Dimension) ([]DimensionState, int, error) {
+	return currentSelection(ctx, path, name, module, keys, dims, true)
+}
+
+func currentSelection(ctx context.Context, path, name, module string, keys []string, dims []evidence.Dimension, count bool) ([]DimensionState, int, error) {
+	var total int
 	out := []DimensionState{}
 	if !validName.MatchString(module) || !validName.MatchString(name) {
-		return nil, errors.New("environment: invalid observation scope")
+		return nil, 0, errors.New("environment: invalid observation scope")
 	}
 	if keys != nil && len(keys) == 0 || dims != nil && len(dims) == 0 {
-		return out, ctx.Err()
+		return out, 0, ctx.Err()
 	}
 	selected, err := json.Marshal(keys)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	dimensions, err := json.Marshal(dims)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	err = Read(WithPrivateEnvironment(ctx, name), path, func(db *sql.DB) error {
+		if count {
+			const selectedMembers = `SELECT count(DISTINCT m.device_key)
+ FROM members m JOIN collections c USING(collection_id)
+ WHERE c.module=?1 AND (?2='null' OR m.device_key IN(SELECT value FROM json_each(?2)))`
+			if err := db.QueryRowContext(ctx, selectedMembers, module, string(selected)).Scan(&total); err != nil {
+				return err
+			}
+		}
 		rows, err := db.QueryContext(ctx, currentDimensionsSQL, module, string(selected), string(dimensions))
 		if err != nil {
 			return err
@@ -110,9 +130,9 @@ func CurrentDimensionKeys(ctx context.Context, path, name, module string, keys [
 		return verifyCurrentIdentities(ctx, db, module, out)
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return out, nil
+	return out, total, nil
 }
 
 // Check both clocks. Late publication can make the last attempt different

@@ -66,6 +66,11 @@ func (p ProbeCommands) ProbeCommands(d device.Device, dims []evidence.Dimension)
 // must append the discovered commands to ProbeCommands for this device before
 // returning. Use CollectStage for physical reads so each exchange is bound and
 // budgeted exactly once. Reused observations retain their original proofs.
+//
+// A plan using previously obtained answers can also implement
+// ReusedCommands(d device.Device) (commands map[string]bool, noAttempt bool).
+// Return noAttempt only when the entire plan avoided device access, including
+// any configuration read. This preserves the actual attempt and backoff history.
 type PlannedProbes interface {
 	Probes
 	RunPlan(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error)

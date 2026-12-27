@@ -328,6 +328,34 @@ func (e *execution[C]) saved(receipt SaveReceipt, err error) error {
 	return err
 }
 
+// ObserveStartup records an independent comparison of startup configuration
+// with the observed running fingerprint on an already satisfied device. The
+// caller owns both reads. No command was sent or acknowledged by this attempt.
+// Finalize persists the result, including a negative or unavailable comparison.
+func (a *Attempt[C]) ObserveStartup(ctx context.Context, observed evidence.Digest, verified bool) error {
+	if a == nil || a.state == nil || !observed.Valid() {
+		return ErrProtocol
+	}
+	e := a.state
+	if !e.busy.CompareAndSwap(false, true) {
+		return ErrProtocol
+	}
+	defer e.publish()
+	if !e.started || e.finalized || e.err != nil || e.req.Mode != ModeExecute ||
+		e.rec.Status != StatusSatisfied || e.rec.Sent() || e.rec.SaveReceipt != nil {
+		return ErrProtocol
+	}
+	if err := ctx.Err(); err != nil {
+		return e.fail(StageSave, err)
+	}
+	e.rec.Observed = observed
+	e.rec.SaveReceipt = &SaveReceipt{StartupVerified: verified}
+	if !verified {
+		return e.fail(StageSave, failure.New(failure.CodeUnconfirmed, "apply: startup comparison"))
+	}
+	return nil
+}
+
 // SaveWithReceipt records the device response with the acknowledged or
 // uncertain step. The callback runs only after durable intent and authorization.
 func (a *Attempt[C]) SaveWithReceipt(ctx context.Context, fn func(context.Context) (SaveReceipt, error)) error {

@@ -162,3 +162,78 @@ func PinnedMember(ctx context.Context, path string, ref CollectionRef, key strin
 	}
 	return m, nil
 }
+
+// ListScopedBatches counts only authorized historical members, before applying
+// the page limit. A cursor must refer to a batch visible to the same filter.
+// The query never reads command bodies or joins against today's inventory.
+func ListScopedBatches(ctx context.Context, path string, ref CollectionRef, limit int, allow func(device.Device) bool) ([]BatchSummary, error) {
+	if allow == nil || limit < 1 || limit > 101 {
+		return nil, ErrReplayUnavailable
+	}
+	out := make([]BatchSummary, 0, limit)
+	err := Read(ctx, path, func(db *sql.DB) error {
+		if err := privateScope(ctx, db, ref); err != nil {
+			return err
+		}
+		rows, err := db.QueryContext(ctx, `SELECT c.collection_id, c.started_at, c.finished_at, m.device_key, m.failure, p.device_json
+ FROM collections c JOIN members m USING(collection_id)
+ JOIN private_members p USING(collection_id,device_key)
+ WHERE c.module=? AND (?='' OR (coalesce(nullif(c.finished_at,''),c.started_at),c.collection_id) <=
+ (SELECT coalesce(nullif(finished_at,''),started_at),collection_id FROM collections WHERE collection_id=?))
+ ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,c.collection_id DESC`, ref.Module, ref.ID, ref.ID)
+		if err != nil {
+			return fmt.Errorf("environment: list scoped batches: %w", err)
+		}
+		defer rows.Close()
+		return readScopedBatches(rows, ref.ID, limit, allow, &out)
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func readScopedBatches(rows *sql.Rows, before string, limit int, allow func(device.Device) bool, out *[]BatchSummary) error {
+	cursor := before
+	for rows.Next() {
+		var row BatchSummary
+		var key string
+		var code failure.Code
+		var raw []byte
+		if err := rows.Scan(&row.ID, &row.Started, &row.Finished, &key, &code, &raw); err != nil {
+			return err
+		}
+		if cursor != "" && row.ID != cursor {
+			return ErrReplayUnavailable
+		}
+		if len(*out) == limit && (*out)[len(*out)-1].ID != row.ID {
+			break
+		}
+		var d device.Device
+		if json.Unmarshal(raw, &d) != nil || cache.DeviceKey(d, d.Labels["view"]) != key || code != "" && !code.Valid() {
+			return ErrReplayUnavailable
+		}
+		if !allow(d) {
+			continue
+		}
+		if row.ID == before {
+			cursor = ""
+			continue
+		}
+		if len(*out) == 0 || (*out)[len(*out)-1].ID != row.ID {
+			*out = append(*out, row)
+		}
+		last := &(*out)[len(*out)-1]
+		last.Members++
+		if code != "" {
+			last.Failed++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if cursor != "" {
+		return ErrReplayUnavailable
+	}
+	return nil
+}

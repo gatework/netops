@@ -1,6 +1,7 @@
 package cache
 
 import (
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/v2/evidence"
@@ -66,15 +67,29 @@ func SummarizeCommands(dim evidence.Dimension, commands []CommandReceipt) Dimens
 	return d
 }
 
-// ObservationIdentity evaluates only the selected dimensions. Last-attempt
-// metadata is intentionally excluded, even on the same device and view.
+// ObservationIdentity evaluates only the selected dimensions. A conditional
+// probe skipped by the plan is neutral, but cannot attest identity by itself.
+// Last-attempt metadata is intentionally excluded.
 func ObservationIdentity(dims []DimensionReceipt) IdentityStatus {
-	if len(dims) == 0 {
-		return IdentityUnavailable
-	}
 	status := IdentityMatched
+	selected := false
 	for _, dim := range dims {
+		if dim.Identity == IdentityMismatch || slices.ContainsFunc(dim.Commands, func(cmd CommandReceipt) bool {
+			return cmd.Identity == IdentityMismatch
+		}) {
+			return IdentityMismatch
+		}
+		if len(dim.Commands) == 0 {
+			if dim.Status != evidence.StatusNotRequested {
+				status = IdentityUnavailable
+			}
+			continue
+		}
+		selected = true
 		status = combineIdentity(status, dim.Identity)
+	}
+	if !selected {
+		return IdentityUnavailable
 	}
 	return status
 }

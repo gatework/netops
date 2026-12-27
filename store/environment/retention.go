@@ -200,6 +200,9 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 		if err != nil {
 			return out, nil, err
 		}
+		if err := hashHistoryViews(ctx, q, h, string(payload)); err != nil {
+			return out, nil, err
+		}
 		if err := hashEvaluations(ctx, q, h, string(payload)); err != nil {
 			return out, nil, err
 		}
@@ -245,32 +248,39 @@ func VerifyHistory(ctx context.Context, path, name string) error {
 		if err := checkHistoryReferences(ctx, db); err != nil {
 			return err
 		}
+		if err := verifyHistoryViews(ctx, db); err != nil {
+			return err
+		}
 		if err := verifyProjections(ctx, db, name); err != nil {
 			return err
 		}
-		var last [2]string
-		for {
-			page, err := historyPage(ctx, db, last)
+		return verifyHistoryMembers(ctx, db)
+	})
+}
+
+func verifyHistoryMembers(ctx context.Context, db *sql.DB) error {
+	var last [2]string
+	for {
+		page, err := historyPage(ctx, db, last)
+		if err != nil {
+			return err
+		}
+		for _, ref := range page {
+			m, err := loadMember(ctx, db, ref[0], ref[1])
 			if err != nil {
 				return err
 			}
-			for _, ref := range page {
-				m, err := loadMember(ctx, db, ref[0], ref[1])
-				if err != nil {
-					return err
-				}
-				if err = verifyCoverage(ctx, db, ref, m); err != nil {
-					return err
-				}
-			}
-			if len(page) == 128 {
-				last = page[len(page)-1]
-			}
-			if len(page) < 128 {
-				return nil
+			if err = verifyCoverage(ctx, db, ref, m); err != nil {
+				return err
 			}
 		}
-	})
+		if len(page) == 128 {
+			last = page[len(page)-1]
+		}
+		if len(page) < 128 {
+			return nil
+		}
+	}
 }
 
 // PruneHistory only retires a previously previewed set, after verifying that
@@ -440,6 +450,26 @@ func hashEvaluations(ctx context.Context, q historyReader, h *evidence.Hasher, i
 	query := findings
 	if present {
 		query += outcomes
+	}
+	versions, err := tablePresent(ctx, q, "private_evaluations")
+	if err != nil {
+		return err
+	}
+	if versions {
+		from, err := versionedRows(ctx, q)
+		if err != nil {
+			return err
+		}
+		query += ` UNION ALL SELECT json_array(collection_id,device_key,observation_id,rule,severity,status,subject,policy,observed_at,supporting_at,evaluation_id)
+ FROM ` + from + ` WHERE collection_id IN (SELECT value FROM json_each(?1))`
+	}
+	headers, err := tablePresent(ctx, q, "private_evaluation_headers")
+	if err != nil {
+		return err
+	}
+	if headers {
+		query += ` UNION ALL SELECT json_array(collection_id,evaluation_id,policy)
+ FROM private_evaluation_headers WHERE collection_id IN (SELECT value FROM json_each(?1))`
 	}
 	rows, err := q.QueryContext(ctx, query+" ORDER BY data", ids)
 	if err != nil {

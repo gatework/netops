@@ -80,18 +80,29 @@ func OutcomesFor(ctx context.Context, path string, ref CollectionRef, keys []str
 	if keys != nil && len(keys) == 0 {
 		return nil, ErrReplayUnavailable
 	}
+	return EvaluatedOutcomes(ctx, path, ref, "", keys)
+}
+
+// EvaluatedOutcomes selects a frozen assessment in the supplied private collection.
+func EvaluatedOutcomes(ctx context.Context, path string, ref CollectionRef, id string, keys []string) ([]assess.Observation, error) {
+	if keys != nil && len(keys) == 0 {
+		return nil, ErrReplayUnavailable
+	}
 	var out []assess.Observation
 	err := Read(ctx, path, func(db *sql.DB) error {
 		var ok bool
 		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata,collections WHERE private=1 AND environment=? AND module=? AND collection_id=?)
-   AND EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='private_outcomes')`, ref.Environment, ref.Module, ref.ID).Scan(&ok); err != nil {
+`, ref.Environment, ref.Module, ref.ID).Scan(&ok); err != nil {
 			return fmt.Errorf("environment: assessment source: %w", err)
 		}
 		if !ok {
 			return ErrReplayUnavailable
 		}
-		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at FROM private_outcomes WHERE collection_id=?`
-		args := []any{ref.ID}
+		source, args, err := evaluationSource(ctx, db, ref.ID, id)
+		if err != nil {
+			return err
+		}
+		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at,supporting_at FROM ` + source
 		if keys != nil {
 			raw, err := json.Marshal(keys)
 			if err != nil {
@@ -106,16 +117,9 @@ func OutcomesFor(ctx context.Context, path string, ref CollectionRef, keys []str
 		}
 		defer rows.Close()
 		for rows.Next() {
-			var o assess.Observation
-			var at string
-			if err := rows.Scan(&o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &o.Severity, &o.ObservationID, &at); err != nil {
-				return fmt.Errorf("environment: outcome: %w", err)
-			}
-			if at != "" {
-				o.ObservedAt, err = time.Parse(time.RFC3339Nano, at)
-				if err != nil {
-					return errors.New("environment: invalid observation time")
-				}
+			o, err := readObservation(rows)
+			if err != nil {
+				return err
 			}
 			out = append(out, o)
 		}
@@ -123,7 +127,10 @@ func OutcomesFor(ctx context.Context, path string, ref CollectionRef, keys []str
 			return fmt.Errorf("environment: outcomes: %w", err)
 		}
 		if len(out) == 0 {
-			return ErrReplayUnavailable
+			if err := checkEmptyEvaluation(ctx, db, ref.ID, id, keys); err != nil {
+				return err
+			}
+			out = []assess.Observation{}
 		}
 		return nil
 	})
@@ -131,4 +138,32 @@ func OutcomesFor(ctx context.Context, path string, ref CollectionRef, keys []str
 		return nil, err
 	}
 	return out, nil
+}
+
+func readObservation(rows *sql.Rows) (assess.Observation, error) {
+	var o assess.Observation
+	var at, support string
+	if err := rows.Scan(&o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &o.Severity, &o.ObservationID, &at, &support); err != nil {
+		return o, fmt.Errorf("environment: outcome: %w", err)
+	}
+	err := observationClocks(&o, at, support)
+	return o, err
+}
+
+func observationClocks(o *assess.Observation, at, support string) error {
+	for i, stamp := range []string{at, support} {
+		if stamp == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339Nano, stamp)
+		if err != nil {
+			return errors.New("environment: invalid observation time")
+		}
+		if i == 0 {
+			o.ObservedAt = t
+		} else {
+			o.SupportingAt = t
+		}
+	}
+	return nil
 }
