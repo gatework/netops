@@ -9,6 +9,14 @@ import (
 	"github.com/gatework/netops/v2/operator"
 )
 
+type refreshKey struct{}
+
+// IsRefresh distinguishes explicit, scoped supplemental reads from an
+// operator's normal collection. Permission is checked by the outer registry.
+func IsRefresh(ctx context.Context, module string) bool {
+	return module != "" && ctx.Value(refreshKey{}) == module
+}
+
 type publication struct {
 	Environment  string `json:"environment"`
 	Module       string `json:"module"`
@@ -48,11 +56,18 @@ func refresh(s scope, items []operator.Operation) operator.Operation {
 		if _, ok := props["native-only"]; ok {
 			args["native-only"] = true
 		}
+		ctx = context.WithValue(ctx, refreshKey{}, s.module)
 		ctx, committed := evidence.TrackCollection(ctx, s.module)
 		doc, err := r.Call(ctx, collect.ID, args, operator.Grants{"collect": true})
 		var refs, gaps []string
 		out.CollectionID = committed()
 		if out.CollectionID == "" {
+			switch doc["status"] {
+			case "invalid":
+				return out, nil, nil, operator.ErrArguments
+			case "denied":
+				return out, nil, nil, operator.ErrDenied
+			}
 			if err != nil {
 				return out, nil, nil, err
 			}

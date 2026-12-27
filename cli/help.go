@@ -2,12 +2,14 @@ package cli
 
 import (
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"text/template"
 	"unicode/utf8"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 )
 
 const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name)}}
@@ -74,11 +76,52 @@ var usage = template.Must(template.New("usage").Funcs(template.FuncMap{
 	"rpad":                    func(s string, width int) string { return fmt.Sprintf("%-*s", width, s) },
 }).Parse(usageTemplate))
 
+func machineHelp(cmd *cobra.Command) bool {
+	if flag := cmd.Flag("json"); flag != nil && flag.Value.String() == "true" {
+		return true
+	}
+	flag := cmd.Flag("format")
+	return flag != nil && flag.Changed && flag.Value.String() == "json"
+}
+
+func writeHelp(out io.Writer, cmd *cobra.Command, description string) error {
+	children := []string{}
+	for _, c := range cmd.Commands() {
+		if c.IsAvailableCommand() {
+			children = append(children, c.Name())
+		}
+	}
+	type option struct {
+		Name  string `json:"name"`
+		Type  string `json:"type"`
+		Usage string `json:"usage"`
+	}
+	options := []option{}
+	for _, set := range []*pflag.FlagSet{cmd.LocalFlags(), cmd.InheritedFlags()} {
+		set.VisitAll(func(f *pflag.Flag) {
+			if !f.Hidden && f.Deprecated == "" {
+				options = append(options, option{f.Name, f.Value.Type(), f.Usage})
+			}
+		})
+	}
+	return WriteResult(out, cmd.Root().Name()+".help.v1", map[string]any{
+		"command": cmd.CommandPath(), "usage": cmd.UseLine(), "description": description,
+		"commands": children, "flags": options, "example": cmd.Example,
+	}, nil)
+}
+
 // ShowHelp displays the requested topic and reports an unrecognized command path.
 func ShowHelp(cmd *cobra.Command, args []string) error {
 	target, remaining, err := cmd.Root().Find(args)
 	if err != nil || len(remaining) > 0 {
 		return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
+	}
+	if machineHelp(cmd) {
+		desc := strings.TrimSpace(target.Long)
+		if desc == "" {
+			desc = target.Short
+		}
+		return writeHelp(cmd.OutOrStdout(), target, desc)
 	}
 	return target.Help()
 }

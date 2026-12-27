@@ -74,3 +74,27 @@ func TestCustomHandoffKeepsBoundEnvironmentAndQuotesInput(t *testing.T) {
 		t.Fatalf("unexpected usage %q", usage)
 	}
 }
+
+func TestSelectorRoutePreservesScope(t *testing.T) {
+	t.Parallel()
+	values := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	op := operator.Operation{
+		ID: "fixture.refresh",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{
+			"environment": map[string]any{"type": "string"}, "select": values, "exclude": values, "filter": map[string]any{"type": "string"},
+		}},
+	}
+	route := []string{"suite", "evidence", op.ID}
+	bound := op.WithSelectorRoute(route...)
+	route[0] = "changed"
+	args := map[string]any{"environment": "lab", "select": []any{"id=a", "id=b"}, "exclude": []any{"id=b"}}
+	got, err := bound.CommandLine(args)
+	want := []string{"suite", "evidence", op.ID, "--json", "--environment=lab", "--select=id=a", "--select=id=b", "--exclude=id=b"}
+	if err != nil || !reflect.DeepEqual(got, want) || len(op.Route) != 0 {
+		t.Fatal(got, err)
+	}
+	args["filter"] = "unsupported"
+	if _, err := bound.CommandLine(args); !errors.Is(err, operator.ErrArguments) {
+		t.Fatal("unrepresentable filter must not be discarded", err)
+	}
+}

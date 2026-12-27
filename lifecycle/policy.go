@@ -2,7 +2,9 @@ package lifecycle
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"time"
 
@@ -76,6 +78,15 @@ type Policy struct {
 	Rules          []Rule        `yaml:"rules" json:"rules"`
 }
 
+// Encode serializes a compiled policy without retaining file comments or paths.
+func (p Policy) Encode() ([]byte, error) {
+	body, err := yaml.Marshal(p)
+	if err != nil {
+		return nil, fmt.Errorf("lifecycle: encode: %w", err)
+	}
+	return body, nil
+}
+
 // Decode parses a YAML policy strictly and compiles it.
 func Decode(body []byte) (Policy, error) {
 	var p Policy
@@ -83,6 +94,9 @@ func Decode(body []byte) (Policy, error) {
 	dec.KnownFields(true)
 	if err := dec.Decode(&p); err != nil {
 		return Policy{}, fmt.Errorf("lifecycle: decode: %w", err)
+	}
+	if err := dec.Decode(new(any)); !errors.Is(err, io.EOF) {
+		return Policy{}, fmt.Errorf("lifecycle: expected one YAML document")
 	}
 	return Compile(p)
 }

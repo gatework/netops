@@ -4,6 +4,12 @@
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-26
+
+- 新增 `cli.RunBoundCommandProcess`，启动失败也能返回具体操作与结果版本。`cli.OperationLogger` 将采集及变更日志关联到请求，不改变全局日志设置。
+- 增加 JSON 帮助、设置只读解析器与设备选择器路由。见 [CLI 契约](docs/cli-contract.md)。
+- 批次回放保留身份状态，显式补采保留权限及参数失败。生命周期策略可导出已编译内容，加载时拒绝多份 YAML 文档。
+
 ## [2.1.0] - 2026-12-26
 
 - 配置采集支持 `OpenConfigurationsWithOptions` 与 `RequireIdentity`。保留原构造函数签名。归档保留最近成功记录、失败尝试和来源，拒绝身份错配的采集。

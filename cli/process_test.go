@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -146,8 +147,48 @@ func TestStartupFailureMatchesRequestedCommand(t *testing.T) {
 		change := &cobra.Command{Use: "change"}
 		change.Flags().String("apply", "", "")
 		root.AddCommand(settings, change)
-		if got := startupSchema(root, tc.args); got != tc.schema {
+		if got := startupSchema(root, tc.args, nil); got != tc.schema {
 			t.Fatalf("%v: %s", tc.args, got)
+		}
+	}
+}
+
+func TestStartupFailureBindsResultWithoutExecuting(t *testing.T) {
+	t.Parallel()
+	root := &cobra.Command{Use: "fixture"}
+	find := &cobra.Command{Use: "find"}
+	find.Flags().Bool("live", false, "")
+	root.AddCommand(find)
+	bind := func(cmd *cobra.Command) {
+		if cmd == find && cmd.Flags().Changed("live") {
+			SetResultSchema(cmd, "fixture.find.live.v2")
+		}
+	}
+	if got := startupSchema(root, []string{"find", "--live"}, bind); got != "fixture.find.live.v2" {
+		t.Fatal(got)
+	}
+}
+
+func TestOperationLoggerUsesRequestScope(t *testing.T) {
+	t.Parallel()
+	if OperationLogger(t.Context()).Enabled(t.Context(), slog.LevelError) {
+		t.Fatal("logging enabled without process configuration")
+	}
+	var out bytes.Buffer
+	var id string
+	code := runLogged(t.Context(), &out, "info", func(ctx context.Context) int {
+		id = term.RequestID(ctx)
+		OperationLogger(ctx).InfoContext(ctx, "collected")
+		return term.ExitOK
+	})
+	if code != term.ExitOK || id == "" {
+		t.Fatal("missing request identity")
+	}
+	dec := json.NewDecoder(&out)
+	for _, msg := range []string{"collected", "operation"} {
+		var row map[string]any
+		if err := dec.Decode(&row); err != nil || row["msg"] != msg || row["request_id"] != id {
+			t.Fatal(msg, row, err)
 		}
 	}
 }

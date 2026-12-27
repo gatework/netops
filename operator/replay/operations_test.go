@@ -100,6 +100,9 @@ func TestExplicitRefresh(t *testing.T) {
 	var cancel context.CancelFunc
 	collect := operator.Operation{ID: "unit.collect", Effect: "collect", InputSchema: object{"type": "object", "additionalProperties": false, "properties": object{"select": object{}, "exclude": object{}, "max-age": object{}, "native-only": object{}}}, OutputSchema: operator.ResultSchema(), Invoke: func(ctx context.Context, input object) (object, error) {
 		calls++
+		if !IsRefresh(ctx, "unit") || IsRefresh(ctx, "other") {
+			t.Fatal("refresh context lost")
+		}
 		if input["native-only"] != true || input["max-age"] != "0s" || !slices.Equal(input["select"].([]string), []string{"site=lab"}) || !slices.Equal(input["exclude"].([]string), []string{"id=one"}) {
 			t.Fatalf("collector arguments %v", input)
 		}

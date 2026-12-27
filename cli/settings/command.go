@@ -62,6 +62,12 @@ func Command(env bootstrap.Env, validate func([]byte) error) *cobra.Command {
 // DocumentCommand constructs settings commands whose validator also resolves local
 // references relative to the selected document. Validation must be read-only.
 func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) *cobra.Command {
+	return ResolvedCommand(env, validate, nil)
+}
+
+// ResolvedCommand lets a module use its runtime resolver for show and validate.
+// The resolver must be read-only. Import always validates the source document.
+func ResolvedCommand(env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error, resolve func(*cobra.Command, bootstrap.SettingsFile) (Locations, error)) *cobra.Command {
 	group := &cobra.Command{Use: "settings", Short: "查看、校验和导入工具设置"}
 	// Management commands can repair an invalid active configuration.
 	group.PersistentPreRunE = func(*cobra.Command, []string) error { return nil }
@@ -69,24 +75,34 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 	show := &cobra.Command{Use: "show", Short: "显示当前设置的路径与来源", Args: cobra.NoArgs}
 	group.PersistentFlags().BoolVar(&jsonOutput, "json", false, "输出 JSON")
 	check := &cobra.Command{Use: "validate [FILE]", Short: "校验设置文件", Args: cobra.MaximumNArgs(1)}
+	var syntaxOnly bool
+	if resolve != nil {
+		check.Flags().BoolVar(&syntaxOnly, "syntax-only", false, "仅校验设置文件，不解析环境和运行时覆盖项")
+	}
 	imp := &cobra.Command{Use: "import FILE", Short: "将源设置文件链接为用户默认设置", Args: cobra.ExactArgs(1)}
 	imp.Flags().BoolVar(&dryRun, "dry-run", false, "仅校验并显示目标路径")
 	imp.Flags().BoolVar(&replace, "replace", false, "替换现有默认设置")
 	run := func(cmd *cobra.Command, args []string) error {
-		doc, err := readSettings(cmd, args, env, validate)
+		doc, locations, err := loadDocument(cmd, args, env, validate, resolve, cmd == imp || syntaxOnly)
 		if err != nil {
 			return err
 		}
 		out := cmd.OutOrStdout()
-		write := func(result any) error {
-			return cli.WriteCommandResult(cmd, result, nil)
-		}
 		switch cmd {
 		case show:
-			return showSettings(cmd, env, doc, jsonOutput)
+			if resolve == nil {
+				locations, err = describeSettings(cmd, env, doc)
+				if err != nil {
+					return err
+				}
+			}
+			if jsonOutput {
+				return cli.WriteCommandResult(cmd, locations, nil)
+			}
+			return locations.WriteText(out)
 		case check:
 			if jsonOutput {
-				return write(map[string]any{"valid": true, "path": doc.Path})
+				return cli.WriteCommandResult(cmd, map[string]any{"valid": true, "path": doc.Path}, nil)
 			}
 			_, err = fmt.Fprintln(out, "设置有效", doc.Path)
 		case imp:
@@ -95,7 +111,7 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 				return err
 			}
 			if jsonOutput {
-				return write(map[string]any{"path": doc.Path, "destination": dest, "dry_run": dryRun})
+				return cli.WriteCommandResult(cmd, map[string]any{"path": doc.Path, "destination": dest, "dry_run": dryRun}, nil)
 			}
 			_, err = fmt.Fprintln(out, dest)
 		}
@@ -115,19 +131,33 @@ func DocumentCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 	return group
 }
 
-func showSettings(cmd *cobra.Command, env bootstrap.Env, doc bootstrap.SettingsFile, jsonOutput bool) error {
+func describeSettings(cmd *cobra.Command, env bootstrap.Env, doc bootstrap.SettingsFile) (Locations, error) {
 	var explicit string
 	if cmd.Flags().Changed("environment") {
 		explicit, _ = cmd.Flags().GetString("environment")
 	}
-	locations, err := Describe(cmd.Context(), env, doc, explicit)
-	if err != nil {
-		return err
+	return Describe(cmd.Context(), env, doc, explicit)
+}
+
+// loadDocument validates a source file or resolves the active settings once.
+// Even in the absence of a settings file the environment needs validation.
+func loadDocument(cmd *cobra.Command, args []string, env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error, resolve func(*cobra.Command, bootstrap.SettingsFile) (Locations, error), sourceOnly bool) (bootstrap.SettingsFile, Locations, error) {
+	var loc Locations
+	if sourceOnly {
+		resolve = nil
 	}
-	if jsonOutput {
-		return cli.WriteCommandResult(cmd, locations, nil)
+	if resolve != nil {
+		validate = func(_ context.Context, doc bootstrap.SettingsFile) error {
+			var err error
+			loc, err = resolve(cmd, doc)
+			return err
+		}
 	}
-	return locations.WriteText(cmd.OutOrStdout())
+	doc, err := readSettings(cmd, args, env, validate)
+	if err == nil && resolve != nil && doc.Path == "" {
+		loc, err = resolve(cmd, doc)
+	}
+	return doc, loc, err
 }
 
 func readSettings(cmd *cobra.Command, args []string, env bootstrap.Env, validate func(context.Context, bootstrap.SettingsFile) error) (bootstrap.SettingsFile, error) {
