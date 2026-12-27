@@ -191,7 +191,19 @@ func publicCopy(ctx context.Context, src *sql.DB, tmp string) (err error) {
 	defer func() { err = errors.Join(err, dest.Close()) }()
 	return dest.Write(ctx, func(to *sql.Tx) error {
 		for _, table := range []string{"devices", "collections", "members", "coverage", "observations", "locations", "findings", "plans", "attempts"} {
-			if e := copyRows(ctx, from, to, "SELECT * FROM v1_"+table, table); e != nil {
+			projection := "SELECT * FROM v1_" + table
+			if table == "locations" {
+				var scoped bool
+				if e := from.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v2_locations')`).Scan(&scoped); e != nil {
+					return fmt.Errorf("environment: inspect location scope: %w", e)
+				}
+				if scoped {
+					// Row IDs are private to the database. Only publish the explicit view columns.
+					table = "scoped_locations"
+					projection = "SELECT NULL,collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni FROM v2_locations"
+				}
+			}
+			if e := copyRows(ctx, from, to, projection, table); e != nil {
 				return e
 			}
 		}

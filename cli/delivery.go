@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"encoding/json"
 	"io"
 
 	"github.com/gatework/netops/v2/term"
@@ -47,7 +48,8 @@ func (d *Delivery) Finish(code *int) {
 			*code = term.ExitUndecided
 		}
 		if d.diag != nil {
-			_ = term.Printf(d.diag, "internal_error\n")
+			operation, id := d.Output.Correlation()
+			_ = json.NewEncoder(d.diag).Encode(map[string]string{"code": "internal_error", "operation": operation, "request_id": id})
 		}
 	}
 	// Earlier text failures are visible to the renderer. Deferred JSON

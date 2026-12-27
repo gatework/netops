@@ -39,6 +39,11 @@ type Member struct {
 type Location struct {
 	DeviceKey, ObservationID, Subject, Kind, Location string
 	ObservedAt                                        time.Time
+
+	// Missing scope stays unknown on replay. Legacy zero values never imply a default VRF.
+	Region string `json:",omitempty"`
+	VRF    string `json:",omitempty"`
+	VNI    uint32 `json:",omitempty"`
 }
 
 // Finding records an assessment with its applicability or coverage status.
@@ -273,7 +278,13 @@ func saveOutput(ctx context.Context, tx *sql.Tx, run, key string, pos int, o cap
 
 func saveFacts(ctx context.Context, tx *sql.Tx, c Collection) error {
 	for _, r := range c.Locations {
-		if err := exec(ctx, tx, "INSERT INTO locations VALUES(?,?,nullif(?,''),?,?,?,?)", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt)); err != nil {
+		if r.Region == "" && r.VRF == "" && r.VNI == 0 {
+			if err := exec(ctx, tx, "INSERT INTO locations VALUES(?,?,nullif(?,''),?,?,?,?)", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := exec(ctx, tx, "INSERT INTO scoped_locations VALUES(NULL,?,?,nullif(?,''),?,?,?,?,nullif(?,''),nullif(?,''),nullif(?,0))", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt), r.Region, r.VRF, r.VNI); err != nil {
 			return err
 		}
 	}

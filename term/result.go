@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 )
 
 // OutcomeStatus maps a CLI exit code to the status of its completed operation.
@@ -58,6 +59,7 @@ type CommandOutput struct {
 	dst      io.Writer
 	pending  *Document
 	request  string
+	command  string
 	reported string
 	final    string
 	lost     bool
@@ -122,6 +124,31 @@ func (o *CommandOutput) WriteOutcome(doc map[string]any) error {
 
 // MarkSent preserves an uncertain exit when a completed reply cannot be delivered.
 func (o *CommandOutput) MarkSent() { o.sent = true }
+
+// BindCommand records only the trusted command name and output mode before
+// application code executes. It does not publish or buffer any result.
+func (o *CommandOutput) BindCommand(schema string, machine bool) {
+	o.command = schema
+	if machine {
+		o.schema = schema
+	}
+}
+
+// Correlation identifies the operation without exposing any arguments or
+// pending data. It is safe to report after an aborted execution.
+func (o *CommandOutput) Correlation() (operation, requestID string) {
+	operation = o.command
+	if operation == "" {
+		operation = o.schema
+	}
+	if i := strings.LastIndex(operation, ".v"); i > 0 {
+		operation = operation[:i]
+	}
+	if operation == "" {
+		operation = "cli"
+	}
+	return operation, o.request
+}
 
 // Abort discards an unfinished document, including any untrusted provider data.
 func (o *CommandOutput) Abort() {

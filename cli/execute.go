@@ -46,14 +46,25 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 		}
 		helpErr = usage.Execute(out, cmd)
 	})
-	cmd, err := root.ExecuteContextC(ctx)
-	if cmd != nil {
+	// A panic prevents Cobra from returning its selected command. The
+	// argument hook has already bound the safe operation name in that case.
+	var cmd *cobra.Command
+	defer func() {
+		if cmd == nil {
+			if output != nil {
+				id, _ := output.Correlation()
+				recordCommand(ctx, id, output)
+			}
+			return
+		}
 		id := resultSchema(cmd)
 		if i := strings.LastIndex(id, ".v"); i > 0 {
 			id = id[:i]
 		}
 		recordCommand(ctx, id, output)
-	}
+	}()
+	var err error
+	cmd, err = root.ExecuteContextC(ctx)
 	if writeErr := out.Err(); writeErr != nil {
 		return cmd, fmt.Errorf("写入标准输出失败: %w", writeErr)
 	}

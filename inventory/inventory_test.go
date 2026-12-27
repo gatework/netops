@@ -100,3 +100,21 @@ func TestReadFileRequiresUniqueIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestExecutionOwnerDefaultsCannotOverrideADevice(t *testing.T) {
+	t.Parallel()
+	const defaults = "defaults: {execution_owner: motor}\n"
+	for _, owner := range []string{"", "motor", "cli"} {
+		b := defaults + "devices: [{mgmt: 192.0.2.1, execution_owner: " + owner + "}]"
+		ds, err := inventory.DecodeFile([]byte(b))
+		if owner == "cli" {
+			if !errors.Is(err, inventory.ErrInvalid) || len(ds) != 0 {
+				t.Fatalf("accepted conflicting owner: %v %v", ds, err)
+			}
+			continue
+		}
+		if err != nil || len(ds) != 1 || ds[0].ExecutionOwner != "motor" {
+			t.Fatalf("lost owner: %v %v", ds, err)
+		}
+	}
+}

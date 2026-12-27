@@ -217,3 +217,18 @@ func TestCancelInStartedPreventsTask(t *testing.T) {
 		t.Fatal(rep, err)
 	}
 }
+
+func TestWorkerPanicCannotTriggerRetry(t *testing.T) {
+	t.Parallel()
+	rep, err := batch.Run(t.Context(), fleet(1), batch.Options[int]{
+		Retry: &batch.Retry{Attempts: 2, Backoff: time.Millisecond, Retryable: func([]failure.Code) bool { return true }},
+		Task:  func(context.Context, device.Device) (int, error) { panic("confidential") },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := rep.Results[0]
+	if r.State != batch.StateFailed || r.Attempts != 1 || len(r.Codes) != 1 || r.Codes[0] != failure.CodeInternal || r.Err == nil || r.Err.Error() == "confidential" {
+		t.Fatalf("unexpected failure %+v", r)
+	}
+}

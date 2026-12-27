@@ -6,6 +6,8 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/gatework/netops/v2/term"
 )
 
 // ErrUsage identifies an invalid command or incompatible output options.
@@ -56,6 +58,13 @@ func configureCommand(cmd *cobra.Command, run *Invocation) {
 			cmd.Annotations = make(map[string]string)
 		}
 		cmd.Annotations[parsedFlags] = "true"
+		// Capture the operation before argument validation and pre-run hooks.
+		// ConfigureFailure runs only on normal return from Cobra.
+		if w, ok := cmd.OutOrStdout().(*OutputWriter); ok {
+			if o, ok := w.out.(*term.CommandOutput); ok {
+				o.BindCommand(resultSchema(cmd), MachineOutput(cmd, nil))
+			}
+		}
 		if validate != nil {
 			if err := validate(cmd, args); err != nil {
 				if errors.Is(err, ErrUsage) {

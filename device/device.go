@@ -29,6 +29,8 @@ type Device struct {
 	// Role and Site group devices for selection, baselines and rollout.
 	Role string `json:"role,omitempty" yaml:"role"`
 	Site string `json:"site,omitempty" yaml:"site"`
+	// ExecutionOwner binds write authority separately from descriptive labels.
+	ExecutionOwner string `json:"execution_owner,omitempty" yaml:"execution_owner,omitempty"`
 	// Labels are free operator attributes. Keys follow label syntax.
 	Labels map[string]string `json:"labels,omitempty" yaml:"labels"`
 }

@@ -34,6 +34,21 @@ go test -race -shuffle=on ./operator/... ./cache ./evidence ./store/environment
 ./scripts/check-consumers.sh isolated
 ```
 
+## 设备变更执行方
+
+从 v2.2 升级到 v2.3 时，使用字段名构造 `bootstrap.Environment`、`device.Device`
+和 `environment.Location`。新增字段会影响按位置传值的结构体字面量。
+
+环境配置和清单中的 `execution_owner` 仅接受 `cli` 或 `motor` 作为有效执行方。
+`bootstrap.Environment.OwnerFor(d.ExecutionOwner)` 返回两者一致的声明或唯一显式声明。
+均缺省、未知值和冲突声明都会返回空字符串，调用方必须拒绝写入。
+同一环境中由不同系统管理的设备应省略环境级默认值，逐设备声明。
+清单 `defaults` 与设备条目的声明发生冲突时，清单解码会报错。
+
+读取、分析和离线预览不产生执行授权。设备变更消费者需在评审时固定环境、
+清单版本、证据及所有参与设备的执行方，执行前重新核对。托管调用不能以
+`cli` 身份下发。该字段表示执行责任归属，现有授权、独立复核和设备租约仍须生效。
+
 ## 采集、诊断及命令交付契约
 
 - 调用方冻结必选命令。会话只返回该次请求内的输出。`ops.Collect` 和 `ops.RunProbes` 复制命令切片、验证设备与逻辑视图，超范围结果返回 `protocol`，不会进入保存钩子。`ops.OptionalProbes` 由探针定义，必选成功后单独调用和验收，允许可选维度被拒绝。多次响应按同一命令的最后一次判定，引用仍用捕获中的原始序号。
@@ -42,7 +57,8 @@ go test -race -shuffle=on ./operator/... ./cache ./evidence ./store/environment
 - 跨模块私有查询在入口绑定 `environment.WithPrivateEnvironment`。在执行每次 `Read` 的查询前，用同一只读视图检查环境与私有标记。不要用不识别环境的 `ReadSQLite` 读取跨域私有视图。失去身份或跨代读取时丢弃本次结论。
 - 库函数向上返回带原因的错误。复合错误用 `errors.Join` 保留各分支，由 `failure.Classify` 给出公共类别，无效枚举归入 `internal`。不要把原始回显、路径、目标、身份、命令参数或错误文本放进可公开的结构化事件。
 - 前台 CLI 用 `cli.RunProcess` 统一信号和日志。在单次执行内使用 `cli.NewDelivery`，将 `Output` 交给命令，`defer delivery.Finish(&exitCode)` 包住包括 JSON 尾部在内的最后一次写入。已发送变更时用 `Sent` 标记本地执行 ID。读取输出丢失返回 1，已下发而回执丢失返回 4，先查执行记录。执行 ID 须由本地生成。
-- `bootstrap.OperationLogger` 只在进程边界构造。个人 CLI 和 stdio 默认静默，`GATEWORK_LOG_LEVEL` 接受 `off`、`debug`、`info`、`warn` 和 `error`。操作日志和业务输出分流。只有 HTTP 托管调用写持久授权审计。
+- `bootstrap.OperationLogger` 只在进程边界构造。子命令通过 `cli.OperationLogger(ctx)` 复用带 `request_id` 的日志器。个人 CLI 和 stdio 默认静默，`GATEWORK_LOG_LEVEL` 接受 `off`、`debug`、`info`、`warn` 和 `error`。操作日志和业务输出分流。只有 HTTP 托管调用写持久授权审计。
+- 命令边界捕获 panic 时会丢弃尚未交付的结果。机器模式输出 `internal_error`，错误流只保留错误码、操作名和请求 ID。若结果自定义编码器发生 panic，则在写出前转换为 `invalid_result`。可能已经下发的操作保持退出码 4。
 
 ## 只读重建接口
 

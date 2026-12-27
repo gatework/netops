@@ -58,6 +58,35 @@ and do not authenticate a database controlled by another writer. A v1
 database must be replaced by a fresh collection under the v2 data root.
 There is no automatic migration or legacy read fallback.
 
+## Reading a subset of the current cache
+
+Call `environment.CurrentMembersFor` with the module, selected inventory,
+and requested dimensions. When one receipt groups several dimensions, pass
+the exact required command names as well. These names determine which
+bodies are read. An empty target list covers every identity in the module.
+Use `environment.WithPrivateEnvironment` to bind the database to the
+expected environment name before querying it.
+
+The query limits the history to the requested devices before ranking runs.
+It chooses the latest acquisition for each device, including failed attempts,
+then checks the complete receipt and loads only the selected bodies. This
+keeps a partial acquisition from silently borrowing older evidence. Inspect
+`MemberRead.Err` before using each member. A corrupt member returns its key
+and collection ID with no evidence. A change of database generation aborts
+the whole read. `CurrentMembers` retains its strict all-members contract.
+
+The `v2_locations` view extends `v1_locations` with optional `region`,
+`vrf` and `vni`. SQL NULL means unknown scope. Opening a private v2 store for
+writing installs a separate table for scoped claims and both public views in
+one transaction. Earlier v2 writers can still insert the original seven
+columns into `locations`. Both views include old and new rows. Each scoped
+row has its own private primary key, even for otherwise identical claims
+from different VRFs. Deleting its observation or member removes the claim.
+
+Public exports omit internal row IDs and raw command bodies. Exporting an
+older v2 archive leaves it untouched and represents its missing scopes as
+NULL. Exporting with a pre-2.3 tool preserves the original view only.
+
 ## Displaying configuration changes
 
 Keep the source document, normalized lines and both digests private. A

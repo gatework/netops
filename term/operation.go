@@ -123,7 +123,7 @@ func WriteOutcome(w io.Writer, doc map[string]any) error {
 	if typed, ok := w.(OutcomeWriter); ok {
 		return typed.WriteOutcome(doc)
 	}
-	body, err := json.Marshal(doc)
+	body, err := marshalOutcome(doc)
 	if err != nil {
 		return errors.Join(ErrResultEncoding, err)
 	}
@@ -131,4 +131,16 @@ func WriteOutcome(w io.Writer, doc map[string]any) error {
 		return ErrResultLimit
 	}
 	return writeBytes(w, append(body, '\n'))
+}
+
+// User-supplied result types can panic in MarshalJSON. Recovery is limited
+// to encoding, before any byte reaches the writer. A writer failure must
+// never lead to a second document on a partially written stream.
+func marshalOutcome(doc map[string]any) (body []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			body, err = nil, ErrResultEncoding
+		}
+	}()
+	return json.Marshal(doc)
 }
