@@ -154,3 +154,39 @@ func TestExecutePreservesFinalResultStatus(t *testing.T) {
 		t.Fatalf("status %q, decode %v", doc.Status, err)
 	}
 }
+
+func TestVersionAndActionContracts(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args       []string
+		op, status string
+	}{
+		{[]string{"--version", "--json"}, "app.version", "ok"},
+		{[]string{"--format", "json", "--version"}, "app.version", "ok"},
+		{[]string{"change", "--plan", "--invalid", "--json"}, "app.change.plan", "invalid"},
+		{[]string{"change", "--plan", "--verify", "abc", "--json"}, "app.change", "invalid"},
+	} {
+		root := &cobra.Command{Use: "app", Version: "1.2.3", SilenceErrors: true, SilenceUsage: true}
+		change := &cobra.Command{Use: "change", RunE: func(*cobra.Command, []string) error { return cli.ErrUsage }}
+		change.Flags().Bool("plan", false, "")
+		change.Flags().String("verify", "", "")
+		change.MarkFlagsMutuallyExclusive("plan", "verify")
+		root.AddCommand(change)
+		cli.Configure(root)
+		var buf bytes.Buffer
+		w := term.NewCommandOutput(&buf)
+		root.SetOut(w)
+		root.SetArgs(tc.args)
+		cmd, err := cli.Execute(t.Context(), root)
+		cli.ConfigureFailure(w, cmd, tc.args, err)
+		rc := cli.ExitCode(err)
+		w.Finish(&rc)
+		var doc struct {
+			Operation, Status string
+			Result            struct{ Version string }
+		}
+		if json.Unmarshal(buf.Bytes(), &doc) != nil || doc.Operation != tc.op || doc.Status != tc.status || rc != term.ExitStatus(tc.status) || rc == 0 && doc.Result.Version != "1.2.3" {
+			t.Fatalf("%v: %d %s", tc.args, rc, buf.String())
+		}
+	}
+}

@@ -53,6 +53,8 @@ const (
 // Record describes one selected row, including selections with no usable file.
 type Record struct {
 	Entry
+	SessionIdentity cache.IdentityStatus `json:"identity,omitempty"`
+	CollectionID    string               `json:"collection_id,omitempty"`
 	// identityVerified binds the planned identity to the successful receipt.
 	identityVerified bool
 

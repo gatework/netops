@@ -88,15 +88,25 @@ func backupMember(ctx context.Context, check *backup.Verification, row backup.Re
 		if r.Status != backup.StatusAvailable || r.Digest == "" || r.TimeBasis != "observation" {
 			return Member{}, fmt.Errorf("environment: backup receipt lacks verified observation for %s", d.ID)
 		}
-		o := capture.Output{Command: "running-config", Raw: text, RecordedAt: r.CapturedAt}
+		o := capture.Output{Command: "running-config", Raw: text, RecordedAt: r.CapturedAt, Identity: r.SessionIdentity, CollectionID: r.CollectionID}
 		if string(o.Digest()) != r.Digest {
 			return Member{}, errors.New("environment: configuration receipt digest mismatch")
 		}
 		m.Capture = capture.Capture{Host: d.Mgmt, Outputs: []capture.Output{o}}
 		m.Receipt.Source, m.Receipt.Stored, m.Receipt.Failure = cmp.Or(r.Source, cache.SourceCollected), true, failure.CodeUnset
-		m.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: m.Receipt.Source, ObservedAt: r.CapturedAt, Commands: []cache.CommandReceipt{{Command: o.Command, Source: m.Receipt.Source, ObservedAt: r.CapturedAt, Digest: o.Digest()}}}}
-	} else if code := failure.Code(row.Reason); code.Valid() {
-		m.Receipt.Failure = code
+		cmd := cache.CommandReceipt{Command: o.Command, Source: m.Receipt.Source, ObservedAt: r.CapturedAt, Digest: o.Digest(), Identity: o.Identity, CollectionID: o.CollectionID}
+		m.Receipt.Identity = o.Identity
+		m.Receipt.Dimensions = []cache.DimensionReceipt{{Dimension: "configuration", Status: evidence.StatusComplete, Source: cmd.Source, ObservedAt: cmd.ObservedAt, Identity: cmd.Identity, Commands: []cache.CommandReceipt{cmd}}}
+	} else {
+		if code := failure.Code(row.Reason); code.Valid() {
+			m.Receipt.Failure = code
+		}
+		if row.SessionIdentity == cache.IdentityMismatch {
+			m.Receipt.Failure = failure.CodeDrifted
+		}
+		cmd := cache.CommandReceipt{Command: "running-config", Source: cache.SourceUnavailable, Failure: m.Receipt.Failure, Identity: row.SessionIdentity, CollectionID: row.CollectionID}
+		dim := cache.SummarizeCommands("configuration", []cache.CommandReceipt{cmd})
+		m.Receipt.Identity, m.Receipt.Dimensions = dim.Identity, []cache.DimensionReceipt{dim}
 	}
 	return m, nil
 }

@@ -47,5 +47,23 @@ func resultSchema(cmd *cobra.Command) string {
 	if schema := cmd.Annotations["gatework.dev/result-schema"]; schema != "" {
 		return schema
 	}
-	return strings.ReplaceAll(cmd.CommandPath(), " ", ".") + ".v1"
+	path := strings.ReplaceAll(cmd.CommandPath(), " ", ".")
+	if cmd.Name() == "change" {
+		// Preserve the selected action even if a later flag failed to parse.
+		var action string
+		for _, name := range []string{"plan", "show", "apply", "verify"} {
+			f := cmd.Flags().Lookup(name)
+			if f == nil || !f.Changed || f.Value.String() == "" || (f.Value.Type() == "bool" && f.Value.String() == "false") {
+				continue
+			}
+			if action != "" {
+				return path + ".v1"
+			}
+			action = name
+		}
+		if action != "" {
+			path += "." + action
+		}
+	}
+	return path + ".v1"
 }

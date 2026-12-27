@@ -49,6 +49,9 @@ func (t Target) Recorder(env map[string]string) (func(string) (*Session, error),
 		return nil, err
 	}
 	cfg, err := parseSettings(env)
+	if cfg.required && !enabled {
+		return nil, ErrConfig
+	}
 	if err != nil || !enabled {
 		return nil, err
 	}

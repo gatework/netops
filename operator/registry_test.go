@@ -228,3 +228,27 @@ func TestSchemaReuseRetainsDistinctConstraints(t *testing.T) {
 		t.Fatal("accepted an unresolved schema at startup")
 	}
 }
+
+func TestOperationResultVersionBinding(t *testing.T) {
+	t.Parallel()
+	doc := map[string]any{"schema": "gatework.operation.v2", "request_id": "r", "status": "ok", "result": nil, "issues": []any{}, "evidence": []any{}, "next_actions": []any{}}
+	op := operator.Operation{ID: "tool.query", Effect: "read", Invoke: func(context.Context, map[string]any) (map[string]any, error) { return doc, nil }, InputSchema: map[string]any{"type": "object", "additionalProperties": false}, OutputSchema: operator.ResultSchema()}.WithResultVersions(1, 2)
+	registry, err := operator.NewRegistry([]operator.Operation{op})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		id      string
+		version int
+		ok      bool
+	}{{"tool.query", 1, true}, {"tool.query", 2, true}, {"other.query", 1, false}, {"tool.query", 3, false}} {
+		doc["operation"] = tc.id
+		doc["result_version"] = tc.version
+		if _, err := registry.Call(t.Context(), op.ID, nil, nil); (err == nil) != tc.ok {
+			t.Errorf("provider result %s v%d: %v", tc.id, tc.version, err)
+		}
+		if err := registry.ValidateResult(op.ID, doc); (err == nil) != tc.ok {
+			t.Errorf("%s v%d: %v", tc.id, tc.version, err)
+		}
+	}
+}

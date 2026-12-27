@@ -28,15 +28,17 @@ type Selection struct {
 // FileReceipt is the final outcome of an attempt to acquire one configuration.
 type FileReceipt struct {
 	Selection
-	Status    string          `json:"status"`
-	TimeBasis string          `json:"time_basis,omitempty"`
-	Format    string          `json:"format,omitempty"`
-	Path      string          `json:"path,omitempty"`
-	Bytes     int             `json:"bytes"`
-	Digest    evidence.Digest `json:"sha256,omitempty"`
-	Finished  time.Time       `json:"finished_at,omitzero"`
-	Source    cache.Source    `json:"source,omitempty"`
-	Code      string          `json:"error_code,omitempty"`
+	SessionIdentity cache.IdentityStatus `json:"identity,omitempty"`
+	CollectionID    string               `json:"collection_id,omitempty"`
+	Status          string               `json:"status"`
+	TimeBasis       string               `json:"time_basis,omitempty"`
+	Format          string               `json:"format,omitempty"`
+	Path            string               `json:"path,omitempty"`
+	Bytes           int                  `json:"bytes"`
+	Digest          evidence.Digest      `json:"sha256,omitempty"`
+	Finished        time.Time            `json:"finished_at,omitzero"`
+	Source          cache.Source         `json:"source,omitempty"`
+	Code            string               `json:"error_code,omitempty"`
 	// Durable reports whether Save synchronized both the file and its directory entry.
 	Durable bool `json:"-"`
 }
@@ -67,9 +69,9 @@ func Begin(ctx context.Context, s *store.Store, ds []device.Device) error {
 	if err := writeSummary(ctx, s, []FileReceipt{}, false); err != nil {
 		return err
 	}
-	_, err := s.WriteJSON(ctx, "plan.json", struct {
+	_, err := s.WriteJSONLimit(ctx, "plan.json", struct {
 		Selected []Selection `json:"selected"`
-	}{rows})
+	}{rows}, manifestLimit)
 	return err
 }
 
@@ -79,17 +81,20 @@ func Finish(ctx context.Context, s *store.Store, rows []FileReceipt) error {
 }
 
 func writeSummary(ctx context.Context, s *store.Store, rows []FileReceipt, final bool) error {
-	_, err := s.WriteJSON(ctx, "summary.json", struct {
+	_, err := s.WriteJSONLimit(ctx, "summary.json", struct {
 		Version int           `json:"schema_version"`
 		Mode    string        `json:"mode"`
 		Devices []FileReceipt `json:"devices"`
 		Final   bool          `json:"final"`
-	}{2, "backup", rows, final})
+	}{2, "backup", rows, final}, manifestLimit)
 	return err
 }
 
 // Save records the original observation time, including when reusing a verified backup.
 func Save(ctx context.Context, s *store.Store, d device.Device, body []byte, at time.Time, source cache.Source) (FileReceipt, error) {
+	if len(body) > configLimit {
+		return FileReceipt{}, store.ErrUnsafe
+	}
 	row := FileReceipt{Selection: Target(d), Format: "text", Status: "backed_up", Finished: at.UTC(), Source: source, Bytes: len(body), Digest: evidence.DigestOf(body)}
 	row.Path = row.File
 	written, err := s.Write(ctx, row.File, body)
@@ -99,18 +104,37 @@ func Save(ctx context.Context, s *store.Store, d device.Device, body []byte, at 
 
 // Reuse returns verified, matching evidence inside the explicitly allowed window.
 func (d *Directory) Reuse(ctx context.Context, target device.Device, now time.Time, maxAge time.Duration) (string, time.Time, bool, error) {
-	if d == nil || maxAge <= 0 {
-		return "", time.Time{}, false, nil
-	}
-	i, ok := d.byHost[target.Mgmt.Unmap()]
+	r, ok := d.reusable(target, now, maxAge)
 	if !ok {
 		return "", time.Time{}, false, nil
 	}
-	r := d.records[i]
-	if !r.identityVerified || !r.matchesTarget(target) || r.TimeBasis != timeObservation || r.Digest == "" || r.CapturedAt.IsZero() || r.CapturedAt.After(now) || now.Sub(r.CapturedAt) > maxAge {
-		return "", time.Time{}, false, nil
+	return d.Read(ctx, r.Host, configLimit)
+}
+
+// ReuseVerified also requires a successful session identity witness. The
+// returned record carries the original physical collection and timestamp.
+func (d *Directory) ReuseVerified(ctx context.Context, target device.Device, now time.Time, maxAge time.Duration) (string, Record, bool, error) {
+	r, ok := d.reusable(target, now, maxAge)
+	if !ok || r.SessionIdentity != cache.IdentityMatched || r.CollectionID == "" || (r.Source != cache.SourceCollected && r.Source != cache.SourceReused) {
+		return "", Record{}, false, nil
 	}
-	return d.Read(ctx, r.Host, 64<<20)
+	text, _, found, err := d.Read(ctx, r.Host, configLimit)
+	return text, r, found, err
+}
+
+func (d *Directory) reusable(target device.Device, now time.Time, maxAge time.Duration) (Record, bool) {
+	if d == nil || maxAge <= 0 {
+		return Record{}, false
+	}
+	i, ok := d.byHost[target.Mgmt.Unmap()]
+	if !ok {
+		return Record{}, false
+	}
+	r := d.records[i]
+	if r.Status != StatusAvailable || !r.identityVerified || !r.matchesTarget(target) || r.TimeBasis != timeObservation || r.Digest == "" || r.CapturedAt.IsZero() || r.CapturedAt.After(now) || now.Sub(r.CapturedAt) > maxAge {
+		return Record{}, false
+	}
+	return r, true
 }
 
 func (e Entry) matchesTarget(d device.Device) bool {

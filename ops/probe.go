@@ -61,6 +61,16 @@ func (p ProbeCommands) ProbeCommands(d device.Device, dims []evidence.Dimension)
 	return out
 }
 
+// PlannedProbes coordinates dependent reads on an open session. The trusted
+// probe provider, never the session, can extend the frozen command list. It
+// must append the discovered commands to ProbeCommands for this device before
+// returning. Use CollectStage for physical reads so each exchange is bound and
+// budgeted exactly once. Reused observations retain their original proofs.
+type PlannedProbes interface {
+	Probes
+	RunPlan(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error)
+}
+
 // ProbeStage is an ordered group of reads in an already-open session. When
 // can select follow-up reads using evidence returned by earlier stages.
 type ProbeStage struct {
@@ -92,7 +102,7 @@ func RunProbes(ctx context.Context, s Session, d device.Device, plan []ProbeStag
 		if err := ctx.Err(); err != nil {
 			return all, errors.Join(append(errs, err)...)
 		}
-		part, err := collectCommands(ctx, s, d, commands)
+		part, err := CollectStage(ctx, s, d, commands)
 		if failure.Primary(err) == failure.CodeProtocol && part.Empty() {
 			return capture.Capture{}, err
 		}
@@ -119,6 +129,10 @@ func readCommands(ctx context.Context, s Session, d device.Device, commands []st
 	if b == nil {
 		return c, err
 	}
+	return accountCapture(c, err, charge)
+}
+
+func accountCapture(c capture.Capture, err error, charge func(int64) error) (capture.Capture, error) {
 	for i, o := range c.Outputs {
 		if limit := charge(int64(len(o.Raw))); limit != nil {
 			c.Outputs = slices.Clone(c.Outputs[:i])
@@ -128,19 +142,29 @@ func readCommands(ctx context.Context, s Session, d device.Device, commands []st
 	return c, err
 }
 
-// Freeze the request across the session boundary. A custom session must not
-// be able to expand its own authority by changing the slice it receives.
-func collectCommands(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
+// CollectStage reads a physical stage of a dependent probe plan. It freezes
+// the request, charges the operation budget and binds the response to this
+// exchange. A rejected command is returned in the capture. The session error
+// separately tells the caller when to stop issuing independent commands.
+func CollectStage(ctx context.Context, s Session, d device.Device, commands []string) (capture.Capture, error) {
+	if err := ctx.Err(); err != nil {
+		return capture.Capture{}, err
+	}
+	if len(commands) == 0 {
+		return BindCapture(d, capture.Capture{}, nil)
+	}
 	c, err := readCommands(ctx, s, d, slices.Clone(commands))
 	c, err = BindCapture(d, c, err)
+	c = stampCollection(s, c)
+	return filterCommands(c, commands, err)
+}
+
+// Bind a physical exchange once, retaining adverse evidence even when the
+// session reports a match. Input payloads alone cannot attest a live identity.
+func stampCollection(s Session, c capture.Capture) capture.Capture {
 	if c.Empty() {
-		return c, err
+		return c
 	}
-	allowed := make(map[string]bool, len(commands))
-	for _, cmd := range commands {
-		allowed[cmd] = true
-	}
-	// Identity belongs to this collection, never to the latest status file.
 	identity := cache.IdentityUnavailable
 	if reporter, ok := s.(IdentityReporter); ok {
 		if observed := reporter.Identity(); observed.Valid() {
@@ -148,18 +172,56 @@ func collectCommands(ctx context.Context, s Session, d device.Device, commands [
 		}
 	}
 	id := rand.Text()
-	out := c
-	out.Outputs = make([]capture.Output, 0, len(c.Outputs))
+	c = cloneCapture(c)
+	for i, o := range c.Outputs {
+		status := identity
+		if o.Identity == cache.IdentityMismatch {
+			status = cache.IdentityMismatch
+		} else if status != cache.IdentityMismatch && o.Identity != "" && o.Identity != cache.IdentityMatched {
+			status = cache.IdentityUnavailable
+		}
+		c.Outputs[i].Identity, c.Outputs[i].CollectionID = status, id
+	}
+	return c
+}
+
+func filterCommands(c capture.Capture, commands []string, err error) (capture.Capture, error) {
+	if c.Empty() {
+		return c, err
+	}
+	counts := make(map[string]int, len(commands))
+	for _, cmd := range commands {
+		counts[cmd] = 0
+	}
 	for _, o := range c.Outputs {
-		if allowed[o.Command] {
-			o.Identity, o.CollectionID = identity, id
-			out.Outputs = append(out.Outputs, o)
+		if _, ok := counts[o.Command]; ok {
+			counts[o.Command]++
 		}
 	}
-	if len(out.Outputs) != len(c.Outputs) {
+	invalid := func(o capture.Output) bool {
+		return counts[o.Command] != 1 || o.Identity != "" && !o.Identity.Valid() || o.Identity == cache.IdentityMatched && o.CollectionID == ""
+	}
+	if slices.ContainsFunc(c.Outputs, invalid) {
+		c.Outputs = slices.DeleteFunc(slices.Clone(c.Outputs), invalid)
 		err = errors.Join(failure.New(failure.CodeProtocol, "collect").Because("unexpected_command"), err)
 	}
-	return out, err
+	return c, err
+}
+
+func runPlan(ctx context.Context, s Session, d device.Device, p Probes, dims []evidence.Dimension, commands []string) (capture.Capture, error) {
+	plan, ok := p.(PlannedProbes)
+	if !ok {
+		c, err := CollectStage(ctx, s, d, commands)
+		return c, errors.Join(err, checkCommands(c, commands))
+	}
+	c, err := plan.RunPlan(ctx, s, d.Clone(), slices.Clone(commands))
+	c, err = BindCapture(d, c, err)
+	required := Commands(plan, d, dims)
+	if len(required) < len(commands) || !slices.Equal(commands, required[:len(commands)]) {
+		return capture.Capture{}, errors.Join(failure.New(failure.CodeProtocol, "collect").Because("changed_probe_plan"), err)
+	}
+	c, err = filterCommands(c, required, err)
+	return c, errors.Join(err, checkCommands(c, required))
 }
 
 func checkCommands(c capture.Capture, cmds []string) error {

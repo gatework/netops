@@ -197,6 +197,7 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 	}
 	recorded := recordedBy(r.Probes, d, chosen, r.Dimensions, now)
 	receipt := Receipt(d, r.Probes, r.Dimensions, chosen, cache.SourceStored, err)
+	recordAttemptTime(&receipt, current, e)
 	receipt.Stored = !chosen.Empty()
 	if !attempted && receipt.Failure == failure.CodeStorage {
 		receipt.StorageFailure = failure.CodeStorage
@@ -229,6 +230,14 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 		f.Attempt = &current
 	}
 	return chosen, f
+}
+
+func recordAttemptTime(receipt *cache.Receipt, current cache.Receipt, e storedDevice) {
+	if !current.LastAttempt.IsZero() {
+		receipt.LastAttempt = current.LastAttempt
+	} else if e.Status.Receipt != nil && e.Status.Receipt.DeviceKey() == receipt.DeviceKey() {
+		receipt.LastAttempt = e.Status.LastAttempt
+	}
 }
 
 func reportUnavailable(receipt *cache.Receipt, stored capture.Capture) {

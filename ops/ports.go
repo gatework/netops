@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/v2/apply"
 	"github.com/gatework/netops/v2/budget"
 	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/capture"
@@ -36,16 +37,8 @@ type Writer interface {
 	Write(ctx context.Context, cmd change.Command) error
 }
 
-// SaveReceipt separates the command write, positive vendor acknowledgement
-// and independent verification of the persisted configuration. A receipt must
-// be examined even on error. An uncertain outcome must never be retried blindly.
-type SaveReceipt struct {
-	Attempted       bool `json:"attempted"`
-	Sent            bool `json:"sent"`
-	Confirmed       bool `json:"confirmed"`
-	StartupVerified bool `json:"startup_verified"`
-	Uncertain       bool `json:"uncertain"`
-}
+// SaveReceipt is the durable outcome of a reviewed save.
+type SaveReceipt = apply.SaveReceipt
 
 // ReviewedSaver verifies a procedure before the first configuration write
 // and rechecks it at dispatch. The implementation must synchronously call

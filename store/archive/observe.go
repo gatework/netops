@@ -28,17 +28,52 @@ type Observation struct {
 	RefreshError error           `json:"-"`
 }
 
-func (o Observation) fresh(ttl time.Duration) bool {
+// Proof returns the configuration witness, if this is a session-derived observation.
+// Imported and earlier unbound files have no physical witness.
+func (o Observation) Proof() *cache.CommandReceipt {
+	if o.Receipt == nil {
+		return nil
+	}
+	for _, dim := range o.Receipt.Dimensions {
+		if dim.Dimension == "configuration" && len(dim.Commands) == 1 && dim.Commands[0].Command == "running-config" {
+			proof := dim.Commands[0]
+			return &proof
+		}
+	}
+	return nil
+}
+
+// Reusable requires the original successful physical observation, not the last
+// attempt or the time at which another batch copied it.
+func (o Observation) Reusable(at time.Time, age time.Duration) bool {
+	if age <= 0 || !o.Cached || o.Text == "" || o.RefreshError != nil || o.Attempt != nil && o.Attempt.Failed() {
+		return false
+	}
+	p := o.Proof()
+	if p == nil || p.Identity != cache.IdentityMatched || p.CollectionID == "" || p.Failure != "" || p.Source != cache.SourceStored && p.Source != cache.SourceReused {
+		return false
+	}
+	r := o.Receipt
+	return r.Identity == cache.IdentityMatched && r.Failure == "" && r.CloseFailure == "" && r.StorageFailure == "" &&
+		p.Digest.Valid() && p.Digest == o.Digest && p.ObservedAt.Equal(o.RecordedAt) && !p.ObservedAt.IsZero() && !p.ObservedAt.After(at) && at.Sub(p.ObservedAt) <= age
+}
+
+func (o Observation) fresh(ttl time.Duration, requireIdentity bool) bool {
+	if requireIdentity {
+		return o.Reusable(time.Now(), ttl)
+	}
 	age := time.Since(o.RecordedAt)
-	return o.Cached && age >= 0 && age <= ttl
+	return o.Cached && age >= 0 && age <= ttl && (o.Attempt == nil || !o.Attempt.Failed())
 }
 
 // ReadResult carries verified configuration text and the outcome of closing its session.
 // A zero ObservedAt uses the time the read completed.
 type ReadResult struct {
-	Text       string
-	ObservedAt time.Time
-	CloseErr   error
+	Identity     cache.IdentityStatus
+	CollectionID string
+	Text         string
+	ObservedAt   time.Time
+	CloseErr     error
 }
 
 // Observe reads a running configuration in an environment-specific archive.
@@ -58,6 +93,17 @@ func (a *Archive) Observe(ctx context.Context, d device.Device, scope string, mo
 // invalidates its text. A close or storage failure accompanies the verified
 // observation as an error in live mode and as RefreshError in auto mode.
 func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
+	return a.observe(ctx, d, scope, mode, ttl, fetch, false)
+}
+
+// ObserveVerified permits automatic reuse only with a successful identity
+// witness and refuses to publish a live observation without one. Historical
+// offline reads remain available for review.
+func (a *Archive) ObserveVerified(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
+	return a.observe(ctx, d, scope, mode, ttl, fetch, true)
+}
+
+func (a *Archive) observe(ctx context.Context, d device.Device, scope string, mode cache.Mode, ttl time.Duration, fetch func(context.Context) (ReadResult, error), required bool) (Observation, error) {
 	d = d.Normalize()
 	if err := d.Validate(); err != nil {
 		return Observation{}, err
@@ -66,8 +112,8 @@ func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope str
 		return Observation{}, fmt.Errorf("archive: invalid configuration observation request")
 	}
 	key := store.DeviceKey(d, scope)
-	// Persist only fields that participate in the archive key.
-	d = device.Device{ID: d.ID, Mgmt: d.Mgmt, Platform: d.Platform}
+	// Bind a physical session witness to the expected hostname as well as the archive key.
+	d = device.Device{ID: d.ID, Name: d.Name, Mgmt: d.Mgmt, Platform: d.Platform}
 	if scope != "" {
 		d.Labels = map[string]string{"view": scope}
 	}
@@ -76,9 +122,8 @@ func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope str
 		if err != nil || mode == cache.ModeOffline {
 			return obs, err
 		}
-		if obs.fresh(ttl) {
-			obs.Receipt = configReceipt(d, cache.SourceReused, obs.RecordedAt, nil)
-			return obs, nil
+		if obs.fresh(ttl, required) {
+			return obs.withSource(cache.SourceReused, nil), nil
 		}
 	}
 	lock, err := a.st.Lock(ctx, "archive/"+key, lockWait)
@@ -96,9 +141,8 @@ func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope str
 		if err != nil {
 			return Observation{}, err
 		}
-		if old.fresh(ttl) {
-			old.Receipt = configReceipt(d, cache.SourceReused, old.RecordedAt, nil)
-			return old, nil
+		if old.fresh(ttl, required) {
+			return old.withSource(cache.SourceReused, nil), nil
 		}
 	}
 	if fetch == nil {
@@ -107,12 +151,12 @@ func (a *Archive) ObserveSession(ctx context.Context, d device.Device, scope str
 	if err := ctx.Err(); err != nil {
 		return Observation{}, err
 	}
-	obs, err := a.refresh(ctx, d, idx, fetch)
+	obs, err := a.refresh(ctx, d, idx, fetch, required)
 	return obs.finish(ctx, mode, old, err)
 }
 
 // refresh commits the version and receipt under the caller's archive lock.
-func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch func(context.Context) (ReadResult, error)) (Observation, error) {
+func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch func(context.Context) (ReadResult, error), required bool) (Observation, error) {
 	result, opErr := fetch(ctx)
 	at := time.Now().UTC()
 	if ctxErr := ctx.Err(); ctxErr != nil && (opErr != nil || result.CloseErr == nil) {
@@ -121,6 +165,13 @@ func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch
 	var obs Observation
 	if opErr == nil {
 		obs, opErr = result.observation(at)
+		// Once verified, a head cannot be replaced by a weaker live read,
+		// even from an application which allows unverified review.
+		if opErr == nil && (required || idx.Proof != nil && idx.Proof.Identity == cache.IdentityMatched) && result.Identity != cache.IdentityMatched {
+			obs = Observation{}
+			result.Identity = cache.IdentityUnavailable
+			opErr = failure.New(failure.CodeIncomplete, "configuration identity").Because("identity_unavailable")
+		}
 	}
 	closeErr := readFailure("configuration close", result.CloseErr)
 	err := errors.Join(readFailure("configuration refresh", opErr), closeErr)
@@ -128,7 +179,11 @@ func (a *Archive) refresh(ctx context.Context, d device.Device, idx index, fetch
 	if opErr == nil {
 		source = cache.SourceCollected
 	}
-	receipt := configReceipt(d, source, obs.RecordedAt, err)
+	var proof *cache.CommandReceipt
+	if result.Identity.Valid() {
+		proof = &cache.CommandReceipt{Command: "running-config", Source: source, Identity: result.Identity, CollectionID: result.CollectionID, ObservedAt: obs.RecordedAt, Digest: obs.Digest, Failure: failure.Primary(opErr)}
+	}
+	receipt := configReceipt(d, source, obs.RecordedAt, err, proof)
 	receipt.CloseFailure = failure.Primary(closeErr)
 	obs.Receipt = receipt
 	// Even a cancelled fetch records its failed attempt. Pruning may have
@@ -154,6 +209,10 @@ func (a *Archive) saveRefresh(ctx, persist context.Context, obs Observation, idx
 	receipt := obs.Receipt
 	if receipt.Source == cache.SourceCollected {
 		pending := idx
+		pending.Proof, pending.ProofName = obs.Proof(), ""
+		if pending.Proof != nil {
+			pending.ProofName = receipt.Device.Name
+		}
 		pending.Attempt = refreshStatus(idx, at, err, receipt)
 		b := config.Backup{Device: idx.Device, Text: obs.Text, Normalized: obs.Digest, At: obs.RecordedAt, Source: "live"}
 		_, storeErr := a.putLocked(ctx, b, pending, obs.Digest)
@@ -182,12 +241,12 @@ func (o Observation) finish(ctx context.Context, mode cache.Mode, old Observatio
 		}
 		return o, errors.Join(ctxErr, err)
 	}
-	if mode == cache.ModeLive {
+	if mode == cache.ModeLive || o.Receipt != nil && o.Receipt.Identity == cache.IdentityMismatch {
 		return o, err
 	}
 	if o.Text == "" && old.Cached && !failure.Cancelled(err) {
 		old.Attempt = o.Attempt
-		old.Receipt = configReceipt(o.Receipt.Device, cache.SourceFallback, old.RecordedAt, err)
+		old = old.withSource(cache.SourceFallback, err)
 		old.Receipt.CloseFailure, old.Receipt.StorageFailure = o.Receipt.CloseFailure, o.Receipt.StorageFailure
 		o = old
 	}
@@ -199,6 +258,12 @@ func (o Observation) finish(ctx context.Context, mode cache.Mode, old Observatio
 }
 
 func (r ReadResult) observation(now time.Time) (Observation, error) {
+	if r.Identity == cache.IdentityMismatch {
+		return Observation{}, failure.New(failure.CodeDrifted, "running configuration").Because("identity_mismatch")
+	}
+	if r.Identity != "" && (!r.Identity.Valid() || r.CollectionID == "") || r.Identity == "" && r.CollectionID != "" {
+		return Observation{}, failure.New(failure.CodeInvalid, "configuration identity")
+	}
 	if len(r.Text) > MaxConfig {
 		return Observation{}, failure.New(failure.CodeLimit, "running configuration too large")
 	}
@@ -236,15 +301,30 @@ func refreshStatus(idx index, at time.Time, err error, receipt *cache.Receipt) *
 	return &status
 }
 
-func configReceipt(d device.Device, source cache.Source, observed time.Time, err error) *cache.Receipt {
+func (o Observation) withSource(source cache.Source, err error) Observation {
+	o.Receipt = configReceipt(o.Receipt.Device, source, o.RecordedAt, err, o.Proof())
+	return o
+}
+
+func configReceipt(d device.Device, source cache.Source, observed time.Time, err error, proof *cache.CommandReceipt) *cache.Receipt {
 	completeness := evidence.StatusComplete
 	if source == cache.SourceUnavailable {
 		completeness = evidence.StatusFailed
 	}
+	dim := cache.DimensionReceipt{Dimension: "configuration", Status: completeness, Source: source, ObservedAt: observed}
+	if proof != nil {
+		cmd := *proof
+		cmd.Source = source
+		dim.Identity = cmd.Identity
+		dim.Commands = []cache.CommandReceipt{cmd}
+		if cmd.Identity != cache.IdentityMatched && source.Available() {
+			dim.Status = evidence.StatusPartial
+		}
+	}
 	return &cache.Receipt{
-		Device: d,
+		Identity: dim.Identity, Device: d,
 		Source: source, Stored: !observed.IsZero(), Failure: failure.Primary(err),
-		Dimensions: []cache.DimensionReceipt{{Dimension: "configuration", Status: completeness, Source: source, ObservedAt: observed}},
+		Dimensions: []cache.DimensionReceipt{dim},
 	}
 }
 
@@ -278,5 +358,12 @@ func (a *Archive) readObservation(ctx context.Context, idx index, d device.Devic
 	if auto && strings.TrimSpace(text) == "" {
 		return Observation{Attempt: idx.Attempt}, nil
 	}
-	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true, Receipt: configReceipt(d, cache.SourceStored, idx.Checked, nil), Attempt: idx.Attempt}, nil
+	proof := idx.Proof
+	if proof != nil && !strings.EqualFold(idx.ProofName, d.Name) {
+		if auto {
+			return Observation{Attempt: idx.Attempt}, nil
+		}
+		return Observation{Attempt: idx.Attempt}, failure.New(failure.CodeDrifted, "configuration identity").Because("identity_mismatch")
+	}
+	return Observation{Text: text, Digest: v.Digest, RecordedAt: idx.Checked, Cached: true, Receipt: configReceipt(d, cache.SourceStored, idx.Checked, nil, proof), Attempt: idx.Attempt}, nil
 }

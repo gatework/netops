@@ -84,3 +84,21 @@ func TestNewBatch(t *testing.T) {
 		t.Errorf("batches %s %s", a.Root(), b.Root())
 	}
 }
+
+func TestWriteJSONLimitPreservesPreviousDocument(t *testing.T) {
+	t.Parallel()
+	s, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteJSONLimit(t.Context(), "record.json", 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.WriteJSONLimit(t.Context(), "record.json", 23, 2); !errors.Is(err, store.ErrUnsafe) {
+		t.Fatalf("oversize document: %v", err)
+	}
+	var v int
+	if err := s.ReadJSON(t.Context(), "record.json", 2, &v); err != nil || v != 1 {
+		t.Fatalf("previous document: %d, %v", v, err)
+	}
+}

@@ -126,3 +126,28 @@ func emitProcessFixture(t *testing.T, c *cobra.Command, d *Delivery, mode, statu
 		t.Fatal(err)
 	}
 }
+
+func TestStartupFailureMatchesRequestedCommand(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		args   []string
+		schema string
+	}{
+		{[]string{"settings", "show", "--format", "json"}, "fixture.settings.show.v1"},
+		{[]string{"--version", "--json"}, "fixture.version.v1"},
+		{[]string{"change", "--apply", "ref", "--json"}, "fixture.change.apply.v1"},
+	} {
+		root := &cobra.Command{Use: "fixture"}
+		root.Flags().Bool("version", false, "")
+		root.PersistentFlags().Bool("json", false, "")
+		root.PersistentFlags().String("format", "", "")
+		settings := &cobra.Command{Use: "settings"}
+		settings.AddCommand(&cobra.Command{Use: "show"})
+		change := &cobra.Command{Use: "change"}
+		change.Flags().String("apply", "", "")
+		root.AddCommand(settings, change)
+		if got := startupSchema(root, tc.args); got != tc.schema {
+			t.Fatalf("%v: %s", tc.args, got)
+		}
+	}
+}

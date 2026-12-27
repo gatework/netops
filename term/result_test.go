@@ -31,3 +31,31 @@ func TestCommandResultUsesFinalExitAndProvenance(t *testing.T) {
 		t.Fatalf("result %s", out.Bytes())
 	}
 }
+
+func TestEncodingFailureProducesSingleSafeResult(t *testing.T) {
+	t.Parallel()
+	for _, sent := range []bool{false, true} {
+		var buf bytes.Buffer
+		w := term.NewCommandOutput(&buf)
+		if sent {
+			w.MarkSent()
+		}
+		if err := term.WriteJSON(w, term.Document{Schema: "probe.v2", Result: make(chan int)}); err != nil {
+			t.Fatal(err)
+		}
+		rc := term.ExitOK
+		w.Finish(&rc)
+		var doc struct {
+			Status  string
+			Version int `json:"result_version"`
+			Issues  []term.Issue
+		}
+		want := "failed"
+		if sent {
+			want = "needs_review"
+		}
+		if json.Unmarshal(buf.Bytes(), &doc) != nil || doc.Status != want || doc.Version != 2 || rc != term.ExitStatus(want) || len(doc.Issues) != 1 || doc.Issues[0].Code != "invalid_result" {
+			t.Fatalf("rc=%d %s", rc, buf.String())
+		}
+	}
+}

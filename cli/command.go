@@ -22,6 +22,7 @@ func Configure(root *cobra.Command) *Invocation {
 	root.SetFlagErrorFunc(flagError)
 	configureHelp(root)
 	configureCommand(root, run)
+	configureVersion(root)
 	return run
 }
 

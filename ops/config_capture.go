@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 
+	"github.com/gatework/netops/v2/budget"
 	"github.com/gatework/netops/v2/capture"
+	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/failure"
 )
 
@@ -37,4 +39,21 @@ func CaptureConfig(ctx context.Context, s Session) (string, capture.Capture, err
 		return "", raw, failure.New(failure.CodeIncomplete, "read configuration").Because("missing_config_evidence")
 	}
 	return text, raw, nil
+}
+
+// CaptureConfigFor binds a verified configuration procedure to one physical
+// session and device. Repeated guard commands remain separate observations.
+// Failed attempts can return partial evidence, never usable text.
+func CaptureConfigFor(ctx context.Context, d device.Device, s Session) (string, capture.Capture, error) {
+	if err := ctx.Err(); err != nil {
+		return "", capture.Capture{}, err
+	}
+	scoped, charge := budget.Track(ctx, d.Mgmt)
+	text, raw, err := CaptureConfig(scoped, s)
+	raw, err = accountCapture(raw, err, charge)
+	raw, err = BindCapture(d, raw, err)
+	if err != nil {
+		text = ""
+	}
+	return text, stampCollection(s, raw), err
 }

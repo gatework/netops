@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/v2/bootstrap"
@@ -22,17 +23,31 @@ import (
 // Configurations reads verified running configurations using one network profile.
 // Use OpenConfigurations to load an inventory. The zero value rejects every read.
 type Configurations struct {
-	inventory *device.Inventory
-	dialer    ops.Dialer
-	cacheDir  string
-	database  string
-	ttl       time.Duration
+	inventory       *device.Inventory
+	dialer          ops.Dialer
+	cacheDir        string
+	database        string
+	ttl             time.Duration
+	requireIdentity bool
 }
+
+// Option selects acquisition constraints. The archive is always read-only in offline mode.
+type Option func(*Configurations)
+
+// RequireIdentity prevents a live session with no verifiable hostname from
+// advancing the configuration archive. An explicit mismatch is always refused.
+func RequireIdentity() Option { return func(c *Configurations) { c.requireIdentity = true } }
 
 // OpenConfigurations loads the inventory and resolves local storage paths.
 // Only a live read or an automatic refresh opens a session. A nil dialer
 // permits offline reads and cache hits only.
 func OpenConfigurations(ctx context.Context, env bootstrap.Env, profile bootstrap.Environment, dialer ops.Dialer) (*Configurations, error) {
+	return OpenConfigurationsWithOptions(ctx, env, profile, dialer)
+}
+
+// OpenConfigurationsWithOptions applies acquisition constraints before the
+// configuration source is shared with readers.
+func OpenConfigurationsWithOptions(ctx context.Context, env bootstrap.Env, profile bootstrap.Environment, dialer ops.Dialer, options ...Option) (*Configurations, error) {
 	inv, err := inventory.ReadFile(ctx, profile.Inventory)
 	if err != nil {
 		return nil, err
@@ -44,13 +59,17 @@ func OpenConfigurations(ctx context.Context, env bootstrap.Env, profile bootstra
 			return nil, err
 		}
 	}
-	return &Configurations{
+	c := &Configurations{
 		inventory: inv,
 		dialer:    dialer,
 		cacheDir:  profile.CacheDir,
 		database:  db,
 		ttl:       profile.ConfigTTL,
-	}, nil
+	}
+	for _, apply := range options {
+		apply(c)
+	}
+	return c, nil
 }
 
 // Inventory returns the shared read-only inventory selected at open time.
@@ -82,15 +101,23 @@ func (c *Configurations) Collect(ctx context.Context, d device.Device, probe fun
 	d = d.Clone()
 	var rest capture.Capture
 	var probeErr error
-	_, out, err := c.read(ctx, d, cache.ModeLive, func(ctx context.Context, s ops.Session, text string) (string, error) {
+	obs, out, err := c.read(ctx, d, cache.ModeLive, func(ctx context.Context, s ops.Session, text string) (string, error) {
 		if probe != nil {
 			rest, probeErr = probe(ctx, s, text)
 			rest, probeErr = ops.BindCapture(d, rest, probeErr)
+			if slices.ContainsFunc(rest.Outputs, func(o capture.Output) bool { return o.Identity == cache.IdentityMismatch }) {
+				return "", failure.New(failure.CodeDrifted, "runtime observations").Because("identity_mismatch")
+			}
 		}
 		return text, nil
 	})
 	out.Outputs = append(out.Outputs, rest.Outputs...)
 	err = errors.Join(err, probeErr)
+	// Do not merge a rejected physical identity into this device's runtime
+	// snapshot. The attempt receipt still records why the refresh failed.
+	if obs.Receipt != nil && (obs.Receipt.Identity == cache.IdentityMismatch || c.requireIdentity && obs.Receipt.Identity != cache.IdentityMatched) {
+		return capture.Capture{}, err
+	}
 	if len(out.Outputs) > 0 {
 		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		defer cancel()
@@ -119,21 +146,27 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		return archive.Observation{}, capture.Capture{}, err
 	}
 	var raw capture.Capture
-	obs, err := a.ObserveSession(ctx, member, member.Labels["view"], mode, c.ttl, func(ctx context.Context) (archive.ReadResult, error) {
+	observe := a.ObserveSession
+	if c.requireIdentity {
+		observe = a.ObserveVerified
+	}
+	obs, err := observe(ctx, member, member.Labels["view"], mode, c.ttl, func(ctx context.Context) (archive.ReadResult, error) {
 		if c.dialer == nil {
 			return archive.ReadResult{}, failure.New(failure.CodeInvalid, "read configuration").Because("missing_dialer")
 		}
 		var result archive.ReadResult
 		opErr, closeErr := c.dialer.Open(ctx, member.Clone(), func(ctx context.Context, s ops.Session) error {
 			var readErr error
-			result.Text, raw, readErr = ops.CaptureConfig(ctx, s)
-			raw, readErr = ops.BindCapture(member, raw, readErr)
+			result, raw, readErr = readSession(ctx, member, s, c.requireIdentity)
 			if readErr != nil {
 				return readErr
 			}
-			result.ObservedAt = raw.RecordedAt()
 			if annotate != nil {
 				result.Text, readErr = annotate(ctx, s, result.Text)
+				if failure.Reason(readErr) == "identity_mismatch" {
+					result.Identity = cache.IdentityMismatch
+					raw = capture.Capture{}
+				}
 			}
 			return readErr
 		})
@@ -141,6 +174,40 @@ func (c *Configurations) read(ctx context.Context, d device.Device, mode cache.M
 		return result, opErr
 	})
 	return obs, raw, err
+}
+
+// ReadVerified reads one standalone session with the same configuration
+// and identity requirements as a managed acquisition. It performs no writes.
+func ReadVerified(ctx context.Context, d device.Device, s ops.Session) (archive.ReadResult, error) {
+	result, _, err := readSession(ctx, d, s, true)
+	return result, err
+}
+
+func readSession(ctx context.Context, d device.Device, s ops.Session, required bool) (archive.ReadResult, capture.Capture, error) {
+	text, raw, err := ops.CaptureConfigFor(ctx, d, s)
+	r := archive.ReadResult{Text: text, ObservedAt: raw.RecordedAt()}
+	if raw.Empty() {
+		reporter, ok := s.(ops.IdentityReporter)
+		if failure.Reason(err) == "capture_identity_mismatch" || ok && reporter.Identity() == cache.IdentityMismatch {
+			r.Identity = cache.IdentityMismatch
+		}
+		return r, raw, err
+	}
+	r.Identity, r.CollectionID = cache.IdentityMatched, raw.Outputs[0].CollectionID
+	for _, o := range raw.Outputs {
+		if o.Identity == cache.IdentityMismatch {
+			r.Identity, r.Text = cache.IdentityMismatch, ""
+			return r, capture.Capture{}, errors.Join(failure.New(failure.CodeDrifted, "read configuration").Because("identity_mismatch"), err)
+		}
+		if o.Identity != cache.IdentityMatched || o.CollectionID == "" || o.CollectionID != r.CollectionID {
+			r.Identity = cache.IdentityUnavailable
+		}
+	}
+	if required && r.Identity != cache.IdentityMatched {
+		r.Text = ""
+		return r, capture.Capture{}, errors.Join(err, failure.New(failure.CodeIncomplete, "read configuration").Because("identity_unavailable"))
+	}
+	return r, raw, err
 }
 
 // Read both generations during transition. A newer legacy observation or attempt
@@ -161,8 +228,26 @@ func (c *Configurations) offline(ctx context.Context, d device.Device) (archive.
 	if err != nil && !errors.Is(err, archive.ErrNotFound) {
 		return archive.Observation{}, err
 	}
+	// A failed attempt carries no configuration bytes. Preserve it separately
+	// regardless of which store supplied the newest successful observation.
+	attempt := previous.Attempt
+	if stored.Attempt != nil && (attempt == nil || stored.Attempt.LastAttempt.After(attempt.LastAttempt)) {
+		attempt = stored.Attempt
+	}
+	if attempt != nil && (attempt.LastAttempt.Before(stored.RecordedAt) || attempt.LastAttempt.Before(previous.RecordedAt)) {
+		attempt = nil
+	}
+	stored.Attempt, previous.Attempt = attempt, attempt
+	if stored.Cached && previous.Cached && previous.RecordedAt.Equal(stored.RecordedAt) {
+		if previous.Digest != stored.Digest {
+			return archive.Observation{}, failure.New(failure.CodeStorage, "read configuration").Because("conflicting_observations")
+		}
+		// Republishing the same bytes via a legacy batch cannot remove the proof.
+		if previous.Receipt.Identity == cache.IdentityMatched && stored.Receipt.Identity != cache.IdentityMatched {
+			return previous, nil
+		}
+	}
 	if stored.Cached && !previous.RecordedAt.After(stored.RecordedAt) {
-		stored.Attempt = previous.Attempt
 		return stored, nil
 	}
 	return previous, err
