@@ -52,12 +52,35 @@ const retiredSQL = `CREATE TABLE IF NOT EXISTS private_retired_collections(
 
 // SetHolds changes all specified references in one transaction.
 func (s *DB) SetHolds(ctx context.Context, holds []Hold, protect bool) error {
-	if len(holds) == 0 {
+	if protect {
+		return s.ExchangeHolds(ctx, holds, nil)
+	}
+	return s.ExchangeHolds(ctx, nil, holds)
+}
+
+// ExchangeHolds moves retention ownership atomically. A projection that cannot
+// acquire every referenced source keeps its pre-publication protection.
+func (s *DB) ExchangeHolds(ctx context.Context, acquire, release []Hold) error {
+	if len(acquire)+len(release) == 0 {
 		return nil
 	}
 	return s.Write(ctx, func(tx *sql.Tx) error {
-		return changeHolds(ctx, tx, holds, protect)
+		return ExchangeHoldsIn(ctx, tx, acquire, release)
 	})
+}
+
+// ExchangeHoldsIn binds a domain projection and its retention references to
+// the same private environment transaction. The caller must roll back on error.
+func ExchangeHoldsIn(ctx context.Context, tx *sql.Tx, acquire, release []Hold) error {
+	if len(acquire) > 0 {
+		if err := changeHolds(ctx, tx, acquire, true); err != nil {
+			return err
+		}
+	}
+	if len(release) > 0 {
+		return changeHolds(ctx, tx, release, false)
+	}
+	return nil
 }
 
 func changeHolds(ctx context.Context, tx *sql.Tx, holds []Hold, protect bool) error {

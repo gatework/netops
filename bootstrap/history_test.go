@@ -13,6 +13,12 @@ func TestHistorySettings(t *testing.T) {
 	t.Parallel()
 	e := bootstrap.Env{App: "netops", Environ: map[string]string{"GATEWORK_HOME": t.TempDir(), "GATEWORK_ENVIRONMENT": "lab"}}
 	dir := e.Paths("").Config()
+	if err := os.Chmod(e.DataRoot(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.DataRoot(), "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}

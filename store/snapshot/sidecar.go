@@ -364,9 +364,9 @@ func outputName(n int, command string) string {
 	return fmt.Sprintf("%02d-%s", n, fileName(command))
 }
 
-func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.Output, scope exportScope) error {
+func encodeSidecar(base string, c capture.Capture, o capture.Output, scope exportScope) ([]byte, error) {
 	if strings.TrimSpace(o.Command) == "" || len(o.Raw) > MaxOutput || o.Identity != "" && !o.Identity.Valid() || o.Identity == evidence.IdentityMatched && o.CollectionID == "" {
-		return errors.New("snapshot: missing command or oversized output")
+		return nil, errors.New("snapshot: missing command or oversized output")
 	}
 	p := o.Prompt
 	if p == "" {
@@ -376,25 +376,35 @@ func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.
 	if o.RecordedPrompts != nil {
 		before, after = o.RecordedPrompts.Before, o.RecordedPrompts.After
 	}
-	raw := []byte(o.Raw)
 	meta := Sidecar{
 		CollectionID: o.CollectionID, Identity: o.Identity, Schema: Schema, Host: c.Host.Unmap(), Sequence: sequence(filepath.Base(base)), DeviceKey: c.DeviceKey, Command: o.Command, Success: o.OK(), DurationMS: o.Duration.Milliseconds(),
-		Bytes: len(o.Raw), SHA256: string(evidence.DigestOf(raw)), PromptBefore: before, PromptAfter: after,
+		Bytes: len(o.Raw), SHA256: string(o.Digest()), PromptBefore: before, PromptAfter: after,
 		RecordedAt: o.RecordedAt.UTC(), Error: string(o.Failure),
 	}
 	if scope.environment != "" {
 		if o.OK() && o.RecordedAt.IsZero() || o.Duration < 0 || o.Failure != "" && !o.Failure.Valid() {
-			return ErrCorrupt
+			return nil, ErrCorrupt
 		}
 		meta.Environment, meta.View, meta.Count = scope.environment, scope.view, len(c.Outputs)
 	}
 	body, err := json.MarshalIndent(meta, "", "  ")
 	if err != nil {
-		return fmt.Errorf("snapshot: %w", err)
+		return nil, fmt.Errorf("snapshot: %w", err)
 	}
 	if len(body) > maxSidecar || meta.Sequence == 0 {
-		return errors.New("snapshot: invalid command metadata")
+		return nil, errors.New("snapshot: invalid command metadata")
 	}
+	return body, nil
+}
+
+// Incremental merges can populate the staging directory with hard links to
+// the live generation. Retain replace-by-rename for those callers.
+func writeOutput(ctx context.Context, base string, c capture.Capture, o capture.Output, scope exportScope) error {
+	body, err := encodeSidecar(base, c, o, scope)
+	if err != nil {
+		return err
+	}
+	raw := []byte(o.Raw)
 	if _, err := disk.WriteFile(ctx, base+".txt", raw); err != nil {
 		return fmt.Errorf("snapshot: %w", err)
 	}

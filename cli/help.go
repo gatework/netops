@@ -110,6 +110,23 @@ func writeHelp(out io.Writer, cmd *cobra.Command, description string) error {
 	}, nil)
 }
 
+func helpDescription(cmd *cobra.Command) string {
+	if description := strings.TrimSpace(cmd.Long); description != "" {
+		return description
+	}
+	return cmd.Short
+}
+
+// WriteMachineHelp writes structured help when requested by a JSON flag.
+// A false return lets the caller use its normal human-readable help.
+func WriteMachineHelp(cmd *cobra.Command) (bool, error) {
+	if !machineHelp(cmd) {
+		return false, nil
+	}
+	SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
+	return true, writeHelp(cmd.OutOrStdout(), cmd, helpDescription(cmd))
+}
+
 // ShowHelp displays the requested topic and reports an unrecognized command path.
 func ShowHelp(cmd *cobra.Command, args []string) error {
 	target, remaining, err := cmd.Root().Find(args)
@@ -117,11 +134,8 @@ func ShowHelp(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("%w: 未知帮助主题 %q", ErrUsage, strings.Join(args, " "))
 	}
 	if machineHelp(cmd) {
-		desc := strings.TrimSpace(target.Long)
-		if desc == "" {
-			desc = target.Short
-		}
-		return writeHelp(cmd.OutOrStdout(), target, desc)
+		SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
+		return writeHelp(cmd.OutOrStdout(), target, helpDescription(target))
 	}
 	return target.Help()
 }

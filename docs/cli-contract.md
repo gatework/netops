@@ -22,7 +22,7 @@
 
 根设置保存在 `$GATEWORK_HOME/gatework.yml`，未设置根时使用 `~/.gatework`。新目录先运行 `netops settings init --environment lab`。旧配置用 `netops settings migrate --from-config DIR --dry-run` 预览。布局版本与操作结果版本分开管理。
 
-环境目录为 `environments/<环境>/`。共享设置、清单和模块 YAML 归入 `config/`，凭据单独存放于 `secrets/`。环境数据库为 `data/environment.sqlite`，持久文件使用 `data/<用途>/<模块>/`。设备租约在根级 `shared/leases/`。完整目录见[布局 v3](layout-v3.md)。
+环境目录为 `environments/<环境>/`。共享设置、清单和模块 YAML 归入 `config/`，凭据单独存放于 `secrets/`。环境数据库为 `data/environment.sqlite`，持久文件使用 `data/<用途>/<模块>/`。设备租约在根级 `shared/leases/`。完整目录见[布局 v4](layout-v4.md)。
 
 `netops export -o FILE` 导出版本化 SQL 视图，`netops export --private -o FILE` 备份完整数据库。设备原文文件使用 `.txt` 扩展名，单条导出需提供能核对字节和摘要的观测 ID。
 

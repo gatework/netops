@@ -11,12 +11,15 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 	xterm "golang.org/x/term"
+
+	"github.com/gatework/netops/v2/admission"
 )
 
 // BatchProgress renders device lifecycle events on a terminal or in a log.
 // The owner calls Begin for each phase, Start and Finish for its devices,
 // then Close after the last worker. A context cancellation freezes the counts.
 type BatchProgress struct {
+	snapshot                 func() (admission.Snapshot, bool)
 	out                      *progressWriter
 	tty                      *os.File
 	cancelled                <-chan struct{}
@@ -34,6 +37,7 @@ type BatchProgress struct {
 // terminal line; redirected output gets periodic newline-delimited updates.
 func NewBatchProgress(ctx context.Context, out io.Writer, dumb bool) *BatchProgress {
 	p := &BatchProgress{out: &progressWriter{dst: out}, cancelled: ctx.Done(), stop: make(chan struct{}), done: make(chan struct{}), active: make(map[netip.Addr]time.Time)}
+	p.snapshot = func() (admission.Snapshot, bool) { return admission.Current(ctx) }
 	interval := 10 * time.Second
 	if f, ok := out.(*os.File); ok && !dumb && xterm.IsTerminal(int(f.Fd())) {
 		p.tty = f
@@ -171,7 +175,14 @@ func (p *BatchProgress) render(final bool) {
 	if p.phase == "" {
 		return
 	}
-	line := fmt.Sprintf("%s %d/%d  成功 %d  失败 %d%s  进行中 %d  耗时 %s", p.phase, p.completed(), p.total, p.succeeded, p.failed, p.otherOutcomes("  "), len(p.active), time.Since(p.started).Truncate(time.Second))
+	line := fmt.Sprintf("%s %d/%d  成功 %d  失败 %d%s", p.phase, p.completed(), p.total, p.succeeded, p.failed, p.otherOutcomes("  "))
+	detail := fmt.Sprintf("进行中 %d", len(p.active))
+	if p.snapshot != nil {
+		if s, ok := p.snapshot(); ok {
+			detail = fmt.Sprintf("等待 %d  占用 %d/%d  已登录 %d  等回显 %d  持久化 %d  任务 %d  已发命令 %d", s.Waiting, s.Active, s.Parallel, s.Online, s.InFlight, s.Persisting, len(p.active), s.Commands)
+		}
+	}
+	line += fmt.Sprintf("  %s  耗时 %s", detail, time.Since(p.started).Truncate(time.Second))
 	var oldest time.Time
 	var host netip.Addr
 	for addr, started := range p.active {

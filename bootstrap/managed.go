@@ -14,9 +14,12 @@ import (
 
 // RootSettings is the complete schema of gatework.yml.
 type RootSettings struct {
-	Version            int     `yaml:"layout_version"`
-	DefaultEnvironment string  `yaml:"default_environment,omitempty"`
-	Logging            Logging `yaml:"logging,omitempty"`
+	Collect            CollectionDefaults `yaml:"collect,omitempty"`
+	SSH                Deadlines          `yaml:"ssh,omitempty"`
+	Freshness          Freshness          `yaml:"freshness,omitempty"`
+	Version            int                `yaml:"layout_version"`
+	DefaultEnvironment string             `yaml:"default_environment,omitempty"`
+	Logging            Logging            `yaml:"logging,omitempty"`
 }
 
 // Logging configures diagnostics independently from event and audit retention.
@@ -31,6 +34,9 @@ type Logging struct {
 }
 
 func (l Layout) Read(ctx context.Context) (RootSettings, error) {
+	if snapshot, ok := ctx.Value(rootKey{}).(rootSnapshot); ok && snapshot.layout == l {
+		return snapshot.settings, ctx.Err()
+	}
 	var s RootSettings
 	s.Logging.File.Size, s.Logging.File.Age, s.Logging.File.Backups = 50, 14, 10
 	if err := CheckManagedPath(l.root, l.ConfigFile()); err != nil {
@@ -47,11 +53,14 @@ func (l Layout) Read(ctx context.Context) (RootSettings, error) {
 	if err != nil {
 		return s, err
 	}
-	if DecodeYAML(body, &s) != nil {
+	if DecodeYAML(body, &s) != nil || policyScalars(body) != nil {
 		return s, fmt.Errorf("%w: %w", ErrConfig, FieldError("gatework.yml"))
 	}
 	if s.Version != LayoutVersion {
 		return s, fmt.Errorf("%w: %w，需要布局版本 %d", ErrConfig, FieldError("layout_version"), LayoutVersion)
+	}
+	if err := s.validateDefaults(); err != nil {
+		return s, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
 	if s.DefaultEnvironment != "" && !environmentName.MatchString(s.DefaultEnvironment) {
 		return s, fmt.Errorf("%w: %w", ErrConfig, FieldError("default_environment"))
@@ -136,7 +145,7 @@ func (l Layout) CheckEnvironment(name string) error {
 			return FieldError("environment")
 		}
 	}
-	if err := l.checkPaths(true, l.LeaseRoot(), filepath.Join(l.LeaseRoot(), "leases"), p.Config(),
+	if err := l.checkPaths(true, p.AdmissionDir(), l.LeaseRoot(), filepath.Join(l.LeaseRoot(), "leases"), p.Config(),
 		p.Secrets(), p.Artifacts(), p.SharedCache(), p.SharedConfigurations(), p.SharedSnapshots()); err != nil {
 		return err
 	}
@@ -239,15 +248,59 @@ func (e Env) managedProfile(ctx context.Context, explicit, configured string) (s
 	if err = CheckManagedPath(l.root, file); err != nil {
 		return "", "", nil, err
 	}
-	body, ok, err := ReadFile(ctx, file, source == "default")
+	body, ok, err := readEnvironmentDocument(ctx, file, source == "default")
 	if err != nil {
 		return name, source, nil, fmt.Errorf("%w: environment %s: %w", ErrConfig, name, err)
 	}
 	if !ok {
 		return name, source, nil, nil
 	}
+	root, err := l.Read(ctx)
+	if err != nil {
+		return name, source, nil, err
+	}
+	var raw map[string]yaml.Node
+	if yaml.Unmarshal(body, &raw) != nil || policyScalars(body) != nil {
+		return name, source, nil, ErrConfig
+	}
+	for _, key := range []string{"runtime_ttl", "config_ttl", "parallel", "timeout"} {
+		if _, ok := raw[key]; ok {
+			return name, source, nil, FieldError(key)
+		}
+	}
 	profile, err := e.decodeEnvironment(body, name, source, file)
-	return name, source, profile, err
+	if err != nil {
+		return name, source, nil, err
+	}
+	profile.loginSet = profile.SSH.LoginTimeout != 0
+	profile.commandSet = profile.SSH.CommandTimeout != 0
+	if ssh, ok := raw["ssh"]; ok {
+		var fields map[string]yaml.Node
+		if ssh.Decode(&fields) != nil {
+			return name, source, nil, FieldError("ssh")
+		}
+		if _, ok = fields["login_timeout"]; ok && !profile.loginSet {
+			return name, source, nil, FieldError("ssh.login_timeout")
+		}
+		if _, ok = fields["command_timeout"]; ok && !profile.commandSet {
+			return name, source, nil, FieldError("ssh.command_timeout")
+		}
+	}
+	if err = profile.applyDefaults(root); err != nil {
+		return name, source, nil, fmt.Errorf("%w: %w", ErrConfig, err)
+	}
+	return name, source, profile, nil
+}
+
+func readEnvironmentDocument(ctx context.Context, file string, optional bool) ([]byte, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	snapshot, ok := ctx.Value(environmentSnapshotKey{}).(environmentSnapshot)
+	if ok && snapshot.file == file {
+		return snapshot.body, true, nil
+	}
+	return ReadFile(ctx, file, optional)
 }
 
 // CheckModuleSettings prevents module documents from selecting another
@@ -257,9 +310,61 @@ func CheckModuleSettings(body []byte) error {
 	if err := yaml.Unmarshal(body, &refs); err != nil {
 		return ErrConfig
 	}
-	for _, k := range []string{"environment", "environments"} {
+	for _, k := range []string{"environment", "environments", "parallel", "workers", "timeout", "ssh", "collect", "freshness", "config_ttl", "runtime_ttl", "device_timeout", "max_parallel"} {
 		if _, ok := refs[k]; ok {
 			return FieldError(k)
+		}
+	}
+	return nil
+}
+
+// Reject nulls and implicit float-to-int conversions in quota fields.
+// KnownFields still validates the complete schema and rejects duplicate keys.
+func policyScalars(body []byte) error {
+	var raw map[string]yaml.Node
+	if err := yaml.Unmarshal(body, &raw); err != nil {
+		return ErrConfig
+	}
+	for _, section := range []string{"collect", "freshness", "ssh"} {
+		node, ok := raw[section]
+		if !ok {
+			continue
+		}
+		if node.Kind != yaml.MappingNode {
+			return FieldError(section)
+		}
+		if err := checkPolicyNode(&node, section); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkPolicyNode(n *yaml.Node, section string) error {
+	for i := 0; i+1 < len(n.Content); i += 2 {
+		k, v := n.Content[i].Value, n.Content[i+1]
+		if v.Kind == yaml.AliasNode || k == "<<" {
+			return FieldError(section)
+		}
+		if v.Kind == yaml.MappingNode {
+			if err := checkPolicyNode(v, section); err != nil {
+				return err
+			}
+			continue
+		}
+		switch k {
+		case "parallel", "max_parallel":
+			if v.ShortTag() != "!!int" {
+				return FieldError(section)
+			}
+		case "device_timeout", "command_timeout", "login_timeout", "runtime", "running_config":
+			if v.ShortTag() != "!!str" {
+				return FieldError(section)
+			}
+		default:
+			if section == "collect" && v.ShortTag() == "!!null" {
+				return FieldError(section)
+			}
 		}
 	}
 	return nil

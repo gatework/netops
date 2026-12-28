@@ -67,6 +67,29 @@ func ListBatches(ctx context.Context, path string, ref CollectionRef, limit int)
 	return listBatches(ctx, path, ref, limit, nil)
 }
 
+// DescribeBatch returns a single pinned run with authenticated member headers,
+// without reading raw command bodies or consulting the latest projection.
+func DescribeBatch(ctx context.Context, path string, ref CollectionRef) (BatchSummary, error) {
+	if ref.ID == "" {
+		return BatchSummary{}, ErrReplayUnavailable
+	}
+	page := []BatchSummary{{ID: ref.ID}}
+	err := Read(ctx, path, func(db *sql.DB) error {
+		if err := privateScope(ctx, db, ref); err != nil {
+			return err
+		}
+		b := &page[0]
+		if err := db.QueryRowContext(ctx, "SELECT started_at,finished_at FROM collections WHERE module=? AND collection_id=?", ref.Module, ref.ID).Scan(&b.Started, &b.Finished); err != nil {
+			return fmt.Errorf("environment: describe batch: %w", err)
+		}
+		return countMembers(ctx, db, page, nil)
+	})
+	if err != nil {
+		return BatchSummary{}, err
+	}
+	return page[0], nil
+}
+
 // ListMembers uses historical inventory for the selected run. Never join
 // current device fields onto an older acquisition.
 func ListMembers(ctx context.Context, path string, ref CollectionRef, offset, limit int) ([]MemberSummary, error) {

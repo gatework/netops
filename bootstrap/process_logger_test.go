@@ -32,7 +32,7 @@ func TestManagedLogs(t *testing.T) {
 	if err := (ProcessOptions{Command: "summary"}).Start("wireless"); err == nil {
 		t.Fatal("unknown layout")
 	}
-	initRoot("layout_version: 3\nlogging:\n  file: {enabled: true, max_size_mb: 1}\n")
+	initRoot("layout_version: 4\nlogging:\n  file: {enabled: true, max_size_mb: 1}\n")
 	if err := (ProcessOptions{Command: "summary"}).Start("wireless"); err != nil {
 		t.Fatal(err)
 	}

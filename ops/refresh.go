@@ -64,7 +64,9 @@ type Refreshed struct {
 // Read delivers each bounded group of refreshed devices to consume in device order.
 // The callback may discard raw captures after processing the group. If the
 // context ends, later groups report cancelled receipts without opening sessions.
-// Returning an error from consume stops delivery.
+// Live reads with a uniform profile may start the next group while the
+// previous one completes. Returning an error cancels any outstanding work
+// and stops delivery.
 func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) error {
 	if consume == nil || r.Probes == nil || r.Snapshots == nil {
 		return fmt.Errorf("ops: read: missing dependency")
@@ -86,6 +88,10 @@ func Read(ctx context.Context, r RefreshRequest, consume func(Refreshed) error) 
 	if r.OnPlan != nil && len(devices) > width {
 		r.notifyReadPlan(ctx, devices)
 		r.OnPlan = nil
+	}
+	if r.Policy.Mode == cache.ModeLive && r.ReadProbes == nil && width > 1 && len(devices) > width {
+		r.Devices = devices
+		return r.streamLive(ctx, consume)
 	}
 	var result error
 	for group := range slices.Chunk(devices, width) {
@@ -339,7 +345,35 @@ func (r RefreshRequest) live(ctx context.Context, now func() time.Time) (Refresh
 		r.OnPlan(len(r.Devices))
 	}
 	var receipts []cache.Receipt
-	rep, err := collect(ctx, CollectRequest{OnReceipt: func(v cache.Receipt) { receipts = append(receipts, v) }, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now}, true)
+	req := r.liveRequest(now, func(v cache.Receipt) { receipts = append(receipts, v) })
+	rep, err := collect(ctx, req, true)
+	return r.liveResults(now, rep, receipts, err)
+}
+
+func (r RefreshRequest) liveRequest(now func() time.Time, onReceipt func(cache.Receipt)) CollectRequest {
+	return CollectRequest{OnReceipt: onReceipt, Notify: r.Notify, Devices: r.Devices, Dimensions: r.Dimensions, Probes: r.Probes, Dialer: r.Dialer, Snapshots: r.Snapshots, Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, OnCapture: r.OnCapture, RequireIdentity: r.RequireIdentity, Now: now}
+}
+
+func (r RefreshRequest) streamLive(ctx context.Context, consume func(Refreshed) error) error {
+	if r.Dialer == nil {
+		r.Dialer = noCredentials{}
+	}
+	now := clock(r.Now)
+	var receipts []cache.Receipt
+	req := r.liveRequest(now, func(v cache.Receipt) { receipts = append(receipts, v) })
+	var result error
+	_, err := executeCollection(ctx, req, now, func(ctx context.Context, d device.Device) (capture.Capture, cache.Receipt, error) {
+		return collectOne(ctx, req, d, now, true)
+	}, func(rep batch.Report[capture.Capture]) error {
+		out, err := r.liveResults(now, rep, receipts, nil)
+		receipts = nil
+		result = errors.Join(result, err)
+		return consume(out)
+	})
+	return errors.Join(result, err)
+}
+
+func (r RefreshRequest) liveResults(now func() time.Time, rep batch.Report[capture.Capture], receipts []cache.Receipt, err error) (Refreshed, error) {
 	out := Refreshed{Rounds: []batch.Summary{rep.Summary()}}
 	out.Receipts = receipts
 	for i, item := range rep.Results {

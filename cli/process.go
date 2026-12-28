@@ -42,6 +42,12 @@ func RunBoundCommandProcess(commands func() *cobra.Command, bind func(*cobra.Com
 // RunAppProcess is the native entry point for tools using the Gatework layout.
 // SDK callers keep RunCommandProcess and their explicitly injected settings.
 func RunAppProcess(app string, commands func() *cobra.Command, bind func(*cobra.Command), run func(context.Context) int) int {
+	return RunAppProcessArgs(app, os.Args[1:], commands, bind, run)
+}
+
+// RunAppProcessArgs runs one native CLI invocation. Multi-domain launchers
+// pass the argument tail directly without rewriting os.Args or booting twice.
+func RunAppProcessArgs(app string, args []string, commands func() *cobra.Command, bind func(*cobra.Command), run func(context.Context) int) int {
 	// Keep a broken stdout pipe on the normal write-error path. Stopping
 	// notification restores the caller's signal handling after this run.
 	brokenPipe := make(chan os.Signal, 1)
@@ -52,17 +58,19 @@ func RunAppProcess(app string, commands func() *cobra.Command, bind func(*cobra.
 	ctx = term.WithRequest(ctx)
 	var opts bootstrap.ProcessOptions
 	if app != "" {
-		opts = ProcessOptions(commands, os.Args[1:])
-		if opts.Command == "help" || opts.Command == "completion" || len(os.Args) == 1 {
+		opts = ProcessOptions(commands, args)
+		if opts.Command == "help" || opts.Command == "completion" || len(args) == 0 {
 			return term.RunQuiet(ctx, os.Stdin, os.Stderr, run)
 		}
-		if err := opts.Start(app); err != nil {
-			return startupFailure(ctx, commands, bind, err)
+		var err error
+		ctx, err = opts.StartContext(ctx, app)
+		if err != nil {
+			return startupFailure(ctx, args, commands, bind, err)
 		}
 	}
-	log, closeLog, err := opts.Logger(os.Stderr, app, os.Getenv("GATEWORK_LOG_LEVEL"))
+	log, closeLog, err := opts.LoggerContext(ctx, os.Stderr, app, os.Getenv("GATEWORK_LOG_LEVEL"))
 	if err != nil {
-		return startupFailure(ctx, commands, bind, err)
+		return startupFailure(ctx, args, commands, bind, err)
 	}
 	defer closeLog()
 	return withLog(ctx, log, func(ctx context.Context) int { return term.RunQuiet(ctx, os.Stdin, os.Stderr, run) })
@@ -70,13 +78,13 @@ func RunAppProcess(app string, commands func() *cobra.Command, bind func(*cobra.
 
 // Startup failures must use the same schema as a successfully dispatched
 // command. Only fixed field names may be included in a machine response.
-func startupFailure(ctx context.Context, commands func() *cobra.Command, bind func(*cobra.Command), err error) int {
+func startupFailure(ctx context.Context, args []string, commands func() *cobra.Command, bind func(*cobra.Command), err error) int {
 	root := &cobra.Command{}
 	if commands != nil {
 		root = commands()
 	}
 	field, _ := errors.AsType[bootstrap.FieldError](err)
-	if !MachineOutput(root, os.Args[1:]) {
+	if !MachineOutput(root, args) {
 		if field == "GATEWORK_LOG_LEVEL" {
 			_, _ = fmt.Fprintln(os.Stderr, invalidLogLevel)
 		} else {
@@ -86,7 +94,7 @@ func startupFailure(ctx context.Context, commands func() *cobra.Command, bind fu
 	}
 	output := term.NewCommandOutput(os.Stdout)
 	output.SetRequestID(term.RequestID(ctx))
-	output.Failure(startupSchema(root, os.Args[1:], bind), term.Issue{Code: "invalid_config", Field: string(field)})
+	output.Failure(startupSchema(root, args, bind), term.Issue{Code: "invalid_config", Field: string(field)})
 	code := term.ExitUsage
 	output.Finish(&code)
 	return code
@@ -125,6 +133,9 @@ func ProcessOptions(commands func() *cobra.Command, args []string) bootstrap.Pro
 	} else if version, _ := flags.GetBool("version"); version && cmd == root {
 		opts.Command = "version"
 	}
+	live, _ := flags.GetBool("live")
+	collect, _ := flags.GetBool("collect")
+	opts.Acquisition = live || collect
 	opts.EnvironmentSet = flags.Changed("environment")
 	if opts.EnvironmentSet {
 		opts.Environment, _ = flags.GetString("environment")

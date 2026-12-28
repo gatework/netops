@@ -29,15 +29,11 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 			helpErr = fmt.Errorf("%w: 未知帮助主题 %s %s", ErrUsage, cmd.CommandPath(), term.SingleLine(cmd.Flags().Arg(0)))
 			return
 		}
-		description := strings.TrimSpace(cmd.Long)
-		if description == "" {
-			description = cmd.Short
-		}
-		if machineHelp(cmd) {
-			SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
-			helpErr = writeHelp(out, cmd, description)
+		if handled, err := WriteMachineHelp(cmd); handled {
+			helpErr = err
 			return
 		}
+		description := helpDescription(cmd)
 		if description != "" {
 			if _, err := fmt.Fprintln(out, description+"\n"); err != nil {
 				helpErr = err

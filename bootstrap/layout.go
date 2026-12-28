@@ -13,7 +13,7 @@ import (
 )
 
 // LayoutVersion versions managed directories independently of Go and SQL schemas.
-const LayoutVersion = 3
+const LayoutVersion = 4
 
 // Layout identifies an installation. ResolveLayout does not create or read files.
 type Layout struct{ root string }

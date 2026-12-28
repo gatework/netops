@@ -145,12 +145,8 @@ func LockShared(ctx context.Context, path string, timeout time.Duration) (io.Clo
 }
 
 func lock(ctx context.Context, path string, timeout time.Duration, try func(*flock.Flock, context.Context, time.Duration) (bool, error)) (io.Closer, error) {
-	info, statErr := os.Lstat(path)
-	switch {
-	case statErr == nil && !info.Mode().IsRegular():
-		return nil, fmt.Errorf("%w: lock must be a regular file", ErrUnsafe)
-	case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
-		return nil, statErr
+	if err := checkLock(path); err != nil {
+		return nil, err
 	}
 	if timeout <= 0 {
 		timeout = 5 * time.Second
@@ -171,3 +167,38 @@ func lock(ctx context.Context, path string, timeout time.Duration, try func(*flo
 // Lock satisfies io.Closer through Close; the compile-time check keeps the
 // flock dependency honest.
 var _ io.Closer = (*flock.Flock)(nil)
+
+// TryLock attempts Lock without waiting. A nil lock and nil error means the
+// file is busy. Never unlink a reusable slot file, even after closing it.
+func TryLock(path string) (io.Closer, error) {
+	return tryLock(path, (*flock.Flock).TryLock)
+}
+
+// TryReadLock inspects an existing owner's lock without creating a file.
+// Concurrent observers never block each other.
+func TryReadLock(path string) (io.Closer, error) {
+	return tryLock(path, (*flock.Flock).TryRLock, flock.SetFlag(os.O_RDONLY))
+}
+
+func tryLock(path string, try func(*flock.Flock) (bool, error), opt ...flock.Option) (io.Closer, error) {
+	if err := checkLock(path); err != nil {
+		return nil, err
+	}
+	l := flock.New(path, append(opt, flock.SetPermissions(0o600))...)
+	ok, err := try(l)
+	if err != nil || !ok {
+		return nil, err
+	}
+	return l, nil
+}
+
+func checkLock(path string) error {
+	info, statErr := os.Lstat(path)
+	switch {
+	case statErr == nil && !info.Mode().IsRegular():
+		return fmt.Errorf("%w: lock must be a regular file", ErrUnsafe)
+	case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
+		return statErr
+	}
+	return nil
+}

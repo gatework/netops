@@ -17,52 +17,66 @@ type ProcessOptions struct {
 	Command        string
 	Environment    string
 	EnvironmentSet bool
+	Acquisition    bool
 }
 
 // Start binds a native executable before constructing any runtime.
 // Libraries and request handlers use the injected Env and never call it.
 func (o ProcessOptions) Start(app string) error {
+	_, err := o.StartContext(context.Background(), app)
+	return err
+}
+
+// StartContext binds the executable once. All later reads for this layout,
+// including process logging, use the same validated root settings.
+func (o ProcessOptions) StartContext(ctx context.Context, app string) (context.Context, error) {
 	home, _ := os.UserHomeDir()
 	e := Env{App: app, Home: home, Environ: Environ(os.Environ())}
 	l, err := ResolveLayout(e)
 	if err != nil {
-		return err
+		return ctx, err
 	}
 	if !environmentName.MatchString(app) || app == "shared" {
-		return FieldError("module")
+		return ctx, FieldError("module")
 	}
 	if err = os.Setenv("GATEWORK_HOME", l.Root()); err != nil {
-		return err
+		return ctx, err
 	}
 	if err = os.Setenv("GATEWORK_MODULE", app); err != nil {
-		return err
+		return ctx, err
 	}
 	cmd := o.Command
 	if cmd == "help" || cmd == "version" || cmd == "" && app != "net-mcp" {
-		return nil
+		return ctx, nil
 	}
 	env := e.Environ["GATEWORK_ENVIRONMENT"]
 	if o.EnvironmentSet {
 		env = o.Environment
 	}
 	if (o.EnvironmentSet || env != "") && !environmentName.MatchString(env) {
-		return FieldError("environment")
+		return ctx, FieldError("environment")
 	}
-	s, err := l.processSettings(cmd, e)
+	s, err := l.processSettings(ctx, cmd, e)
 	if err != nil {
-		return err
+		return ctx, err
+	}
+	if s.Version == LayoutVersion {
+		ctx = WithRootSettings(ctx, l, s)
 	}
 	if env == "" && s.DefaultEnvironment != "default" {
 		env = s.DefaultEnvironment
 	}
 	if !preview(cmd) {
-		if err = l.preflight(app, cmd, env); err != nil {
-			return err
+		if o.Acquisition {
+			cmd = "collect"
+		}
+		if ctx, err = l.preflight(ctx, app, cmd, env); err != nil {
+			return ctx, err
 		}
 	}
 	if env != "" {
 		if err = os.Setenv("GATEWORK_ENVIRONMENT", env); err != nil {
-			return err
+			return ctx, err
 		}
 	}
 	level := cmp.Or(e.Environ["GATEWORK_LOG_LEVEL"], s.Logging.Level)
@@ -70,9 +84,9 @@ func (o ProcessOptions) Start(app string) error {
 		level = "info"
 	}
 	if level != "" {
-		return os.Setenv("GATEWORK_LOG_LEVEL", level)
+		return ctx, os.Setenv("GATEWORK_LOG_LEVEL", level)
 	}
-	return nil
+	return ctx, nil
 }
 
 func preview(cmd string) bool {
@@ -83,7 +97,7 @@ func preview(cmd string) bool {
 	return false
 }
 
-func (l Layout) processSettings(cmd string, e Env) (RootSettings, error) {
+func (l Layout) processSettings(ctx context.Context, cmd string, e Env) (RootSettings, error) {
 	if !preview(cmd) {
 		for _, key := range []string{"GATEWORK_CONFIG_HOME", "GATEWORK_DATA_HOME", "GATEWORK_COLLECTIONS_DIR", "GATEWORK_LEASES_DIR", "WIRELESS_CACHE", "NETOPS_DIRECTORY", "EXPECT_RECORD_DIR"} {
 			if e.Environ[key] != "" {
@@ -91,7 +105,7 @@ func (l Layout) processSettings(cmd string, e Env) (RootSettings, error) {
 			}
 		}
 	}
-	s, err := l.Read(context.Background())
+	s, err := l.Read(ctx)
 	switch {
 	case err == nil:
 		return s, nil
@@ -105,23 +119,41 @@ func (l Layout) processSettings(cmd string, e Env) (RootSettings, error) {
 	}
 }
 
-func (l Layout) preflight(app, cmd, env string) error {
+type environmentSnapshotKey struct{}
+type environmentSnapshot struct {
+	file string
+	body []byte
+}
+
+func (l Layout) preflight(ctx context.Context, app, cmd, env string) (context.Context, error) {
 	name := cmp.Or(env, "default")
 	if err := l.CheckEnvironment(name); err != nil {
-		return err
+		return ctx, err
 	}
 	if err := l.CheckModule(name, app); err != nil {
-		return err
+		return ctx, err
 	}
-	if env != "" && !strings.HasPrefix(cmd, "settings.") {
-		p, _ := l.Environment(env)
-		file := filepath.Join(p.Config(), "environment.yml")
-		if err := CheckManagedPath(l.root, file); err != nil {
-			return err
-		}
+	// A foreground collection requires an actual environment, including
+	// when the root selects "default". Keep service requests independent.
+	collect := cmd == "collect" || cmd == "watch" || cmd == "backup.run" || cmd == "exec.run" ||
+		cmd == "backup.remote" || cmd == "backup.tftp" || cmd == "cache.refresh" || strings.HasSuffix(cmd, ".retry-submit")
+	if strings.HasPrefix(cmd, "settings.") || env == "" && !collect {
+		return ctx, nil
+	}
+	p, _ := l.Environment(name)
+	file := filepath.Join(p.Config(), "environment.yml")
+	if err := CheckManagedPath(l.root, file); err != nil {
+		return ctx, err
+	}
+	if !collect {
 		if _, err := os.Stat(file); err != nil {
-			return fmt.Errorf("%w: %w，所选环境缺少 config/environment.yml", ErrConfig, FieldError("environment"))
+			return ctx, fmt.Errorf("%w: %w，所选环境缺少 config/environment.yml", ErrConfig, FieldError("environment"))
 		}
+		return ctx, nil
 	}
-	return nil
+	body, _, err := ReadFile(ctx, file, false)
+	if err != nil {
+		return ctx, fmt.Errorf("%w: %w，无法读取 config/environment.yml: %w", ErrConfig, FieldError("environment"), err)
+	}
+	return context.WithValue(ctx, environmentSnapshotKey{}, environmentSnapshot{file, body}), nil
 }

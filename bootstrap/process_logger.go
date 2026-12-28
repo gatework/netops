@@ -25,12 +25,17 @@ func ProcessLogger(w io.Writer, app, level string) (*slog.Logger, func(), error)
 // Logger shares the command identity parsed for Start. Settings diagnostics
 // and previews must never create files, regardless of flag placement.
 func (o ProcessOptions) Logger(w io.Writer, app, level string) (*slog.Logger, func(), error) {
+	return o.LoggerContext(context.Background(), w, app, level)
+}
+
+// LoggerContext reuses the invocation snapshot bound by StartContext.
+func (o ProcessOptions) LoggerContext(ctx context.Context, w io.Writer, app, level string) (*slog.Logger, func(), error) {
 	nop := func() {}
 	log, err := OperationLogger(w, level)
 	if err != nil {
 		return nil, nop, fmt.Errorf("%w: %w", err, FieldError("GATEWORK_LOG_LEVEL"))
 	}
-	if !log.Enabled(context.Background(), slog.LevelError) || os.Getenv("GATEWORK_HOME") == "" {
+	if !log.Enabled(ctx, slog.LevelError) || os.Getenv("GATEWORK_HOME") == "" {
 		return log, nop, nil
 	}
 	var severity slog.Level
@@ -50,7 +55,7 @@ func (o ProcessOptions) Logger(w io.Writer, app, level string) (*slog.Logger, fu
 	if err != nil {
 		return log, nop, err
 	}
-	s, err := l.Read(context.Background())
+	s, err := l.Read(ctx)
 	if err != nil {
 		return log, nop, err
 	}
