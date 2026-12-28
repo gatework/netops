@@ -43,8 +43,27 @@ func SetResultSchema(cmd *cobra.Command, schema string) {
 	}
 	cmd.Annotations["gatework.dev/result-schema"] = schema
 }
+
+// SetPreviewSchema declares the operation served by --dry-run. It applies
+// before command validation, so failed previews cannot look like execution.
+func SetPreviewSchema(cmd *cobra.Command, schema string) {
+	if cmd.Annotations == nil {
+		cmd.Annotations = map[string]string{}
+	}
+	cmd.Annotations["gatework.dev/preview-schema"] = schema
+}
+
 func resultSchema(cmd *cobra.Command) string {
-	if schema := cmd.Annotations["gatework.dev/result-schema"]; schema != "" {
+	preview, _ := cmd.Flags().GetBool("dry-run")
+	return variantSchema(cmd, preview)
+}
+
+func variantSchema(cmd *cobra.Command, preview bool) string {
+	schema := cmd.Annotations["gatework.dev/result-schema"]
+	if dry := cmd.Annotations["gatework.dev/preview-schema"]; dry != "" && preview && schema != cmd.Root().Name()+".help.v1" {
+		return dry
+	}
+	if schema != "" {
 		return schema
 	}
 	path := strings.ReplaceAll(cmd.CommandPath(), " ", ".")

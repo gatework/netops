@@ -260,6 +260,11 @@ func Receipt(d device.Device, p Probes, dims []evidence.Dimension, c capture.Cap
 			if !ok {
 				cr.Source = cache.SourceUnavailable
 				cr.Failure = r.Failure
+				// Retain the negative identity proof even when the body was
+				// rejected. Command, dimension and member must agree on replay.
+				if cr.Failure == failure.CodeDrifted {
+					cr.Identity = cache.IdentityMismatch
+				}
 				if cr.Failure == "" {
 					cr.Failure = failure.CodeIncomplete
 				}

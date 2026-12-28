@@ -12,7 +12,7 @@ func (r currentResult) links(q query) []link {
 	if r.NextOffset == 0 {
 		return nil
 	}
-	args := object{"limit": q.Limit, "offset": r.NextOffset}
+	args := object{"limit": q.Limit, "offset": r.NextOffset, "revision": r.Revision}
 	if q.DeviceKey != "" {
 		args["device_key"] = q.DeviceKey
 	}
@@ -35,7 +35,7 @@ func (b batches) links(q query) []link {
 
 func (m members) links(q query) []link {
 	var next []link
-	if len(m.Members) == 1 {
+	if len(m.Members) == 1 && !m.Members[0].IdentityConflict() {
 		next = append(next, link{"model", object{"collection_id": m.CollectionID, "device_key": m.Members[0].Key}})
 	}
 	if m.NextOffset > 0 {

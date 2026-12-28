@@ -29,7 +29,7 @@ func (r Request) Proofs() []cache.CommandReceipt { return slices.Clone(r.proofs)
 // Reference returns an observation ID for a verified one-based capture step.
 // An unsuccessful step can never be promoted into supporting evidence.
 func (r Request) Reference(step int) (string, bool) {
-	if step < 1 || step > len(r.proofs) {
+	if step < 1 || step > len(r.proofs) || r.Member.Receipt.IdentityConflict() {
 		return "", false
 	}
 	p := r.proofs[step-1]
@@ -68,6 +68,9 @@ func (r Request) Select(commands []string) (capture.Capture, []string, []string)
 	c := r.Member.Capture
 	out := c
 	out.Outputs = nil
+	if r.Member.Receipt.IdentityConflict() {
+		return out, nil, []string{"identity_mismatch"}
+	}
 	proofs := r.proofs
 	var err error
 	if proofs == nil {
@@ -189,6 +192,11 @@ func project[T any](ctx context.Context, q query, tables []string, decode func(c
 	m, err := environment.PinnedMember(ctx, q.path, q.CollectionRef, q.DeviceKey)
 	if err != nil {
 		return out, nil, nil, err
+	}
+	// A private pinned read preserves contradictions for investigation.
+	// They must not reach any public table, even through a custom decoder.
+	if m.Receipt.IdentityConflict() {
+		return out, nil, []string{"identity_mismatch"}, nil
 	}
 	if m.Receipt.Source.Available() {
 		out.Source = string(m.Receipt.Source)

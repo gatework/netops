@@ -69,7 +69,7 @@ func (s *identityPeer) Collect(_ context.Context, commands []string, _ *budget.B
 
 func TestSelectedObservationIdentity(t *testing.T) {
 	t.Parallel()
-	for _, first := range []cache.IdentityStatus{cache.IdentityMismatch, cache.IdentityMatched, cache.IdentityUnavailable} {
+	for _, first := range []cache.IdentityStatus{cache.IdentityMatched, cache.IdentityUnavailable} {
 		t.Run(string(first), func(t *testing.T) {
 			t.Parallel()
 			ctx := t.Context()
@@ -96,7 +96,7 @@ func TestSelectedObservationIdentity(t *testing.T) {
 			session.identity = cache.IdentityMatched
 			combined := first
 			if first == cache.IdentityMatched {
-				session.identity, combined = cache.IdentityMismatch, cache.IdentityMismatch
+				session.identity, combined = cache.IdentityUnavailable, cache.IdentityUnavailable
 			}
 			mix := refresh(cache.ModeAuto, combined, 2, "clients", "aps")
 			cached, live := mix.Dimensions[0].Commands[0], mix.Dimensions[1].Commands[0]

@@ -111,6 +111,10 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 	if c.DeviceKey == "" && (r.RequireIdentity || otherDevice) {
 		return e
 	}
+	if conflictingCapture(c) {
+		e.readErr = errors.Join(e.readErr, failure.New(failure.CodeDrifted, "ops: stored session identity"))
+		return e
+	}
 	e.capture = c
 	e.Recorded = recordedBy(r.Probes, d, c, r.Dimensions, now)
 	if r.Eligible != nil && r.Policy.Mode == cache.ModeAuto {
@@ -131,6 +135,9 @@ func (r RefreshRequest) inspect(ctx context.Context, d device.Device, now time.T
 // required commands of its dimension were verified by inspect. In particular,
 // a bad timestamp or a rejected semantic check cannot become a fallback.
 func (r RefreshRequest) chooseAuto(e storedDevice, decision cache.Decision, result batch.Result[capture.Capture], current cache.Receipt) (capture.Capture, map[string]cache.Source, map[evidence.Dimension]cache.Source) {
+	if current.IdentityConflict() {
+		return capture.Capture{}, nil, nil
+	}
 	d := e.Device
 	sources := make(map[string]cache.Source)
 	stored := make(map[string]bool)

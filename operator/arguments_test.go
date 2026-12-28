@@ -81,15 +81,15 @@ func TestSelectorRoutePreservesScope(t *testing.T) {
 	op := operator.Operation{
 		ID: "fixture.refresh",
 		InputSchema: map[string]any{"type": "object", "properties": map[string]any{
-			"environment": map[string]any{"type": "string"}, "select": values, "exclude": values, "filter": map[string]any{"type": "string"},
+			"environment": map[string]any{"type": "string"}, "select": values, "exclude": values, "dimension": values, "filter": map[string]any{"type": "string"},
 		}},
 	}
 	route := []string{"suite", "evidence", op.ID}
 	bound := op.WithSelectorRoute(route...)
 	route[0] = "changed"
-	args := map[string]any{"environment": "lab", "select": []any{"id=a", "id=b"}, "exclude": []any{"id=b"}}
+	args := map[string]any{"environment": "lab", "select": []any{"id=a", "id=b"}, "exclude": []any{"id=b"}, "dimension": []string{"mac", "arp"}}
 	got, err := bound.CommandLine(args)
-	want := []string{"suite", "evidence", op.ID, "--json", "--environment=lab", "--select=id=a", "--select=id=b", "--exclude=id=b"}
+	want := []string{"suite", "evidence", op.ID, "--json", "--environment=lab", "--select=id=a", "--select=id=b", "--exclude=id=b", "--dimension=mac", "--dimension=arp"}
 	if err != nil || !reflect.DeepEqual(got, want) || len(op.Route) != 0 {
 		t.Fatal(got, err)
 	}

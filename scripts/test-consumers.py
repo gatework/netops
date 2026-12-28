@@ -68,6 +68,28 @@ func TestBuild(t *testing.T) {
     def test_standalone(self):
         self.check("release", "netops")
 
+    def test_auxiliary_inventories(self):
+        for name in ("go-standards", "bam", "go-zabbix", "go-netdisco"):
+            d = self.root / name
+            d.mkdir()
+            (d / "go.mod").write_text(f"module github.com/gatework/{name}\n\ngo 1.27.0\n")
+            (d / "fixture.go").write_text("package fixture\n")
+            with (self.app / "go.mod").open("a") as mod:
+                mod.write(f"require github.com/gatework/{name} v0.1.0\n")
+        self.check("isolated", "netops-cli")
+        report = (self.root / "report" / "report.json").read_text()
+        for name in ("go-standards", "bam", "go-zabbix", "go-netdisco"):
+            self.assertIn(name, report)
+
+    def test_unregistered_dependency(self):
+        with (self.app / "go.mod").open("a") as mod:
+            mod.write("require github.com/gatework/unknown v1.0.0\n")
+        self.check("isolated", "netops-cli", "unregistered suite module")
+
+    def test_wrong_edition(self):
+        (self.app / "go.mod").write_text("module github.com/gatework/netops-cli\n\ngo 1.26.0\n")
+        self.check("release", "netops-cli", "expected go 1.27.0")
+
     def test_forbids_v1(self):
         with (self.app / "go.mod").open("a") as mod:
             mod.write("require github.com/gatework/netops v1.3.0\n")

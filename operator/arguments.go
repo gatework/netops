@@ -102,7 +102,7 @@ func invalidArguments(schema, args map[string]any) error {
 	return argumentIssue("", "constraint")
 }
 
-// WithSelectorRoute binds a provider's environment and device selectors to
+// WithSelectorRoute binds a provider's environment, device and dimension selectors to
 // a CLI route. It only renders commands. Invocation still uses the provider.
 func (op Operation) WithSelectorRoute(route ...string) Operation {
 	if len(route) < 2 {
@@ -110,7 +110,7 @@ func (op Operation) WithSelectorRoute(route ...string) Operation {
 	}
 	props, _ := op.InputSchema["properties"].(map[string]any)
 	b := &binding{command: slices.Clone(route[1:]), id: op.ID, fields: map[string]any{}}
-	for _, flag := range []boundFlag{{"environment", "string"}, {"select", "stringArray"}, {"exclude", "stringArray"}} {
+	for _, flag := range []boundFlag{{"environment", "string"}, {"select", "stringArray"}, {"exclude", "stringArray"}, {"dimension", "stringArray"}} {
 		if field, exists := props[flag.name]; exists {
 			b.fields[flag.name] = field
 			b.flags = append(b.flags, flag)

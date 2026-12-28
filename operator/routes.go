@@ -75,3 +75,15 @@ func BindRoute(cmd *cobra.Command, run Runner, route Route) (Operation, error) {
 	}
 	return bind(cmd, run, route), nil
 }
+
+// WithCommandRoute attaches an argv renderer to a provider operation. Keep
+// the original handler, schemas, authorization and projection metadata.
+func (op Operation) WithCommandRoute(cmd *cobra.Command, route Route) (Operation, error) {
+	bound, err := BindRoute(cmd, nil, route)
+	if err != nil {
+		return Operation{}, err
+	}
+	op.binding = bound.binding
+	op.Route = bound.Route
+	return op, nil
+}

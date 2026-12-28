@@ -1,6 +1,6 @@
 # netops 开发说明
 
-遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.3.0/STANDARD.md)；提交前运行 `make check`。
+遵循 [gatework Go 工程规范（go-standards/STANDARD.md）](https://github.com/gatework/go-standards/blob/v1.4.0/STANDARD.md)；提交前运行 `make check`。
 
 netops 是 fabric、wireless 等运维工具共用的领域内核，替代已冻结的 go-netops 与 parser（见 [docs/adr/0001-netops-kernel.md](docs/adr/0001-netops-kernel.md)）。设计见 [docs/design.md](docs/design.md)，术语见 [GLOSSARY.md](GLOSSARY.md)。
 

@@ -32,6 +32,12 @@ type MemberSummary struct {
 	Observations int          `json:"observations"`
 }
 
+// IdentityConflict flags members whose device identity cannot support a
+// public model. A failure of one command may still leave other tables usable.
+func (m MemberSummary) IdentityConflict() bool {
+	return m.Failure == failure.CodeDrifted
+}
+
 func privateScope(ctx context.Context, db *sql.DB, ref CollectionRef) error {
 	if err := checkPrivate(ctx, db, ref.Environment); err != nil {
 		return err
@@ -58,35 +64,7 @@ func ListBatches(ctx context.Context, path string, ref CollectionRef, limit int)
 	if limit < 1 || limit > 101 {
 		return nil, errors.New("environment: invalid batch limit")
 	}
-	out := make([]BatchSummary, 0, limit)
-	err := Read(ctx, path, func(db *sql.DB) error {
-		if err := privateScope(ctx, db, ref); err != nil {
-			return err
-		}
-		rows, err := db.QueryContext(ctx, `SELECT collection_id,started_at,finished_at,
-    (SELECT count(*) FROM members m WHERE m.collection_id=c.collection_id),
-    (SELECT count(*) FROM members m WHERE m.collection_id=c.collection_id AND failure<>'')
-   FROM collections c WHERE module=? AND (?='' OR
-   (coalesce(nullif(finished_at,''),started_at),collection_id) <
-   (SELECT coalesce(nullif(finished_at,''),started_at),collection_id FROM collections WHERE collection_id=?))
-   ORDER BY coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC LIMIT ?`, ref.Module, ref.ID, ref.ID, limit)
-		if err != nil {
-			return fmt.Errorf("environment: list batches: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var b BatchSummary
-			if err := rows.Scan(&b.ID, &b.Started, &b.Finished, &b.Members, &b.Failed); err != nil {
-				return fmt.Errorf("environment: read batch: %w", err)
-			}
-			out = append(out, b)
-		}
-		return rows.Err()
-	})
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
+	return listBatches(ctx, path, ref, limit, nil)
 }
 
 // ListMembers uses historical inventory for the selected run. Never join
@@ -100,28 +78,27 @@ func ListMembers(ctx context.Context, path string, ref CollectionRef, offset, li
 		if err := privateScope(ctx, db, ref); err != nil {
 			return err
 		}
-		rows, err := db.QueryContext(ctx, `SELECT m.device_key,p.device_json,m.source,m.failure,
+		const query = `SELECT m.device_key,` + headerColumns + `,
    (SELECT count(*) FROM observations o WHERE o.collection_id=m.collection_id AND o.device_key=m.device_key)
    FROM members m LEFT JOIN private_members p USING(collection_id,device_key)
-   WHERE m.collection_id=? ORDER BY m.device_key LIMIT ? OFFSET ?`, ref.ID, limit, offset)
+   WHERE m.collection_id=? ORDER BY m.device_key LIMIT ? OFFSET ?`
+		rows, err := db.QueryContext(ctx, query, ref.ID, limit, offset)
 		if err != nil {
 			return fmt.Errorf("environment: list members: %w", err)
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var m MemberSummary
-			var raw []byte
-			var d device.Device
-			if err := rows.Scan(&m.Key, &raw, &m.Source, &m.Failure, &m.Observations); err != nil {
+			var h memberHeader
+			fields := append([]any{&m.Key}, h.columns()...)
+			if err := rows.Scan(append(fields, &m.Observations)...); err != nil {
 				return fmt.Errorf("environment: read member: %w", err)
 			}
-			if json.Unmarshal(raw, &d) != nil || cache.DeviceKey(d, d.Labels["view"]) != m.Key || m.Failure != "" && !m.Failure.Valid() {
-				return errors.New("environment: invalid member metadata")
+			d, src, code, err := h.summary(ref.ID, m.Key)
+			if err != nil {
+				return err
 			}
-			if !m.Source.Available() {
-				m.Source = cache.SourceUnavailable
-			}
-			m.DeviceID, m.Platform = d.ID, d.Platform
+			m.DeviceID, m.Platform, m.Source, m.Failure = d.ID, d.Platform, src, code
 			out = append(out, m)
 		}
 		return rows.Err()
@@ -130,6 +107,26 @@ func ListMembers(ctx context.Context, path string, ref CollectionRef, offset, li
 		return nil, err
 	}
 	return out, nil
+}
+
+// Legacy collectors could publish a conflicting command without setting a
+// member failure. Derive the directory status without changing pinned history.
+func (h *memberHeader) summary(id, key string) (device.Device, cache.Source, failure.Code, error) {
+	m, err := h.verify(id, key)
+	if err != nil {
+		return device.Device{}, "", "", err
+	}
+	if m.Receipt.Failure != "" && !m.Receipt.Failure.Valid() {
+		return device.Device{}, "", "", integrityError("invalid_failure")
+	}
+	if m.Receipt.IdentityConflict() {
+		return m.Device, cache.SourceUnavailable, failure.CodeDrifted, nil
+	}
+	src := m.Receipt.Source
+	if !src.Available() {
+		src = cache.SourceUnavailable
+	}
+	return m.Device, src, m.Receipt.Failure, nil
 }
 
 // VerifiedMember contains command receipts aligned with the private outputs.
@@ -170,22 +167,56 @@ func ListScopedBatches(ctx context.Context, path string, ref CollectionRef, limi
 	if allow == nil || limit < 1 || limit > 101 {
 		return nil, ErrReplayUnavailable
 	}
+	return listBatches(ctx, path, ref, limit, allow)
+}
+
+func checkBatchCursor(ctx context.Context, db *sql.DB, ref CollectionRef, allow func(device.Device) bool) error {
+	if err := privateScope(ctx, db, ref); err != nil {
+		return err
+	}
+	if ref.ID == "" || allow == nil {
+		return nil
+	}
+	cursor := []BatchSummary{{ID: ref.ID}}
+	if err := countMembers(ctx, db, cursor, allow); err != nil {
+		return err
+	}
+	if cursor[0].Members == 0 {
+		return ErrReplayUnavailable
+	}
+	return nil
+}
+
+func listBatches(ctx context.Context, path string, ref CollectionRef, limit int, allow func(device.Device) bool) ([]BatchSummary, error) {
 	out := make([]BatchSummary, 0, limit)
 	err := Read(ctx, path, func(db *sql.DB) error {
-		if err := privateScope(ctx, db, ref); err != nil {
+		if err := checkBatchCursor(ctx, db, ref, allow); err != nil {
 			return err
 		}
-		rows, err := db.QueryContext(ctx, `SELECT c.collection_id, c.started_at, c.finished_at, m.device_key, m.failure, p.device_json
- FROM collections c JOIN members m USING(collection_id)
- JOIN private_members p USING(collection_id,device_key)
- WHERE c.module=? AND (?='' OR (coalesce(nullif(c.finished_at,''),c.started_at),c.collection_id) <=
- (SELECT coalesce(nullif(finished_at,''),started_at),collection_id FROM collections WHERE collection_id=?))
- ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,c.collection_id DESC`, ref.Module, ref.ID, ref.ID)
-		if err != nil {
-			return fmt.Errorf("environment: list scoped batches: %w", err)
+		pageSize := limit
+		for {
+			page, err := batchPage(ctx, db, ref, pageSize)
+			if err != nil || len(page) == 0 {
+				return err
+			}
+			if err := countMembers(ctx, db, page, allow); err != nil {
+				return err
+			}
+			for _, row := range page {
+				if allow == nil || row.Members > 0 {
+					out = append(out, row)
+					if len(out) == limit {
+						return nil
+					}
+				}
+			}
+			if len(page) < pageSize {
+				return nil
+			}
+			ref.ID = page[len(page)-1].ID
+			// Amortize cursor queries when most batches are outside the scope.
+			pageSize = min(101, pageSize*2)
 		}
-		defer rows.Close()
-		return readScopedBatches(rows, ref.ID, limit, allow, &out)
 	})
 	if err != nil {
 		return nil, err
@@ -193,47 +224,65 @@ func ListScopedBatches(ctx context.Context, path string, ref CollectionRef, limi
 	return out, nil
 }
 
-func readScopedBatches(rows *sql.Rows, before string, limit int, allow func(device.Device) bool, out *[]BatchSummary) error {
-	cursor := before
+// Sort only the small batch metadata. Read each page's verified headers
+// in one streaming query, never sorting private receipts or fetching bodies.
+func batchPage(ctx context.Context, db *sql.DB, ref CollectionRef, limit int) ([]BatchSummary, error) {
+	rows, err := db.QueryContext(ctx, `SELECT collection_id,started_at,finished_at
+ FROM collections WHERE module=? AND (?='' OR
+ (coalesce(nullif(finished_at,''),started_at),collection_id) <
+ (SELECT coalesce(nullif(finished_at,''),started_at),collection_id FROM collections WHERE collection_id=?))
+ ORDER BY coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC LIMIT ?`, ref.Module, ref.ID, ref.ID, limit)
+	if err != nil {
+		return nil, fmt.Errorf("environment: list batches: %w", err)
+	}
+	defer rows.Close()
+	page := make([]BatchSummary, 0, limit)
 	for rows.Next() {
 		var row BatchSummary
-		var key string
-		var code failure.Code
-		var raw []byte
-		if err := rows.Scan(&row.ID, &row.Started, &row.Finished, &key, &code, &raw); err != nil {
-			return err
+		if err := rows.Scan(&row.ID, &row.Started, &row.Finished); err != nil {
+			return nil, err
 		}
-		if cursor != "" && row.ID != cursor {
-			return ErrReplayUnavailable
-		}
-		if len(*out) == limit && (*out)[len(*out)-1].ID != row.ID {
-			break
-		}
-		var d device.Device
-		if json.Unmarshal(raw, &d) != nil || cache.DeviceKey(d, d.Labels["view"]) != key || code != "" && !code.Valid() {
-			return ErrReplayUnavailable
-		}
-		if !allow(d) {
-			continue
-		}
-		if row.ID == before {
-			cursor = ""
-			continue
-		}
-		if len(*out) == 0 || (*out)[len(*out)-1].ID != row.ID {
-			*out = append(*out, row)
-		}
-		last := &(*out)[len(*out)-1]
-		last.Members++
-		if code != "" {
-			last.Failed++
-		}
+		page = append(page, row)
 	}
-	if err := rows.Err(); err != nil {
+	return page, rows.Err()
+}
+
+func countMembers(ctx context.Context, db *sql.DB, page []BatchSummary, allow func(device.Device) bool) error {
+	ids := make([]string, len(page))
+	for i := range page {
+		ids[i] = page[i].ID
+	}
+	arg, err := json.Marshal(ids)
+	if err != nil {
 		return err
 	}
-	if cursor != "" {
-		return ErrReplayUnavailable
+	const query = `SELECT j.key,m.device_key,` + headerColumns + `
+ FROM json_each(?) j CROSS JOIN members m ON m.collection_id=j.value
+ LEFT JOIN private_members p USING(collection_id,device_key)`
+	rows, err := db.QueryContext(ctx, query, string(arg))
+	if err != nil {
+		return err
 	}
-	return nil
+	defer rows.Close()
+	for rows.Next() {
+		var index int
+		var key string
+		var h memberHeader
+		if err := rows.Scan(append([]any{&index, &key}, h.columns()...)...); err != nil {
+			return err
+		}
+		b := &page[index]
+		d, _, code, err := h.summary(b.ID, key)
+		if err != nil {
+			return err
+		}
+		if allow != nil && !allow(d) {
+			continue
+		}
+		b.Members++
+		if code != "" {
+			b.Failed++
+		}
+	}
+	return rows.Err()
 }

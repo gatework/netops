@@ -13,6 +13,7 @@ import (
 	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/evidence"
+	"github.com/gatework/netops/v2/failure"
 )
 
 // LoadMember reconstructs the verified evidence for a device in a pinned run.
@@ -81,15 +82,15 @@ func CurrentMembersFor(ctx context.Context, path, module string, targets []devic
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			var observations []string
-			v, err := loadMemberFor(ctx, db, ref[0], ref[1], dims, commands, &observations)
+			selection := memberSelection{dims: dims, commands: commands}
+			v, err := loadMemberFor(ctx, db, ref[0], ref[1], &selection)
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
 				v = VerifiedMember{}
 			}
-			out = append(out, MemberRead{Member: v.Member, CollectionID: ref[0], ObservationIDs: observations, DeviceKey: ref[1], Err: err})
+			out = append(out, MemberRead{Member: v.Member, CollectionID: ref[0], ObservationIDs: selection.ids, DeviceKey: ref[1], Err: err})
 		}
 		return ctx.Err()
 	})
@@ -140,7 +141,7 @@ func loadMember(ctx context.Context, db *sql.DB, id, key string) (Member, error)
 // Verify identities and proofs on every replay path, in the same SQLite
 // generation as the raw bytes. Never derive a receipt from those bytes.
 func loadVerifiedMember(ctx context.Context, db *sql.DB, id, key string) (VerifiedMember, error) {
-	return loadMemberFor(ctx, db, id, key, nil, nil, nil)
+	return loadMemberFor(ctx, db, id, key, nil)
 }
 
 // ReadReceipt verifies the pinned private member header in an existing Read
@@ -154,21 +155,38 @@ func ReadReceipt(ctx context.Context, db *sql.DB, id, key string) (cache.Receipt
 	return m.Receipt, nil
 }
 
+const headerColumns = "p.device_json,p.receipt_json,p.prompt,p.witness_sha256,m.source,m.failure," + coverageIndex
+
+type memberHeader struct {
+	device, receipt, coverage []byte
+	prompt, source, failure   string
+	digest                    evidence.Digest
+}
+
+func (h *memberHeader) columns() []any {
+	return []any{&h.device, &h.receipt, &h.prompt, &h.digest, &h.source, &h.failure, &h.coverage}
+}
+
 func readMemberHeader(ctx context.Context, db historyReader, id, key string) (Member, error) {
-	var m Member
-	var digest evidence.Digest
-	var device, receipt []byte
-	var source, failure string
-	if err := db.QueryRowContext(ctx, "SELECT device_json,receipt_json,prompt,witness_sha256,source,failure FROM private_members JOIN members USING(collection_id,device_key) WHERE collection_id=? AND device_key=?", id, key).Scan(&device, &receipt, &m.Capture.Prompt, &digest, &source, &failure); err != nil {
+	var h memberHeader
+	const query = "SELECT " + headerColumns + " FROM private_members p JOIN members m USING(collection_id,device_key) WHERE collection_id=? AND device_key=?"
+	if err := db.QueryRowContext(ctx, query, id, key).Scan(h.columns()...); err != nil {
 		return Member{}, fmt.Errorf("environment: replay member: %w", err)
 	}
-	if err := json.Unmarshal(device, &m.Device); err != nil {
+	return h.verify(id, key)
+}
+
+// Replays, current reads and rotation must authenticate exactly the same bytes.
+func (h *memberHeader) verify(id, key string) (Member, error) {
+	var m Member
+	m.Capture.Prompt = h.prompt
+	if err := json.Unmarshal(h.device, &m.Device); err != nil {
 		return Member{}, integrityError("invalid_identity")
 	}
-	if err := json.Unmarshal(receipt, &m.Receipt); err != nil {
+	if err := json.Unmarshal(h.receipt, &m.Receipt); err != nil {
 		return Member{}, integrityError("invalid_receipt")
 	}
-	if string(m.Receipt.Source) != source || string(m.Receipt.Failure) != failure {
+	if string(m.Receipt.Source) != h.source || string(m.Receipt.Failure) != h.failure {
 		return Member{}, integrityError("member_summary_mismatch")
 	}
 	if cache.DeviceKey(m.Device, m.Device.Labels["view"]) != key {
@@ -180,14 +198,35 @@ func readMemberHeader(ctx context.Context, db historyReader, id, key string) (Me
 	if err := checkCoverage(m.Receipt); err != nil {
 		return Member{}, err
 	}
-	if memberDigest(id, key, device, receipt, m.Capture.Prompt) != digest {
+	if memberDigest(id, key, h.device, h.receipt, h.prompt) != h.digest {
 		return Member{}, integrityError("member_integrity_mismatch")
+	}
+	if err := verifyCoverageIndex(&m.Receipt, h.coverage); err != nil {
+		return Member{}, err
 	}
 	m.Capture.Host, m.Capture.DeviceKey = m.Device.Mgmt, key
 	return m, nil
 }
 
-func loadMemberFor(ctx context.Context, db historyReader, id, key string, dims []evidence.Dimension, commands []string, ids *[]string) (VerifiedMember, error) {
+// A nil selection is a private pinned replay. Current reads always pass
+// a selection, even when they ask for every command.
+type memberSelection struct {
+	dims     []evidence.Dimension
+	commands []string
+	ids      []string
+}
+
+func (s *memberSelection) resolve(r cache.Receipt) ([]evidence.Dimension, []string, error) {
+	if s == nil {
+		return nil, nil, nil
+	}
+	if r.IdentityConflict() {
+		return nil, nil, failure.New(failure.CodeDrifted, "current replay").Because("identity_mismatch")
+	}
+	return s.dims, s.commands, nil
+}
+
+func loadMemberFor(ctx context.Context, db historyReader, id, key string, selection *memberSelection) (VerifiedMember, error) {
 	m, err := readMemberHeader(ctx, db, id, key)
 	if err != nil {
 		return VerifiedMember{}, err
@@ -195,6 +234,10 @@ func loadMemberFor(ctx context.Context, db historyReader, id, key string, dims [
 	var v VerifiedMember
 	// Verify the full receipt and physical order from metadata, but fetch
 	// body BLOBs only for requested commands. Never report unchecked bodies.
+	dims, commands, err := selection.resolve(m.Receipt)
+	if err != nil {
+		return v, err
+	}
 	scoped := len(commands) > 0 || len(dims) > 0
 	if len(commands) == 0 && len(dims) > 0 {
 		commands = dimensionCommands(m.Receipt, dims)
@@ -238,12 +281,12 @@ func loadMemberFor(ctx context.Context, db historyReader, id, key string, dims [
 		}
 	}
 	proofs := make([]cache.CommandReceipt, len(positions))
-	if ids != nil {
-		*ids = make([]string, len(positions))
+	if selection != nil {
+		selection.ids = make([]string, len(positions))
 	}
 	for i, pos := range positions {
-		if ids != nil {
-			(*ids)[i] = ObservationID(id, key, pos)
+		if selection != nil {
+			selection.ids[i] = ObservationID(id, key, pos)
 		}
 		proof := aligned.Proofs[pos]
 		proofs[i] = proof
@@ -352,7 +395,7 @@ func WalkVerified(ctx context.Context, tx *sql.Tx, module, id string, visit func
 		if err != nil {
 			return err
 		}
-		member, err := loadMemberFor(ctx, tx, id, key, nil, nil, nil)
+		member, err := loadMemberFor(ctx, tx, id, key, nil)
 		if err != nil {
 			return err
 		}

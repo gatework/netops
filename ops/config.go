@@ -11,6 +11,7 @@ import (
 	"github.com/gatework/netops/v2/baseline"
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/diff"
@@ -61,7 +62,7 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 			}
 			doc, err := config.Parse(ctx, text, r.Dialect(d.Clone()), parse.Limits{})
 			if err != nil {
-				return config.Archived{}, configParseError("ops: backup: parse", err)
+				return config.Archived{}, capture.ParseError("ops: backup: parse", err)
 			}
 			return r.Archive.Put(ctx, config.Backup{Device: cache.DeviceKey(d, d.Labels["view"]), Text: text, Normalized: doc.Digest(), At: at, Source: source})
 		},
@@ -77,19 +78,6 @@ func Backup(ctx context.Context, r BackupRequest) (batch.Report[config.Archived]
 		return rep, fmt.Errorf("ops: backup: %w", err)
 	}
 	return rep, nil
-}
-
-// Preserve cancellation and deadline classifications. Operation labels
-// are static: configuration names and device text may be sensitive.
-func configParseError(op string, err error) error {
-	code := failure.CodeInvalid
-	switch {
-	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-		code = failure.Primary(err)
-	case errors.Is(err, parse.ErrLimit):
-		code = failure.CodeLimit
-	}
-	return failure.Wrap(code, op, err)
 }
 
 func cloneVersion(v *config.Version) *config.Version {
@@ -140,11 +128,11 @@ type Comparison struct {
 func Compare(ctx context.Context, a, b string, labelA, labelB string, d config.Dialect) (Comparison, error) {
 	da, err := config.Parse(ctx, a, d, parse.Limits{})
 	if err != nil {
-		return Comparison{}, configParseError("ops: compare: first", err)
+		return Comparison{}, capture.ParseError("ops: compare: first", err)
 	}
 	db, err := config.Parse(ctx, b, d, parse.Limits{})
 	if err != nil {
-		return Comparison{}, configParseError("ops: compare: second", err)
+		return Comparison{}, capture.ParseError("ops: compare: second", err)
 	}
 	script := diff.Lines(da.Normalized(), db.Normalized(), diff.Options{})
 	added, removed := script.Stats()
@@ -178,7 +166,7 @@ func Compare(ctx context.Context, a, b string, labelA, labelB string, d config.D
 func Compliance(ctx context.Context, d device.Device, text string, dialect config.Dialect, profile baseline.Profile) ([]assess.Finding, error) {
 	doc, err := config.Parse(ctx, text, dialect, parse.Limits{})
 	if err != nil {
-		return nil, configParseError("ops: compliance: parse", err)
+		return nil, capture.ParseError("ops: compliance: parse", err)
 	}
 	resolved, err := profile.Resolve(d)
 	if err != nil {
