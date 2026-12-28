@@ -54,3 +54,32 @@ func flagError(cmd *cobra.Command, err error) error {
 	}
 	return WithIssue(cause, "", "invalid_value")
 }
+
+// KindFlag selects a class of evidence. A dimension is already a narrower,
+// provider-specific request. Combining both would silently widen the scope.
+func KindFlag(c *cobra.Command) {
+	c.Flags().String("kind", "", "采集范围 runtime、running-config 或 both，省略时采用模块默认组合")
+}
+
+// CollectionKind validates explicit options before opening any resources.
+func CollectionKind(c *cobra.Command) (string, error) {
+	flags := c.Flags()
+	if flags.Changed("parallel") {
+		n, err := flags.GetInt("parallel")
+		if err != nil || n < 1 || n > 500 {
+			return "", WithIssue(ErrUsage, "parallel", "invalid_value")
+		}
+	}
+	if !flags.Changed("kind") {
+		return "", nil
+	}
+	if flags.Changed("dimension") {
+		return "", WithIssue(ErrUsage, "kind", "conflicting_dimension")
+	}
+	kind, _ := flags.GetString("kind")
+	switch kind {
+	case "runtime", "running-config", "both":
+		return kind, nil
+	}
+	return "", WithIssue(ErrUsage, "kind", "invalid_value")
+}

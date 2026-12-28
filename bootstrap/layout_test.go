@@ -60,6 +60,12 @@ func TestLayoutDiscoveryAndConfinement(t *testing.T) {
 	root := t.TempDir()
 	e := Env{App: "netops", Environ: map[string]string{"GATEWORK_HOME": root, "GATEWORK_ENVIRONMENT": "lab"}}
 	m := e.Paths("")
+	if err := os.Chmod(e.DataRoot(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.DataRoot(), "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(m.Config(), 0700); err != nil {
 		t.Fatal(err)
 	}
@@ -71,7 +77,7 @@ func TestLayoutDiscoveryAndConfinement(t *testing.T) {
 		}
 	}
 	write("netops.yml", "environment: wrong")
-	write(m.ConfigFile(), "parallel: 3")
+	write(m.ConfigFile(), "{}")
 	write(filepath.Join(m.Config(), "environment.yml"), "inventory: inventory.yml\nenv_file: ../secrets/devices.env\n")
 	doc, err := e.ReadSettings(t.Context(), "", false)
 	if err != nil || doc.Path != m.ConfigFile() {
@@ -164,6 +170,12 @@ func TestManagedKnownHosts(t *testing.T) {
 	t.Parallel()
 	e := Env{App: "netops", Environ: map[string]string{"GATEWORK_HOME": t.TempDir(), "GATEWORK_ENVIRONMENT": "lab"}}
 	m := e.Paths("")
+	if err := os.Chmod(e.DataRoot(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(e.DataRoot(), "gatework.yml"), []byte("layout_version: 4\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(m.Config(), 0700); err != nil {
 		t.Fatal(err)
 	}

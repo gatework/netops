@@ -97,10 +97,13 @@ func (c *Configurations) Read(ctx context.Context, d device.Device, mode cache.M
 }
 
 // ReadWithin performs a verified live acquisition unless a successful
-// observation can still be reused under maxAge. A zero age always refreshes.
+// observation meets both maxAge and the configured TTL. Zero forces a refresh.
 func (c *Configurations) ReadWithin(ctx context.Context, d device.Device, maxAge time.Duration) (archive.Observation, error) {
 	if c == nil || maxAge < 0 {
 		return archive.Observation{}, failure.New(failure.CodeInvalid, "configuration age")
+	}
+	if c.ttl > 0 {
+		maxAge = min(maxAge, c.ttl)
 	}
 	strict := *c
 	strict.requireIdentity = true

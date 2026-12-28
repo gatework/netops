@@ -77,7 +77,7 @@ func TestProcessSelectionAndReadOnlyDiagnostics(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 3\ndefault_environment: lab\nlogging: {file: {enabled: true}}\n"), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "gatework.yml"), []byte("layout_version: 4\ndefault_environment: lab\nlogging: {file: {enabled: true}}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"collect", "--environment="}, {"collect", "--environment", ""}, {"collect", "--environment", "missing"}} {

@@ -109,57 +109,146 @@ type Report[T any] struct {
 }
 
 // Run executes o.Task for every device. The error reports invalid input,
-// cancellation or a Sink failure; per-device failures are in the report.
+// cancellation, a Sink failure or a callback panic. Per-device failures are
+// in the report. A callback panic stops new work without exposing panic data.
 func Run[T any](ctx context.Context, devices []device.Device, o Options[T]) (Report[T], error) {
+	return run(ctx, devices, o, nil)
+}
+
+// Stream delivers one worker-width group at a time, in device order. For
+// concurrent reads the scheduler can start the next group as soon as a
+// worker is free. At most two groups of values are retained by Stream.
+// A consumer error cancels outstanding work and stops delivery. Cancellation
+// from ctx still delivers skipped devices. Partition interleaving is not
+// compatible with ordered streaming.
+func Stream[T any](ctx context.Context, devices []device.Device, o Options[T], consume func(Report[T]) error) error {
+	if consume == nil || o.PartitionLimit != 0 {
+		return fmt.Errorf("%w: stream requires a consumer and no partitions", ErrInvalid)
+	}
+	_, err := run(ctx, devices, o, consume)
+	return err
+}
+
+func run[T any](ctx context.Context, devices []device.Device, o Options[T], consume func(Report[T]) error) (Report[T], error) {
 	if err := validate(devices, &o); err != nil {
 		return Report[T]{}, err
 	}
-	o.Events = observeBatch(ctx, len(devices), o.Events)
 	ordered := slices.Clone(devices)
 	slices.SortStableFunc(ordered, device.Compare)
 	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	r := &runner[T]{o: o, cancel: cancel}
-	if o.PartitionLimit > 0 {
-		ordered = r.partitions(ordered)
-	}
-	rep := Report[T]{Results: make([]Result[T], len(ordered))}
+	runCtx, ordered = r.prepare(runCtx, ordered)
+
 	var g errgroup.Group
 	g.SetLimit(o.Workers)
-	for i, d := range ordered {
-		rep.Results[i] = Result[T]{Device: d.Clone(), State: StateSkipped}
-		// Go blocks until a worker is free; a device not started before
-		// cancellation stays skipped.
-		if runCtx.Err() != nil {
-			continue
-		}
-		// Start the device deadline at submission. SetLimit can block
-		// the submitting goroutine before this worker gets a turn.
-		var deadline time.Time
-		if o.Timeout > 0 {
-			deadline = time.Now().Add(o.Timeout)
-		}
-		g.Go(func() error {
-			// A device whose turn comes after cancellation stays skipped.
-			if runCtx.Err() == nil {
-				rep.Results[i] = r.device(runCtx, d, deadline)
-			}
-			return nil
-		})
+	defer func() { cancel(); _ = g.Wait() }()
+	var rep Report[T]
+	var streamErr error
+	if consume == nil {
+		rep = r.submit(runCtx, &g, ordered)()
+	} else if streamErr = r.stream(runCtx, &g, ordered, consume); streamErr != nil {
+		cancel()
 	}
-	_ = g.Wait() // workers never return errors; failures are per device
+	_ = g.Wait()
 	if o.PartitionLimit > 0 {
 		slices.SortStableFunc(rep.Results, func(a, b Result[T]) int { return device.Compare(a.Device, b.Device) })
 	}
 	rep.SinkErr = r.sinkErr
-	rep.Interrupted = ctx.Err() != nil
+	rep.Interrupted = ctx.Err() != nil || r.callbackErr != nil
 	switch {
+	case r.callbackErr != nil:
+		if errors.Is(r.sinkErr, r.callbackErr) {
+			return rep, errors.Join(r.callbackErr, streamErr, ctx.Err())
+		}
+		return rep, errors.Join(r.callbackErr, r.sinkErr, streamErr, ctx.Err())
+	case streamErr != nil:
+		return rep, streamErr
 	case r.sinkErr != nil:
 		return rep, fmt.Errorf("batch: persist result: %w", r.sinkErr)
 	case ctx.Err() != nil:
 		return rep, ctx.Err()
 	}
 	return rep, nil
+}
+
+// Both execution modes share task deadlines, partition admission, progress
+// observers and sink handling. The group completion signal protects only
+// that group's results. Later work can still be in flight.
+func (r *runner[T]) submit(ctx context.Context, g *errgroup.Group, group []device.Device) func() Report[T] {
+	results := make([]Result[T], len(group))
+	var ready sync.WaitGroup
+	for i, d := range group {
+		results[i] = Result[T]{Device: d.Clone(), State: StateSkipped}
+		// Go blocks until a worker is free; a device not started before
+		// cancellation stays skipped.
+		if ctx.Err() != nil {
+			r.completed(StateSkipped)
+			continue
+		}
+		// Start the device deadline at submission. SetLimit can block
+		// the submitting goroutine before this worker gets a turn.
+		var deadline time.Time
+		if r.o.Timeout > 0 {
+			deadline = time.Now().Add(r.o.Timeout)
+		}
+		ready.Add(1)
+		g.Go(func() error {
+			defer ready.Done()
+			// A device whose turn comes after cancellation stays skipped.
+			if ctx.Err() == nil {
+				results[i] = r.device(ctx, d, deadline)
+			}
+			r.completed(results[i].State)
+			return nil
+		})
+	}
+
+	return func() Report[T] {
+		ready.Wait()
+		return Report[T]{Results: results, Interrupted: ctx.Err() != nil}
+	}
+}
+
+func (r *runner[T]) stream(ctx context.Context, g *errgroup.Group, ordered []device.Device, consume func(Report[T]) error) error {
+	deliver := func(wait func() Report[T]) error {
+		group := wait()
+		// Preserve serialization with Started, Finished and Sink callbacks.
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		group.SinkErr = r.sinkErr
+		return callConsumer(consume, group)
+	}
+	var previous func() Report[T]
+	submitted := 0
+	defer func() {
+		if r.monitor != nil {
+			for range len(ordered) - submitted {
+				r.completed(StateSkipped)
+			}
+		}
+	}()
+	for group := range slices.Chunk(ordered, r.o.Workers) {
+		current := r.submit(ctx, g, group)
+		submitted += len(group)
+		if previous != nil {
+			if err := deliver(previous); err != nil {
+				return errors.Join(err, ctx.Err())
+			}
+		}
+		if r.o.Workers == 1 {
+			if err := deliver(current); err != nil {
+				return errors.Join(err, ctx.Err())
+			}
+		} else {
+			previous = current
+		}
+	}
+	if previous != nil {
+		if err := deliver(previous); err != nil {
+			return errors.Join(err, ctx.Err())
+		}
+	}
+	return nil
 }
 
 func validate[T any](devices []device.Device, o *Options[T]) error {
@@ -254,11 +343,14 @@ func Transient(codes []failure.Code) bool {
 }
 
 type runner[T any] struct {
-	o      Options[T]
-	cancel context.CancelFunc
+	monitor Monitor
+	o       Options[T]
+	cancel  context.CancelFunc
 
-	mu      sync.Mutex // serializes Sink and Events, guards sinkErr
-	sinkErr error
+	mu          sync.Mutex // serializes Sink and Events, guards sinkErr
+	sinkErr     error
+	stopOnce    sync.Once
+	callbackErr error // read only after joining all workers
 
 	slots map[string]chan struct{} // device ID to its partition semaphore
 }
@@ -288,8 +380,10 @@ func (r *runner[T]) callbackResult(res Result[T]) Result[T] {
 	return res
 }
 
-func (r *runner[T]) device(ctx context.Context, d device.Device, deadline time.Time) Result[T] {
-	res := Result[T]{Device: d.Clone(), Started: r.o.Now().UTC()}
+func (r *runner[T]) device(ctx context.Context, d device.Device, deadline time.Time) (res Result[T]) {
+	res.Device = d.Clone()
+	defer r.guard("worker callback", &res)
+	res.Started = r.o.Now().UTC()
 	work := ctx
 	if !deadline.IsZero() {
 		var cancel context.CancelFunc
@@ -302,27 +396,21 @@ func (r *runner[T]) device(ctx context.Context, d device.Device, deadline time.T
 	} else if ctx.Err() != nil {
 		return Result[T]{Device: d.Clone(), State: StateSkipped}
 	}
-	r.mu.Lock()
-	if r.o.Events.Started != nil {
-		r.o.Events.Started(d.Clone())
-	}
-	r.mu.Unlock()
-	res.Value, res.Attempts, res.Err = r.attempts(work, d)
+	r.started(d)
+	r.attempts(work, &res)
 	res.Duration = r.o.Now().Sub(res.Started)
-	res.State = StateSucceeded
 	switch {
 	case errors.Is(res.Err, ErrSkipped):
 		res.State, res.Err = StateSkipped, nil
 	case res.Err != nil:
 		res.State, res.Codes = StateFailed, r.o.Classify(res.Err)
+	default:
+		res.State = StateSucceeded
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.o.Sink != nil {
-		persist, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.o.SinkTimeout)
-		err := r.o.Sink(persist, r.callbackResult(res))
-		cancel()
-		if err != nil {
+		if err := r.persist(ctx, res); err != nil {
 			if r.sinkErr == nil {
 				r.sinkErr = err
 			}
@@ -338,7 +426,7 @@ func (r *runner[T]) device(ctx context.Context, d device.Device, deadline time.T
 }
 
 // attempts runs the task, retrying under the policy.
-func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, error) {
+func (r *runner[T]) attempts(ctx context.Context, res *Result[T]) {
 	limit, backoff, retryable := 1, 2*time.Second, Transient
 	if p := r.o.Retry; p != nil {
 		limit = max(p.Attempts, 1)
@@ -349,16 +437,14 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 			retryable = p.Retryable
 		}
 	}
-	var v T
-	var err error
-	n := 0
-	for n < limit {
-		if n > 0 {
+	for res.Attempts < limit {
+		if res.Attempts > 0 {
 			t := time.NewTimer(backoff)
 			select {
 			case <-ctx.Done():
 				t.Stop()
-				return v, n, errors.Join(ctx.Err(), err)
+				res.Err = errors.Join(ctx.Err(), res.Err)
+				return
 			case <-t.C:
 			}
 			if backoff <= (1<<63-1)/2 {
@@ -366,24 +452,29 @@ func (r *runner[T]) attempts(ctx context.Context, d device.Device) (T, int, erro
 			}
 		}
 		if ctx.Err() != nil {
-			if n == 0 && errors.Is(ctx.Err(), context.Canceled) {
-				return v, n, ErrSkipped
+			if res.Attempts == 0 && errors.Is(ctx.Err(), context.Canceled) {
+				res.Err = ErrSkipped
+			} else {
+				res.Err = errors.Join(ctx.Err(), res.Err)
 			}
-			return v, n, errors.Join(ctx.Err(), err)
+			return
 		}
-		n++
-		v, err = callTask(ctx, d.Clone(), r.o.Task)
-		if errors.Is(err, errWorker) {
-			return v, n, err
+		// Commit the device result before calling a classifier or retry
+		// policy. A faulty callback must not discard the previous attempt.
+		res.Attempts++
+		res.Value, res.Err = callTask(ctx, res.Device.Clone(), r.o.Task)
+		if errors.Is(res.Err, errWorker) {
+			return
 		}
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(err, context.DeadlineExceeded) {
-			return v, n, errors.Join(ctx.Err(), err)
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && !errors.Is(res.Err, context.DeadlineExceeded) {
+			res.Err = errors.Join(ctx.Err(), res.Err)
+			return
 		}
-		if err == nil || errors.Is(err, ErrSkipped) || ctx.Err() != nil || !retryable(r.o.Classify(err)) {
-			break
+		if res.Attempts == limit || res.Err == nil || errors.Is(res.Err, ErrSkipped) || ctx.Err() != nil ||
+			!retryable(r.o.Classify(res.Err)) {
+			return
 		}
 	}
-	return v, n, err
 }
 
 // acquire takes the device's partition slot, or returns false when ctx

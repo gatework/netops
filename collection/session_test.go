@@ -273,3 +273,23 @@ func TestCollectDoesNotCommitAfterSupplementaryIdentityMismatch(t *testing.T) {
 		t.Fatalf("configuration published or missing attempt: %+v, %v", obs, err)
 	}
 }
+
+func TestReadWithinHonorsConfigurationTTL(t *testing.T) {
+	t.Parallel()
+	profile := bootstrap.Environment{Inventory: "testdata/devices.yml", CacheDir: filepath.Join(t.TempDir(), "cache"), ConfigTTL: time.Nanosecond}
+	dial := &blockedDialer{ready: make(chan struct{}), release: make(chan struct{})}
+	close(dial.release)
+	src, err := collection.OpenConfigurationsWithOptions(t.Context(), bootstrap.Env{Home: t.TempDir()}, profile, dial, collection.RequireIdentity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := src.Inventory().All()[0]
+	for range 2 {
+		if _, err := src.ReadWithin(t.Context(), d, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := dial.dials.Load(); got != 2 {
+		t.Errorf("expired configuration was reused: %d reads, want 2", got)
+	}
+}

@@ -91,9 +91,13 @@ func collect(ctx context.Context, r CollectRequest, currentOnly bool) (batch.Rep
 }
 
 func runCollection(ctx context.Context, r CollectRequest, now func() time.Time, task func(context.Context, device.Device) (capture.Capture, cache.Receipt, error)) (batch.Report[capture.Capture], error) {
+	return executeCollection(ctx, r, now, task, nil)
+}
+
+func executeCollection(ctx context.Context, r CollectRequest, now func() time.Time, task func(context.Context, device.Device) (capture.Capture, cache.Receipt, error), consume func(batch.Report[capture.Capture]) error) (batch.Report[capture.Capture], error) {
 	receipts := map[string]cache.Receipt{}
 	var mu sync.Mutex
-	rep, err := batch.Run(ctx, r.Devices, pace(r.Pacing, batch.Options[capture.Capture]{
+	options := pace(r.Pacing, batch.Options[capture.Capture]{
 		Workers: r.Workers, Timeout: r.Timeout, Events: r.Events, Now: now, CloneValue: cloneCapture,
 		Task: func(ctx context.Context, d device.Device) (capture.Capture, error) {
 			c, receipt, err := task(ctx, d)
@@ -102,26 +106,40 @@ func runCollection(ctx context.Context, r CollectRequest, now func() time.Time, 
 			mu.Unlock()
 			return c, err
 		},
-	}))
-	for _, res := range rep.Results {
-		if r.OnReceipt != nil {
-			final, ok := receipts[res.Device.ID]
-			if ok {
-				// A device deadline can expire in backoff after the last
-				// transient failure. The callback reports the terminal code.
-				if final.Failure == "" || errors.Is(res.Err, context.DeadlineExceeded) {
-					final.Failure = failure.Primary(res.Err)
+	})
+	report := func(rep batch.Report[capture.Capture], err error) {
+		for _, res := range rep.Results {
+			if r.OnReceipt != nil {
+				mu.Lock()
+				final, ok := receipts[res.Device.ID]
+				delete(receipts, res.Device.ID)
+				mu.Unlock()
+				if ok {
+					// A device deadline can expire in backoff after the last
+					// transient failure. The callback reports the terminal code.
+					if final.Failure == "" || errors.Is(res.Err, context.DeadlineExceeded) {
+						final.Failure = failure.Primary(res.Err)
+					}
+					r.OnReceipt(final.Clone())
+				} else {
+					r.OnReceipt(Receipt(res.Device, r.Probes, r.Dimensions, res.Value, cache.SourceUnavailable, errors.Join(res.Err, err)))
 				}
-				r.OnReceipt(final.Clone())
-			} else {
-				r.OnReceipt(Receipt(res.Device, r.Probes, r.Dimensions, res.Value, cache.SourceUnavailable, errors.Join(res.Err, err)))
+			}
+			if res.State == batch.StateFailed {
+				r.Notify.emit(ctx, event.KindCollectFailed, assess.SeverityMedium, now(), res.Device,
+					"collection of "+res.Device.Label()+" failed", event.Fields("code", string(failure.Primary(res.Err)))...)
 			}
 		}
-		if res.State == batch.StateFailed {
-			r.Notify.emit(ctx, event.KindCollectFailed, assess.SeverityMedium, now(), res.Device,
-				"collection of "+res.Device.Label()+" failed", event.Fields("code", string(failure.Primary(res.Err)))...)
-		}
 	}
+	if consume != nil {
+		err := batch.Stream(ctx, r.Devices, options, func(group batch.Report[capture.Capture]) error {
+			report(group, ctx.Err())
+			return consume(group)
+		})
+		return batch.Report[capture.Capture]{}, err
+	}
+	rep, err := batch.Run(ctx, r.Devices, options)
+	report(rep, err)
 	if err != nil {
 		return rep, fmt.Errorf("ops: collect: %w", err)
 	}
@@ -136,6 +154,8 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	commands := Commands(r.Probes, d, r.Dimensions)
 	fresh, opErr, closeErr := collectFresh(ctx, r, d, commands)
 	key := cache.DeviceKey(d, d.Labels["view"])
+	done := batch.Persisting(ctx)
+	defer done()
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	merged := fresh

@@ -33,7 +33,7 @@ def check(binary, home):
     root = Path(home) / ".gatework"
     root.mkdir(mode=0o700)
     marker = root / "gatework.yml"
-    marker.write_text("layout_version: 3\n", encoding="utf-8")
+    marker.write_text("layout_version: 4\n", encoding="utf-8")
     marker.chmod(0o600)
 
     def run(*args, code=0, failure_operation=None, config_field=None):

@@ -527,13 +527,7 @@ func writeDir(ctx context.Context, dir string, c capture.Capture, scope exportSc
 		return errors.New("snapshot: mismatched directory address")
 	}
 	return writeGeneration(ctx, dir, func(staging string) error {
-		for i, o := range c.Outputs {
-			base := filepath.Join(staging, outputName(i+1, o.Command))
-			if err := writeOutput(ctx, base, c, o, scope); err != nil {
-				return err
-			}
-		}
-		return nil
+		return writeFreshOutputs(ctx, staging, c, scope)
 	})
 }
 

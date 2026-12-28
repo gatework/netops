@@ -19,9 +19,29 @@ var ErrReplayUnavailable = errors.New("environment: private collection evidence 
 // An unknown or foreign ID returns sql.ErrNoRows. A public-only copy cannot supply captures.
 func CollectionMembers(ctx context.Context, path, module, collectionID string, selector device.Selector) ([]Member, error) {
 	var members []Member
+	_, err := WalkCollectionMembers(ctx, path, module, collectionID, selector, func(m Member) error {
+		members = append(members, m)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return members, nil
+}
+
+// WalkCollectionMembers visits one verified member at a time, in device-key
+// order. It returns only the selected members' counts and the original times
+// in the same SQLite generation. The caller must stage side effects until it
+// returns successfully. A final generation check can fail after the last visit.
+// A visitor error stops all subsequent reads.
+func WalkCollectionMembers(ctx context.Context, path, module, collectionID string, selector device.Selector, visit func(Member) error) (BatchSummary, error) {
+	if visit == nil {
+		return BatchSummary{}, errors.New("environment: missing member visitor")
+	}
+	b := BatchSummary{ID: collectionID}
 	err := Read(ctx, path, func(db *sql.DB) error {
 		var private bool
-		if err := db.QueryRowContext(ctx, "SELECT private FROM metadata, collections WHERE module=? AND collection_id=?", module, collectionID).Scan(&private); err != nil {
+		if err := db.QueryRowContext(ctx, "SELECT private,started_at,finished_at FROM metadata, collections WHERE module=? AND collection_id=?", module, collectionID).Scan(&private, &b.Started, &b.Finished); err != nil {
 			return fmt.Errorf("environment: select pinned collection: %w", err)
 		}
 		if !private {
@@ -36,14 +56,20 @@ func CollectionMembers(ctx context.Context, path, module, collectionID string, s
 			if err != nil {
 				return err
 			}
-			members = append(members, m)
+			b.Members++
+			if m.Receipt.Failure != "" {
+				b.Failed++
+			}
+			if err := visit(m); err != nil {
+				return err
+			}
 		}
-		return nil
+		return ctx.Err()
 	})
 	if err != nil {
-		return nil, err
+		return BatchSummary{}, err
 	}
-	return members, nil
+	return b, nil
 }
 
 func selectedMemberKeys(ctx context.Context, db *sql.DB, id string, selector device.Selector) ([]string, error) {
@@ -62,6 +88,12 @@ func selectedMemberKeys(ctx context.Context, db *sql.DB, id string, selector dev
 		}
 		if encoded == nil {
 			return nil, ErrReplayUnavailable
+		}
+		// A full replay authenticates every header in loadMember. A targeted
+		// replay must additionally validate the keys it is about to exclude.
+		if selector.Empty() {
+			keys = append(keys, key)
+			continue
 		}
 		var d device.Device
 		if err := json.Unmarshal(encoded, &d); err != nil {

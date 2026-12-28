@@ -127,7 +127,7 @@ def check_binary(binary, home):
     (home / "netops.yml").write_text("this: [invalid")
     settings("validate", "--all-environments")
     report = settings("doctor")
-    assert report["layout_version"] == 3 and report["environment"] == "lab"
+    assert report["layout_version"] == 4 and report["environment"] == "lab"
     for row in report["paths"]:
         purpose, app, path = row["purpose"], row["module"], Path(row["path"])
         base = root / "environments" / "lab"

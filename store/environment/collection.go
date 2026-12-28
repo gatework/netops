@@ -18,6 +18,10 @@ import (
 
 // Collection binds observed facts to one acquisition.
 type Collection struct {
+	// CommitHolds protects dependent projections in the initial commit. Holds
+	// are mutable retention state, never part of the immutable acquisition
+	// digest. Idempotent retries must not resurrect already released holds.
+	CommitHolds       []Hold `json:"-"`
 	ID, Module        string
 	Started, Finished time.Time
 	Devices           []Member
@@ -131,10 +135,7 @@ func (s *DB) savePrepared(ctx context.Context, c Collection, members iter.Seq2[M
 			}
 			return nil
 		}
-		if err := saveFacts(ctx, tx, c); err != nil {
-			return err
-		}
-		return exec(ctx, tx, "INSERT INTO collection_hash VALUES(?,?)", c.ID, digest)
+		return finalizeCollection(ctx, tx, c, digest)
 	})
 	if err == nil {
 		if job != nil {
@@ -143,6 +144,18 @@ func (s *DB) savePrepared(ctx context.Context, c Collection, members iter.Seq2[M
 		evidence.Published(ctx, c.Module, "collection_id", c.ID)
 	}
 	return err
+}
+
+func finalizeCollection(ctx context.Context, tx *sql.Tx, c Collection, digest string) error {
+	if len(c.CommitHolds) > 0 {
+		if err := changeHolds(ctx, tx, c.CommitHolds, true); err != nil {
+			return err
+		}
+	}
+	if err := saveFacts(ctx, tx, c); err != nil {
+		return err
+	}
+	return exec(ctx, tx, "INSERT INTO collection_hash VALUES(?,?)", c.ID, digest)
 }
 
 func consumeMembers(ctx context.Context, tx *sql.Tx, c Collection, h *evidence.Hasher, write bool, members iter.Seq2[Member, error]) error {

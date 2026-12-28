@@ -1,5 +1,7 @@
 # Gatework 运行目录规范
 
+> 历史版本。新环境请使用[布局 v4](layout-v4.md)。
+
 这份规范用于布局版本 3 的命令行与服务。Go 的模块路径仍是 `netops/v2`，机器输出仍采用 `gatework.operation.v2`。数据库格式和各操作的 `result_version` 单独演进。
 
 ## 安装和选择环境

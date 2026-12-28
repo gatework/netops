@@ -4,6 +4,7 @@
 # through the ops ports, which a transport module (net-connector) implements;
 # netops never imports a transport.
 declared:
+  - ./admission
   - ./operator
   - ./operator/replay
   - ./operator/replay/replaytest
@@ -245,7 +246,11 @@ rules:
 
   - name: bootstrap and term are generic tool plumbing
     packages: [./bootstrap, ./term]
-    only_local: [./internal/layout]
+    only_local: [./internal/layout, ./admission]
+
+  - name: admission coordinates local device sessions
+    packages: [./admission]
+    only_local: [./batch, ./store/disk, ./failure]
 
   - name: layout is pure path computation
     packages: [./internal/layout]

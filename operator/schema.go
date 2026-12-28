@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/google/jsonschema-go/jsonschema"
+
+	"github.com/gatework/netops/v2/bootstrap"
 )
 
 // WithResultSchema describes a task's JSON result and the standard envelope.
@@ -134,6 +136,14 @@ func wireTypes(root reflect.Type) map[reflect.Type]*jsonschema.Schema {
 			return
 		}
 		seen[t] = true
+		if t == reflect.TypeFor[bootstrap.ResolvedCollection]() {
+			schema, err := jsonschema.For[bootstrap.CollectionJSON](nil)
+			if err != nil {
+				panic(err)
+			}
+			types[t] = schema
+			return
+		}
 		if t.Implements(textType) && !t.Implements(jsonType) {
 			types[t] = stringType
 			return

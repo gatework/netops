@@ -28,6 +28,9 @@ func (e Environment) Artifacts() string { return join(e.Dir, "artifacts") }
 // Database returns the environment database path.
 func (e Environment) Database() string { return join(e.Dir, "data", "environment.sqlite") }
 
+// AdmissionDir holds the local environment’s shared collector locks and job state.
+func (e Environment) AdmissionDir() string { return join(e.Dir, "run", "admission") }
+
 // SharedCache holds replaceable live observations.
 func (e Environment) SharedCache() string { return join(e.Dir, "cache", "shared") }
 
@@ -131,3 +134,6 @@ func LegacyStorage(cache string) StoragePaths {
 		Configurations: filepath.Join(cache, "configurations"),
 	}
 }
+
+// Recovery contains isolated, verified rebuilds. It is never published as latest.
+func (m Module) Recovery() string { return m.data("recovery", m.Name) }
