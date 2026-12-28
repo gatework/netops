@@ -6,6 +6,15 @@ import (
 	"time"
 )
 
+// Proof identifies an additional observation on the same device required
+// to establish an outcome. Each dimension has its own clock.
+type Proof struct {
+	Dimension     string    `json:"dimension"`
+	ObservationID string    `json:"observation_id,omitempty"`
+	ObservedAt    time.Time `json:"observed_at,omitzero"`
+	Quality       string    `json:"quality"`
+}
+
 // Observation is one rule outcome on a particular object under a frozen policy.
 // Use Subject.ObjectKey for nested objects. Do not use a rendered finding as identity.
 type Observation struct {
@@ -19,6 +28,8 @@ type Observation struct {
 	ObservedAt    time.Time `json:"observed_at"`
 	// SupportingAt is the observation clock of a required second dimension.
 	SupportingAt time.Time `json:"supporting_at,omitzero"`
+	// Evidence binds dependencies beyond the primary and legacy secondary clocks.
+	Evidence []Proof `json:"evidence,omitempty"`
 }
 
 // Transition compares two positive observations. A missing object is not a pass.
@@ -44,6 +55,7 @@ func Compare(before, after []Observation) []Transition {
 	for i, batch := range [][]Observation{slices.Clone(before), slices.Clone(after)} {
 		for j := range batch {
 			row := &batch[j]
+			row.Evidence = slices.Clone(row.Evidence)
 			k := objectKey{row.DeviceKey, row.Rule, row.Subject}
 			p := pairs[k]
 			side := &p.before
@@ -87,6 +99,8 @@ func (p pair) compare() Transition {
 		t.Reason = "object_unobserved"
 	case a.DeviceKey == "" || a.Rule == "" || a.Subject == "":
 		t.Reason = "missing_identity"
+	case a.DeviceKey != b.DeviceKey || a.Rule != b.Rule || a.Subject != b.Subject:
+		t.Reason = "identity_changed"
 	case a.Policy == "" || b.Policy == "":
 		t.Reason = "missing_policy"
 	case a.Policy != b.Policy:
@@ -95,6 +109,8 @@ func (p pair) compare() Transition {
 		t.Reason = "not_newer"
 	case (!a.SupportingAt.IsZero() || !b.SupportingAt.IsZero()) && (a.SupportingAt.IsZero() || !b.SupportingAt.After(a.SupportingAt)):
 		t.Reason = "support_not_newer"
+	case !proofsAdvance(a.Evidence, b.Evidence):
+		t.Reason = "evidence_not_advanced"
 	case a.Status == "pass" && b.Status == "pass":
 		t.State = ""
 	case a.Status == "pass" && b.Status == "fail":
@@ -131,7 +147,15 @@ func (t Transition) Current(now time.Time, maxAge time.Duration) Transition {
 		t.State, t.Reason = "incomparable", "missing_freshness"
 		return t
 	}
-	for _, at := range [...]time.Time{t.After.ObservedAt, t.After.SupportingAt} {
+	clocks := []time.Time{t.After.ObservedAt, t.After.SupportingAt}
+	for _, proof := range t.After.Evidence {
+		if !proof.complete() {
+			t.State, t.Reason = "incomparable", "missing_freshness"
+			return t
+		}
+		clocks = append(clocks, proof.ObservedAt)
+	}
+	for _, at := range clocks {
 		switch {
 		case at.IsZero():
 			continue
@@ -144,4 +168,34 @@ func (t Transition) Current(now time.Time, maxAge time.Duration) Transition {
 		}
 	}
 	return t
+}
+
+func (p Proof) complete() bool {
+	return p.Quality == "complete" && p.Dimension != "" && p.ObservationID != "" && !p.ObservedAt.IsZero()
+}
+
+// Require the same unique dimensions and a newer observation in every
+// dimension. The order of proof rows is immaterial.
+func proofsAdvance(before, after []Proof) bool {
+	if len(before) != len(after) {
+		return false
+	}
+	if len(before) == 0 {
+		return true
+	}
+	prior := make(map[string]Proof, len(before))
+	for _, p := range before {
+		if !p.complete() || prior[p.Dimension].Dimension != "" {
+			return false
+		}
+		prior[p.Dimension] = p
+	}
+	for _, p := range after {
+		old, ok := prior[p.Dimension]
+		if !ok || !p.complete() || old.ObservationID == p.ObservationID || !p.ObservedAt.After(old.ObservedAt) {
+			return false
+		}
+		delete(prior, p.Dimension)
+	}
+	return true
 }

@@ -485,6 +485,14 @@ func hashEvaluations(ctx context.Context, q historyReader, h *evidence.Hasher, i
 		query += ` UNION ALL SELECT json_array(collection_id,device_key,observation_id,rule,severity,status,subject,policy,observed_at,supporting_at,evaluation_id)
  FROM ` + from + ` WHERE collection_id IN (SELECT value FROM json_each(?1))`
 	}
+	proofs, err := tablePresent(ctx, q, "private_evaluation_evidence")
+	if err != nil {
+		return err
+	}
+	if proofs {
+		query += ` UNION ALL SELECT json_array(collection_id,evaluation_id,device_key,rule,subject,dimension,observation_id,observed_at,quality)
+ FROM private_evaluation_evidence WHERE collection_id IN (SELECT value FROM json_each(?1))`
+	}
 	headers, err := tablePresent(ctx, q, "private_evaluation_headers")
 	if err != nil {
 		return err

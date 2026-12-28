@@ -40,8 +40,8 @@ func TransitionCounts(ctx context.Context, tx *sql.Tx, before, after string) (ma
 	var key string
 	for rows.Next() {
 		var o assess.Observation
-		var id, at, support string
-		if err := rows.Scan(&id, &o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &at, &support); err != nil {
+		var id, at, support, proofs string
+		if err := rows.Scan(&id, &o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &at, &support, &proofs); err != nil {
 			return nil, fmt.Errorf("environment: compare evaluations: %w", err)
 		}
 		if key != o.DeviceKey {
@@ -49,6 +49,10 @@ func TransitionCounts(ctx context.Context, tx *sql.Tx, before, after string) (ma
 			key = o.DeviceKey
 		}
 		if err := observationClocks(&o, at, support); err != nil {
+			return nil, err
+		}
+		o.Evidence, err = DecodeProofs(proofs)
+		if err != nil {
 			return nil, err
 		}
 		if id == before {

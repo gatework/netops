@@ -22,7 +22,7 @@ func checkHistoryReferences(ctx context.Context, q querier) error {
 	unknown := `WITH managed(name) AS (VALUES
 	 ('collections'),('members'),('coverage'),('observations'),('private_outputs'),
 	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),
-	 ('findings'),('private_outcomes'),('private_evaluations'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
+	 ('findings'),('private_outcomes'),('private_evaluations'),('private_evaluation_evidence'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
 	 SELECT EXISTS(SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk
 	 WHERE s.type='table' AND lower(fk."table") IN managed
 	 AND lower(s.name) NOT IN managed AND lower(s.name)<>'private_collection_holds')`
