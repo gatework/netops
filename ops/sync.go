@@ -9,6 +9,7 @@ import (
 	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/batch"
 	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/capture"
 	"github.com/gatework/netops/v2/config"
 	"github.com/gatework/netops/v2/device"
 	"github.com/gatework/netops/v2/diff"
@@ -96,7 +97,7 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device) (Synced, err
 	dialect := r.Dialect(d.Clone())
 	doc, err := config.Parse(ctx, text, dialect, parse.Limits{})
 	if err != nil {
-		return Synced{}, configParseError("ops: check sync: parse", err)
+		return Synced{}, capture.ParseError("ops: check sync: parse", err)
 	}
 	s := Synced{Observed: doc.Digest()}
 	latest, err := r.Versions.Latest(ctx, cache.DeviceKey(d, d.Labels["view"]))
@@ -115,7 +116,7 @@ func (r CheckSyncRequest) one(ctx context.Context, d device.Device) (Synced, err
 	}
 	was, err := config.Parse(ctx, old, dialect, parse.Limits{})
 	if err != nil {
-		return Synced{}, configParseError("ops: check sync: parse", err)
+		return Synced{}, capture.ParseError("ops: check sync: parse", err)
 	}
 	s.Latest = &latest
 	if was.Digest() == doc.Digest() {

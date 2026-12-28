@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/gatework/netops/v2/cache"
+	"github.com/gatework/netops/v2/device"
+	"github.com/gatework/netops/v2/failure"
 	"github.com/gatework/netops/v2/store/environment"
 )
 
@@ -71,9 +74,45 @@ func TestPrivateReplayScopeAndIntegrity(t *testing.T) {
 			t.Fatal("corrupt replay accepted")
 		}
 	}
+	if got, err := environment.ListMembers(ctx, db, ref, 0, 1); err == nil || len(got) != 0 {
+		t.Error("corrupt receipt accepted in the member directory")
+	}
+	head := ref
+	head.ID = ""
+	if got, err := environment.ListBatches(ctx, db, head, 1); err == nil || len(got) != 0 {
+		t.Error("corrupt receipt accepted in the batch directory")
+	}
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	if _, err := environment.ListBatches(canceled, db, ref, 1); !errors.Is(err, context.Canceled) {
 		t.Fatal(err)
+	}
+}
+
+func TestDirectoryPreservesIdentityFailures(t *testing.T) {
+	t.Parallel()
+	ctx, f := t.Context(), newRotationFixture(t)
+	c := historyFixture(f.device, f.now, "conflict", "bytes", "cpu")
+	c.Devices[0].Capture.Outputs[0].Identity = cache.IdentityMismatch
+	c.Devices[0].Receipt.Dimensions[0].Commands[0].Identity = cache.IdentityMismatch
+	other := f.device
+	other.ID = "second"
+	c.Devices = append(c.Devices, historyFixture(other, f.now, "conflict", "bytes", "cpu").Devices[0])
+	f.save(t, c)
+	ref := environment.CollectionRef{Module: c.Module, Environment: "lab"}
+	batches, err := environment.ListBatches(ctx, f.path, ref, 1)
+	if err != nil || len(batches) != 1 || batches[0].Members != 2 || batches[0].Failed != 1 {
+		t.Errorf("all devices: %+v err=%v", batches, err)
+	}
+	for _, id := range []string{f.device.ID, other.ID} {
+		filter := func(d device.Device) bool { return d.ID == id }
+		got, err := environment.ListScopedBatches(ctx, f.path, ref, 1, filter)
+		if err != nil || len(got) != 1 || got[0].Members != 1 || (got[0].Failed == 1) != (id == f.device.ID) {
+			t.Errorf("device %s: %+v err=%v", id, got, err)
+		}
+	}
+	got, err := environment.CurrentMembersFor(ctx, f.path, c.Module, []device.Device{f.device}, nil)
+	if err != nil || len(got) != 1 || failure.Primary(got[0].Err) != failure.CodeDrifted || len(got[0].Capture.Outputs) != 0 || len(got[0].ObservationIDs) != 0 {
+		t.Errorf("current exposed a conflicting member: %d rows, err=%v", len(got), err)
 	}
 }

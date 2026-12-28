@@ -55,6 +55,22 @@ type DimensionReceipt struct {
 	Commands   []CommandReceipt   `json:"commands,omitempty"`
 }
 
+// IdentityConflict reports an explicit contradiction in this dimension
+// or any command it contains. Missing identity evidence alone is neutral.
+func (d DimensionReceipt) IdentityConflict() bool {
+	return d.Identity == IdentityMismatch || slices.ContainsFunc(d.Commands, func(c CommandReceipt) bool {
+		return c.Identity == IdentityMismatch || c.Failure == failure.CodeDrifted
+	})
+}
+
+// HasFallback reports any dependence on a fallback observation. A dimension
+// may be summarized as collected even when only some commands were refreshed.
+func (d DimensionReceipt) HasFallback() bool {
+	return d.Source == SourceFallback || slices.ContainsFunc(d.Commands, func(c CommandReceipt) bool {
+		return c.Source == SourceFallback
+	})
+}
+
 // MatchesCommand checks the identity, source and timestamp of a single-command
 // dimension. A matched receipt can still describe failure or partial coverage.
 // The caller checks usability and verifies the bytes against the digest.
@@ -115,20 +131,16 @@ func (r *Receipt) DeviceKey() string { return DeviceKey(r.Device, r.Device.Label
 // receipt. Missing identity proof and command-local failures are separate
 // concerns. A conflict in one command also invalidates its sibling tables.
 func (r *Receipt) IdentityConflict() bool {
-	if r.Identity == IdentityMismatch || r.Failure == failure.CodeDrifted {
-		return true
-	}
-	for _, dim := range r.Dimensions {
-		if dim.Identity == IdentityMismatch {
-			return true
-		}
-		for _, cmd := range dim.Commands {
-			if cmd.Identity == IdentityMismatch || cmd.Failure == failure.CodeDrifted {
-				return true
-			}
-		}
-	}
-	return false
+	return r.Identity == IdentityMismatch || r.Failure == failure.CodeDrifted ||
+		slices.ContainsFunc(r.Dimensions, DimensionReceipt.IdentityConflict)
+}
+
+// HasRequestedDimension distinguishes an attempted capability from a
+// placeholder. A failure without any attempted dimension is device-wide.
+func (r *Receipt) HasRequestedDimension() bool {
+	return slices.ContainsFunc(r.Dimensions, func(d DimensionReceipt) bool {
+		return d.Status != evidence.StatusNotRequested
+	})
 }
 
 // ApplyAttempt marks selected observations as collected when attested by

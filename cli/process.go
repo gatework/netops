@@ -167,7 +167,8 @@ func startupSchema(root *cobra.Command, args []string, bind func(*cobra.Command)
 	if bind != nil {
 		bind(cmd)
 	}
-	return resultSchema(cmd)
+	_, preview := outputFlags(cmd, args)
+	return variantSchema(cmd, preview)
 }
 
 const invalidLogLevel = "GATEWORK_LOG_LEVEL 仅允许 off、debug、info、warn 或 error"

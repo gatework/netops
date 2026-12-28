@@ -1,6 +1,6 @@
 #!/bin/sh
 # Default to the four libraries. Set GATEWORK_CONSUMERS_DIR to a directory
-# of six candidate checkouts to include them, netops-cli and net-mcp.
+# of candidate checkouts to include all 16 reviewed modules.
 # Usage: check-consumers.sh [workspace|isolated|release] [module ...]
 set -eu
 
@@ -28,7 +28,7 @@ esac
 if [ "$#" -eq 0 ]; then
     set -- expect netops net-connector netparse
     if [ -n "${GATEWORK_CONSUMERS_DIR:-}" ]; then
-        set -- "$@" fabric wireless baseline swtele bam-cli firemon netops-cli net-mcp
+        set -- "$@" go-standards bam go-netdisco go-zabbix fabric wireless baseline swtele bam-cli firemon netops-cli net-mcp
     fi
 fi
 
@@ -48,7 +48,7 @@ parent, tmp = map(Path, sys.argv[1:3])
 mode, *targets = sys.argv[3:]
 consumers = Path(os.environ.get("GATEWORK_CONSUMERS_DIR") or parent).resolve()
 business = {"fabric", "wireless", "baseline", "swtele", "bam-cli", "firemon", "motor"}
-known = business | {"expect", "netops", "net-connector", "netparse", "netops-cli", "net-mcp"}
+known = business | {"go-standards", "go-netdisco", "go-zabbix", "bam", "expect", "netops", "net-connector", "netparse", "netops-cli", "net-mcp"}
 base = "github.com/gatework/"
 legacy = base + "netops"
 out = os.environ.get("GATEWORK_REPORT_DIR")
@@ -67,7 +67,9 @@ while queue:
         continue
     mod = json.loads(subprocess.check_output(["go", "mod", "edit", "-json"], cwd=directory))
     path = mod["Module"]["Path"]
-    if path.split("/")[:3] != (base + name).split("/") or (name == "netops" and path != legacy + "/v2"):
+    if mod.get("Go") != "1.27.0":
+        sys.exit(f"{name}: expected go 1.27.0")
+    if path != base + name + ("/v2" if name == "netops" else ""):
         sys.exit(f"unexpected module path for {name}: {path}")
     deps = {item["Path"]: item["Version"] for item in mod.get("Require") or []}
     if legacy in deps:
@@ -100,7 +102,9 @@ while queue:
         for dep in deps:
             if dep.startswith(base):
                 local = dep[len(base):].split("/")[0]
-                if local in known and local not in requirements:
+                if local not in known:
+                    sys.exit(f"{name}: unregistered suite module: {dep}")
+                if local not in requirements:
                     queue.append(local)
 
 if mode != "release":

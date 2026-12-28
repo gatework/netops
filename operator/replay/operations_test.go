@@ -257,10 +257,25 @@ func TestCurrentDimensionsAreCompletePerDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	args := object{"dimension": []string{"sample", "other"}, "limit": 1}
+	if _, err := reg.Call(ctx, "unit.current", object{"offset": 1}, nil); !errors.Is(err, operator.ErrArguments) {
+		t.Fatalf("unbound offset: %v", err)
+	}
 	for _, offset := range []int{0, 1} {
-		doc, err := reg.Call(ctx, "unit.current", object{"dimension": []string{"sample", "other"}, "limit": 1, "offset": offset}, nil)
+		doc, err := reg.Call(ctx, "unit.current", args, nil)
 		if err != nil || doc["status"] != "partial" || doc["result"].(currentResult).Total != 2 {
 			t.Fatalf("offset %d: status=%v err=%v", offset, doc["status"], err)
+		}
+		if offset == 0 {
+			links := doc["next_actions"].([]object)
+			if len(links) != 1 {
+				t.Fatal(links)
+			}
+			args = links[0]["arguments"].(object)
+			rev := doc["result"].(currentResult).Revision
+			if !evidence.Digest(rev).Valid() || args["revision"] != rev || args["offset"] != 1 {
+				t.Fatal(args)
+			}
 		}
 	}
 }
@@ -305,7 +320,7 @@ func TestCurrentMissingMemberAndChangeBoundaries(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		previous := page["result"].(revisionedCurrent).Revision
+		previous := page["result"].(currentResult).Revision
 		if err := environment.RecordChangeBoundary(ctx, layout.ChangeRoot("lab"), "attempt", []device.Device{m.Device}, tc.at, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -386,7 +401,7 @@ func TestRevisionedCurrentRejectsChangedAttemptsAndFilters(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := doc["result"].(revisionedCurrent)
+	r := doc["result"].(currentResult)
 	if !evidence.Digest(r.Revision).Valid() || len(r.Rows) != 1 {
 		t.Fatal("missing rows or revision")
 	}
@@ -399,7 +414,7 @@ func TestRevisionedCurrentRejectsChangedAttemptsAndFilters(t *testing.T) {
 		}
 	}
 	publish("two")
-	if _, err := op.Invoke(ctx, object{"revision": r.Revision, "offset": 1}); !errors.Is(err, operator.ErrArguments) {
+	if _, err := op.Invoke(ctx, object{"revision": r.Revision, "offset": 1}); !errors.Is(err, operator.ErrArguments) || operator.ErrorIssue(err).Code != "revision_changed" {
 		t.Fatal("stale continuation", err)
 	}
 }
@@ -426,11 +441,13 @@ func TestCurrentReportsConflictAcrossPages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	args := object{"limit": 1}
 	for _, offset := range []int{0, 1} {
-		doc, err := reg.Call(t.Context(), "unit.current", object{"limit": 1, "offset": offset}, nil)
+		doc, err := reg.Call(t.Context(), "unit.current", args, nil)
 		if err != nil || doc["status"] != "partial" {
 			t.Fatalf("offset %d status=%v err=%v", offset, doc["status"], err)
 		}
+		args = object{"limit": 1, "offset": 1, "revision": doc["result"].(currentResult).Revision}
 		row := doc["result"].(currentResult).Rows[0]
 		if valid := row.DeviceKey == first.Receipt.DeviceKey(); valid != row.Status.Complete() || valid != (row.CollectionID != "") {
 			t.Errorf("offset %d: %+v", offset, row)

@@ -30,7 +30,8 @@ type Environment struct {
 	SSH        SSHSettings      `yaml:"ssh"`
 	ConfigTTL  time.Duration    `yaml:"config_ttl"`
 	// RuntimeTTL controls reuse of runtime observations. Unset inherits ConfigTTL.
-	RuntimeTTL          time.Duration `yaml:"runtime_ttl"`
+	RuntimeTTL          time.Duration   `yaml:"runtime_ttl"`
+	History             HistorySettings `yaml:"history,omitempty" json:"history,omitzero"`
 	knownHostsDefaulted bool
 }
 
@@ -245,6 +246,9 @@ func (e Env) decodeEnvironment(body []byte, name, source, path string) (*Environ
 	if err := DecodeYAML(body, &profile); err != nil {
 		// A YAML decoder error can include the rejected value from an SSH field.
 		return nil, fmt.Errorf("%w: invalid environment settings in %s", ErrConfig, path)
+	}
+	if _, _, err := profile.History.Days(); err != nil {
+		return nil, err
 	}
 	profile.RuntimeTTL = cmp.Or(profile.RuntimeTTL, profile.ConfigTTL)
 	if err := profile.SSH.Validate(); err != nil {

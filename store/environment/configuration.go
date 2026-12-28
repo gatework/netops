@@ -147,7 +147,7 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 		}
 		return result, archive.ErrNotFound
 	}
-	m, err := loadMemberFor(ctx, view.db, ref.success, key, nil, []string{"running-config"}, nil)
+	m, err := loadMemberFor(ctx, view.db, ref.success, key, &memberSelection{commands: []string{"running-config"}})
 	if err != nil {
 		return archive.Observation{}, err
 	}
@@ -164,7 +164,7 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 }
 
 func storedConfiguration(m Member, d device.Device, key string) (archive.Observation, error) {
-	if m.Receipt.Identity == cache.IdentityMatched && !strings.EqualFold(m.Device.Name, d.Name) {
+	if m.Receipt.IdentityConflict() || m.Receipt.Identity == cache.IdentityMatched && !strings.EqualFold(m.Device.Name, d.Name) {
 		return archive.Observation{}, failure.New(failure.CodeDrifted, "configuration identity").Because("identity_mismatch")
 	}
 	out, ok := m.Capture.Answer("running-config")
@@ -205,15 +205,20 @@ func lastConfigurationFailure(ctx context.Context, db *sql.DB, key string, ref c
 	if err != nil {
 		return cache.Status{}, integrityError("invalid_configuration_time")
 	}
-	m, err := loadMemberFor(ctx, db, ref.failed, key, nil, []string{"running-config"}, nil)
+	// A failed attempt contributes metadata only. Keep its identity failure
+	// visible alongside the separately verified earlier configuration, even
+	// when the failed member would be ineligible for a scoped body read.
+	receipt, err := ReadReceipt(ctx, db, ref.failed, key)
 	if err != nil {
 		return cache.Status{}, err
 	}
-	for _, dim := range m.Receipt.Dimensions {
-		if dim.Dimension == "configuration" && len(dim.Commands) == 1 && dim.Commands[0].Command == "running-config" && m.Receipt.Failure.Valid() {
-			// The status of one configuration must not disclose commands
-			// from unrelated runtime dimensions of a mixed batch.
-			receipt := m.Receipt
+	conflict := receipt.IdentityConflict()
+	scopeReceipt(&receipt, nil, []string{"running-config"})
+	for _, dim := range receipt.Dimensions {
+		if dim.Dimension == "configuration" && len(dim.Commands) == 1 && receipt.Failure.Valid() {
+			if conflict {
+				receipt.Identity, receipt.Failure = cache.IdentityMismatch, failure.CodeDrifted
+			}
 			receipt.Dimensions = []cache.DimensionReceipt{dim}
 			receipt.Snapshot = nil
 			return cache.Status{LastAttempt: at, Failure: receipt.Failure, Receipt: &receipt}, nil

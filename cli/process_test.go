@@ -283,3 +283,32 @@ func TestParseNestedHelp(t *testing.T) {
 		}
 	}
 }
+
+func TestCollectionPreviewEarlyResult(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		schema string
+	}{
+		{"preview", []string{"collect", "--dry-run"}, "fixture.collect.preview.v3"},
+		{"parse stopped", []string{"collect", "--unknown", "--dry-run"}, "fixture.collect.preview.v3"},
+		{"consumed", []string{"collect", "--output", "--dry-run"}, "fixture.collect.v2"},
+		{"terminator", []string{"collect", "--", "--dry-run"}, "fixture.collect.v2"},
+		{"explicit false", []string{"collect", "--dry-run", "--dry-run=false"}, "fixture.collect.v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := &cobra.Command{Use: "fixture"}
+			cmd := &cobra.Command{Use: "collect"}
+			cmd.Flags().Bool("dry-run", false, "")
+			cmd.Flags().String("output", "", "")
+			root.AddCommand(cmd)
+			SetResultSchema(cmd, "fixture.collect.v2")
+			SetPreviewSchema(cmd, "fixture.collect.preview.v3")
+			if got := startupSchema(root, tc.args, nil); got != tc.schema {
+				t.Fatalf("got %s want %s", got, tc.schema)
+			}
+		})
+	}
+}

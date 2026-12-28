@@ -29,8 +29,17 @@ type DimensionState struct {
 	Fallback       bool               `json:"fallback"`
 }
 
+// Use the same coverage eligibility on current reads, conflict recovery and
+// daily rotation. Identity still requires verification of the private header.
+const usableCoverage = `v.status='complete' AND v.observed_at<>'' AND v.source NOT IN ('fallback','unavailable')`
+
+// Empty receipts and receipts containing only unrequested placeholders
+// describe a member-wide failure. They do not create a fictitious dimension.
+const unscopedFailure = `m.failure<>'' AND NOT EXISTS(
+ SELECT 1 FROM coverage v WHERE v.collection_id=m.collection_id AND v.device_key=m.device_key AND v.status<>'not_requested')`
+
 const currentDimensionsSQL = `WITH scoped AS (
- SELECT v.collection_id,v.device_key,v.dimension,v.observed_at,v.status,v.source,
+ SELECT v.collection_id,v.device_key,v.dimension,v.observed_at,v.status,v.source, ` + usableCoverage + ` AS usable,
  coalesce(nullif(c.finished_at,''),c.started_at) AS finished
  FROM coverage v JOIN collections c USING(collection_id)
  WHERE c.module=?1 AND v.status!='not_requested'
@@ -40,14 +49,13 @@ const currentDimensionsSQL = `WITH scoped AS (
  SELECT *,row_number() OVER(PARTITION BY device_key,dimension ORDER BY finished DESC,collection_id DESC) AS latest,
  first_value(CASE WHEN usable THEN collection_id END) OVER(
  PARTITION BY device_key,dimension ORDER BY usable DESC,observed_at DESC,collection_id DESC) AS best_id
- FROM (SELECT *,status='complete' AND source NOT IN ('fallback','unavailable') AND observed_at<>'' AS usable FROM scoped)
+ FROM scoped
 ), failures AS (
  SELECT m.collection_id,m.device_key,m.failure,coalesce(nullif(c.finished_at,''),c.started_at) AS finished,
  row_number() OVER(PARTITION BY m.device_key ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,m.collection_id DESC) AS n
  FROM members m JOIN collections c USING(collection_id)
- WHERE c.module=?1 AND m.failure<>''
+ WHERE c.module=?1 AND ` + unscopedFailure + `
  AND (?2='null' OR m.device_key IN(SELECT value FROM json_each(?2)))
- AND NOT EXISTS(SELECT 1 FROM coverage v WHERE v.collection_id=m.collection_id AND v.device_key=m.device_key)
 )
 SELECT a.device_key,a.dimension,a.collection_id,a.finished,a.status,a.source,
  coalesce(b.collection_id,''),coalesce(b.observed_at,''),coalesce(b.source,''),coalesce(f.collection_id,''),coalesce(f.finished,''),coalesce(f.failure,m.failure)
@@ -136,94 +144,123 @@ func currentSelection(ctx context.Context, path, name, module string, keys []str
 }
 
 // Check both clocks. Late publication can make the last attempt different
-// from the newest observation. Only the selected headers need to be read,
-// once per member, without scanning bodies or decoding historical receipts.
-func verifyCurrentIdentities(ctx context.Context, db *sql.DB, module string, states []DimensionState) error {
-	type member struct{ id, key string }
-	conflicts := make(map[member]bool)
-	conflict := func(id, key string) (bool, error) {
-		ref := member{id: id, key: key}
-		if value, ok := conflicts[ref]; ok {
-			return value, nil
+// from the newest observation. Verify each selected receipt once, in batches.
+func verifyCurrentIdentities(ctx context.Context, db historyReader, module string, states []DimensionState) error {
+	refs := make([]MemberRef, 0, 2*len(states))
+	for _, s := range states {
+		refs = append(refs, MemberRef{s.AttemptID, s.DeviceKey})
+		if s.CollectionID != "" {
+			refs = append(refs, MemberRef{s.CollectionID, s.DeviceKey})
 		}
-		r, err := ReadReceipt(ctx, db, id, key)
-		if err != nil {
-			return false, err
+	}
+	conflicts := make(map[MemberRef]bool)
+	fallbacks := make(map[coverageRef]bool)
+	err := visitSelectedReceipts(ctx, db, refs, func(ref MemberRef, r *cache.Receipt) {
+		if r.IdentityConflict() {
+			conflicts[ref] = true
+			return
 		}
-		value := r.IdentityConflict()
-		conflicts[ref] = value
-		return value, nil
+		for _, d := range r.Dimensions {
+			if d.HasFallback() {
+				fallbacks[coverageRef{ref, d.Dimension}] = true
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	missing := make(map[dimensionRef]*DimensionState)
+	for i := range states {
+		s := &states[i]
+		attempt := MemberRef{s.AttemptID, s.DeviceKey}
+		answer := MemberRef{s.CollectionID, s.DeviceKey}
+		if conflicts[attempt] {
+			s.Status = evidence.StatusFailed
+			s.MemberFailure = failure.CodeDrifted
+		} else if fallbacks[coverageRef{attempt, s.Dimension}] {
+			s.Source = cache.SourceFallback
+		}
+		if conflicts[answer] || fallbacks[coverageRef{answer, s.Dimension}] {
+			missing[dimensionRef{s.DeviceKey, s.Dimension}] = s
+			s.CollectionID, s.ObservedAt, s.ObservedSource = "", time.Time{}, ""
+		}
+	}
+	if len(missing) > 0 {
+		if err := previousObservations(ctx, db, module, missing); err != nil {
+			return err
+		}
 	}
 	for i := range states {
 		s := &states[i]
-		invalid, err := conflict(s.AttemptID, s.DeviceKey)
-		if err != nil {
-			return err
-		}
-		if invalid {
-			s.Status = evidence.StatusFailed
-			s.MemberFailure = failure.CodeDrifted
-		}
-		if s.CollectionID == "" {
-			continue
-		}
-		rejected, err := conflict(s.CollectionID, s.DeviceKey)
-		if err != nil {
-			return err
-		}
-		if rejected {
-			if err := previousObservation(ctx, db, module, s, conflict); err != nil {
-				return err
-			}
-		}
 		s.Fallback = s.CollectionID != "" && (!s.Status.Complete() ||
 			s.Source == cache.SourceFallback || s.Source == cache.SourceUnavailable)
 	}
 	return ctx.Err()
 }
 
-// Only a rejected winner needs a second ranking. Keep the latest attempt even
-// when a different member supplies the most recent trustworthy observation.
-func previousObservation(ctx context.Context, db *sql.DB, module string, s *DimensionState,
-	conflict func(string, string) (bool, error),
-) error {
-	const candidates = `SELECT v.collection_id,v.observed_at,v.source FROM coverage v
-	JOIN collections c USING(collection_id) WHERE c.module=? AND v.device_key=? AND v.dimension=?
-	AND v.collection_id<>? AND v.status='complete' AND v.source NOT IN ('fallback','unavailable')
-	AND v.observed_at<>'' ORDER BY v.observed_at DESC,v.collection_id DESC`
-	rows, err := db.QueryContext(ctx, candidates, module, s.DeviceKey, s.Dimension, s.CollectionID)
+type coverageRef struct {
+	MemberRef
+	Dimension evidence.Dimension `json:"dimension"`
+}
+
+type dimensionRef struct {
+	Key       string
+	Dimension evidence.Dimension
+}
+
+// Start from rejected keys so SQLite can use members_device. Stream and
+// rank in Go to avoid sorting private receipt JSON or reading command bodies.
+func previousObservations(ctx context.Context, db historyReader, module string, missing map[dimensionRef]*DimensionState) error {
+	const candidates = `SELECT v.collection_id,v.device_key,v.dimension,v.observed_at,v.source,` + headerColumns + `
+ FROM json_each(?1) j CROSS JOIN members m ON m.device_key=json_extract(j.value,'$.Key')
+ JOIN coverage v ON v.collection_id=m.collection_id AND v.device_key=m.device_key AND v.dimension=json_extract(j.value,'$.Dimension')
+ JOIN collections c ON c.collection_id=m.collection_id
+ LEFT JOIN private_members p ON p.collection_id=m.collection_id AND p.device_key=m.device_key
+ WHERE c.module=?2 AND ` + usableCoverage
+	keys := make([]dimensionRef, 0, len(missing))
+	for key := range missing {
+		keys = append(keys, key)
+	}
+	input, err := json.Marshal(keys)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, candidates, string(input), module)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	type candidate struct {
-		id, observed string
-		source       cache.Source
-	}
-	var older []candidate
 	for rows.Next() {
-		var c candidate
-		if err := rows.Scan(&c.id, &c.observed, &c.source); err != nil {
+		var ref dimensionRef
+		var id, observed string
+		var source cache.Source
+		var h memberHeader
+		if err := rows.Scan(append([]any{&id, &ref.Key, &ref.Dimension, &observed, &source}, h.columns()...)...); err != nil {
 			return err
 		}
-		older = append(older, c)
-	}
-	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
-		return err
-	}
-	s.CollectionID, s.ObservedAt, s.ObservedSource = "", time.Time{}, ""
-	for _, c := range older {
-		rejected, err := conflict(c.id, s.DeviceKey)
+		at, err := time.Parse(time.RFC3339Nano, observed)
 		if err != nil {
 			return err
 		}
-		if !rejected {
-			s.CollectionID, s.ObservedSource = c.id, c.source
-			s.ObservedAt, err = time.Parse(time.RFC3339Nano, c.observed)
+		s := missing[ref]
+		if s == nil || at.Before(s.ObservedAt) || at.Equal(s.ObservedAt) && id <= s.CollectionID {
+			continue
+		}
+		m, err := h.verify(id, ref.Key)
+		if err != nil {
 			return err
 		}
+		if m.Receipt.IdentityConflict() {
+			continue
+		}
+		for _, d := range m.Receipt.Dimensions {
+			if d.Dimension == ref.Dimension && !d.HasFallback() {
+				s.CollectionID, s.ObservedSource, s.ObservedAt = id, source, at
+				break
+			}
+		}
 	}
-	return nil
+	return rows.Err()
 }
 
 func scanDimension(rows *sql.Rows) (DimensionState, error) {

@@ -181,7 +181,13 @@ func (b *binding) declare(cmd *cobra.Command, r Route) {
 			names = append(names, "select", "exclude")
 		}
 	}
+	seen := make(map[string]bool, len(names))
 	for _, name := range names {
+		// Explicit route flags can overlap automatically inherited selectors.
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
 		if f := cmd.Flag(name); f != nil {
 			kind := f.Value.Type()
 			b.flags = append(b.flags, boundFlag{name, kind})

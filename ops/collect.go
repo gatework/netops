@@ -134,20 +134,7 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 	}
 	started := now().UTC()
 	commands := Commands(r.Probes, d, r.Dimensions)
-	fresh := capture.Capture{Host: d.Mgmt}
-	var opErr, closeErr error
-	if len(commands) == 0 {
-		opErr = failure.New(failure.CodeUnsupported, "collect")
-	} else {
-		opErr, closeErr = r.Dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
-			var err error
-			fresh, err = runPlan(ctx, s, d, r.Probes, r.Dimensions, commands)
-			if err != nil {
-				return err
-			}
-			return collectOptional(ctx, s, d, r.Probes, &fresh)
-		})
-	}
+	fresh, opErr, closeErr := collectFresh(ctx, r, d, commands)
 	key := cache.DeviceKey(d, d.Labels["view"])
 	persistCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
@@ -206,6 +193,42 @@ func collectOne(ctx context.Context, r CollectRequest, d device.Device, now func
 		return fresh, receipt, err
 	}
 	return merged, receipt, err
+}
+
+// Reject identity conflicts before hooks, rolling snapshots or successful
+// status updates. Only the failed attempt may cross this boundary.
+func collectFresh(ctx context.Context, r CollectRequest, d device.Device, commands []string) (capture.Capture, error, error) {
+	fresh := capture.Capture{Host: d.Mgmt}
+	if len(commands) == 0 {
+		return fresh, failure.New(failure.CodeUnsupported, "collect"), nil
+	}
+	opErr, closeErr := r.Dialer.Open(ctx, d.Clone(), func(ctx context.Context, s Session) error {
+		if peer, ok := s.(IdentityReporter); ok && peer.Identity() == cache.IdentityMismatch {
+			return failure.New(failure.CodeDrifted, "collect").Because("identity_mismatch")
+		}
+		var err error
+		fresh, err = runPlan(ctx, s, d, r.Probes, r.Dimensions, commands)
+		if err == nil && !conflictingCapture(fresh) {
+			err = collectOptional(ctx, s, d, r.Probes, &fresh)
+		}
+		if conflictingCapture(fresh) {
+			return errors.Join(failure.New(failure.CodeDrifted, "collect").Because("identity_mismatch"), err)
+		}
+		return err
+	})
+	if slices.Contains(failure.Classify(opErr), failure.CodeDrifted) || slices.Contains(failure.Classify(closeErr), failure.CodeDrifted) {
+		if failure.Primary(opErr) != failure.CodeDrifted {
+			opErr = errors.Join(failure.New(failure.CodeDrifted, "collect"), opErr)
+		}
+		fresh = capture.Capture{}
+	}
+	return fresh, opErr, closeErr
+}
+
+func conflictingCapture(c capture.Capture) bool {
+	return slices.ContainsFunc(c.Outputs, func(o capture.Output) bool {
+		return o.Identity == cache.IdentityMismatch || o.Failure == failure.CodeDrifted
+	})
 }
 
 // Only the plan provider can attest reuse. Its explicit no-attempt flag
@@ -290,7 +313,7 @@ func collectOptional(ctx context.Context, s Session, d device.Device, p Probes, 
 	// Rejected or unavailable supplementary reads leave the required
 	// evidence usable. Identity, contract, budget and cancellation errors are fatal.
 	codes := failure.Classify(err)
-	if slices.Contains(codes, failure.CodeProtocol) || slices.Contains(codes, failure.CodeLimit) || failure.Cancelled(err) {
+	if slices.Contains(codes, failure.CodeDrifted) || slices.Contains(codes, failure.CodeProtocol) || slices.Contains(codes, failure.CodeLimit) || failure.Cancelled(err) {
 		return err
 	}
 	return ctx.Err()

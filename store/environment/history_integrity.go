@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+
+	"github.com/gatework/netops/v2/evidence"
 )
 
 // SQLite also executes ON DELETE CASCADE for dependents we don't own.
@@ -58,6 +60,65 @@ func verifyProjections(ctx context.Context, db *sql.DB, name string) error {
 		if !json.Valid(payload) || string(projectionDigest(ref, key, receipt, payload)) != digest {
 			return integrityError("projection_integrity_mismatch")
 		}
+	}
+	return rows.Err()
+}
+
+// A copy can retain a collection's original digest but lose complete members
+// and all their descendants without violating any foreign keys. Bind the plan
+// to what can actually be replayed. VerifyHistory checks the private witness,
+// projection and body digests against their bytes, so no BLOB is duplicated
+// here. Read in key order rather than sorting serialized receipts or bodies.
+func hashReplayEvidence(ctx context.Context, q historyReader, h *evidence.Hasher, ids string) error {
+	const selected = " IN (SELECT value FROM json_each(?))"
+	records := []struct {
+		label, optional, query string
+	}{
+		{"member", "", `SELECT json_array(m.collection_id,m.device_key,m.source,m.failure,p.witness_sha256)
+ FROM members m LEFT JOIN private_members p USING(collection_id,device_key)
+ WHERE m.collection_id` + selected + ` ORDER BY m.collection_id,m.device_key`},
+		{"coverage", "", `SELECT json_array(collection_id,device_key,dimension,status,source,observed_at)
+ FROM coverage WHERE collection_id` + selected + ` ORDER BY collection_id,device_key,dimension`},
+		{"observation", "", `SELECT json_array(o.collection_id,o.device_key,o.sequence,o.observation_id,
+ o.command_sha256,o.observed_at,o.status,o.body_sha256,o.bytes,p.digest,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure)
+ FROM observations o LEFT JOIN private_outputs p USING(observation_id)
+ WHERE o.collection_id` + selected + ` ORDER BY o.collection_id,o.device_key,o.sequence`},
+		{"handoff", "private_handoffs", `SELECT json_array(collection_id,device_key,digest)
+ FROM private_handoffs WHERE collection_id` + selected + ` ORDER BY collection_id,device_key`},
+		{"location", "", `SELECT json_array(collection_id,device_key,observation_id,subject,kind,location,observed_at)
+ FROM locations WHERE collection_id` + selected + ` ORDER BY 1`},
+		{"scoped_location", "scoped_locations", `SELECT json_array(collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni)
+ FROM scoped_locations WHERE collection_id` + selected + ` ORDER BY 1`},
+	}
+	for _, record := range records {
+		if record.optional != "" {
+			present, err := tablePresent(ctx, q, record.optional)
+			if err != nil {
+				return err
+			}
+			if !present {
+				continue
+			}
+		}
+		if err := hashHistoryRows(ctx, q, h, ids, record.label, record.query); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func hashHistoryRows(ctx context.Context, q historyReader, h *evidence.Hasher, ids, label, query string) error {
+	rows, err := q.QueryContext(ctx, query, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var data string
+		if err := rows.Scan(&data); err != nil {
+			return err
+		}
+		h.String(label, data)
 	}
 	return rows.Err()
 }

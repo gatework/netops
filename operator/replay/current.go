@@ -14,6 +14,7 @@ import (
 )
 
 type currentResult struct {
+	Revision    string                       `json:"revision,omitempty"`
 	Environment string                       `json:"environment"`
 	Module      string                       `json:"module"`
 	Rows        []environment.DimensionState `json:"rows"`
@@ -25,43 +26,15 @@ func currentFields() object {
 	return object{"device_key": identifier(), "limit": limitSchema(), "offset": object{"type": "integer", "minimum": 0, "maximum": 2147483647}, "dimension": object{"type": "array", "minItems": 1, "maxItems": 128, "items": identifier()}}
 }
 
-func current(s scope) operator.Operation {
-	return operation(s, "current", "按设备键和维度查看最近尝试与有效证据。不会刷新。", "read", currentFields(), nil, readCurrent)
-}
-
-func readCurrent(ctx context.Context, q query) (currentResult, []string, []string, error) {
-	return loadCurrent(ctx, q, nil)
-}
-
-type revisionedCurrent struct {
-	currentResult
-	Revision string `json:"revision,omitempty"`
-}
-
-func (r revisionedCurrent) links(q query) []link {
-	links := r.currentResult.links(q)
-	for _, next := range links {
-		next.args["revision"] = r.Revision
-	}
-	return links
-}
-
 // RevisionedCurrent binds continuations to the entire selected set of
-// attempts and effective observations. Existing catalogs opt in explicitly.
+// attempts and effective observations. Operations includes it by default.
 func RevisionedCurrent(module, name string, bound bool) operator.Operation {
 	fields := currentFields()
 	fields["revision"] = object{"type": "string", "pattern": "^[0-9a-f]{64}$"}
-	return operation(scope{module, name, bound}, "current", "按设备键和维度查看最近尝试与有效证据。续页需携带 revision。", "read", fields, nil, func(ctx context.Context, q query) (revisionedCurrent, []string, []string, error) {
-		if q.Offset > 0 && q.Revision == "" {
-			return revisionedCurrent{}, nil, nil, operator.ErrArguments
-		}
-		var revision string
-		result, refs, gaps, err := loadCurrent(ctx, q, &revision)
-		return revisionedCurrent{result, revision}, refs, gaps, err
-	})
+	return operation(scope{module, name, bound}, "current", "按设备键和维度查看最近尝试与有效证据。续页需携带 revision。", "read", fields, nil, loadCurrent)
 }
 
-func loadCurrent(ctx context.Context, q query, revision *string) (currentResult, []string, []string, error) {
+func loadCurrent(ctx context.Context, q query) (currentResult, []string, []string, error) {
 	out := currentResult{Environment: q.Environment, Module: q.Module, Rows: []environment.DimensionState{}}
 	var dims []evidence.Dimension
 	for _, name := range q.Dimension {
@@ -116,10 +89,8 @@ func loadCurrent(ctx context.Context, q query, revision *string) (currentResult,
 		gaps = append(gaps, "observation_incomplete")
 	}
 	// Bind the effective evidence after change boundaries have withdrawn stale references.
-	if revision != nil {
-		if err := bindRevision(ctx, q, rows, expected, gaps, revision); err != nil {
-			return out, nil, nil, err
-		}
+	if err := bindRevision(ctx, q, rows, expected, gaps, &out.Revision); err != nil {
+		return out, nil, nil, err
 	}
 	end := min(q.Offset+q.Limit, len(rows))
 	if end < len(rows) {

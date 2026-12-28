@@ -54,6 +54,9 @@ func (s scope) resolve(ctx context.Context, action string, input object) (query,
 	if err != nil || json.Unmarshal(raw, &q) != nil || s.bound && q.Environment != "" {
 		return q, operator.ErrArguments
 	}
+	if action == "current" && q.Offset > 0 && q.Revision == "" {
+		return q, operator.ErrArguments
+	}
 	q.Limit = cmp.Or(q.Limit, 50)
 	q.Module = s.module
 	// Service accounts can supply explicit roots without a home directory.
@@ -158,7 +161,7 @@ func Operations(items []operator.Operation, module, name string, bound bool) []o
 	return []operator.Operation{
 		operation(s, "collections", "离线列出采集批次，按完成时间倒序。将 next_before 传给 before 继续。", "read", object{"limit": limitSchema(), "before": identifier()}, nil, listBatches),
 		operation(s, "members", "查看固定批次的设备键、采集来源、失败和观测数量。", "read", object{"collection_id": identifier(), "limit": limitSchema(), "offset": object{"type": "integer", "minimum": 0, "maximum": 2147483647}}, []string{"collection_id"}, listMembers),
-		current(s),
+		RevisionedCurrent(module, name, bound),
 		refresh(s, items),
 	}
 }

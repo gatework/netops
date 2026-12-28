@@ -76,6 +76,14 @@ func Access(t *testing.T, r *operator.Registry, module, modelPermission string) 
 			t.Fatalf("unexpected access for %s: %v %s/%s/%s %q", rule.name, ok, item.Effect, permission, resource, item.Route)
 		}
 	}
+	item, _ := r.Lookup(module + ".current")
+	props, _ := item.InputSchema["properties"].(map[string]any)
+	if props["revision"] == nil {
+		t.Fatalf("%s.current does not declare revision", module)
+	}
+	if _, err := r.Call(t.Context(), module+".current", map[string]any{"offset": 1}, nil); !errors.Is(err, operator.ErrArguments) {
+		t.Fatalf("%s.current accepted offset without revision: %v", module, err)
+	}
 	if _, err := r.Call(t.Context(), module+".refresh", nil, nil); !errors.Is(err, operator.ErrDenied) {
 		t.Fatalf("read can refresh: %v", err)
 	}

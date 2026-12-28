@@ -19,6 +19,23 @@ func WithIssue(err error, field, reason string) error {
 	return term.WithIssue(err, term.Issue{Code: "invalid_arguments", Field: field, Reason: reason})
 }
 
+// FlagIssue reports known flag names and fixed reasons, never user-supplied
+// values or the spelling of an unknown flag.
+func FlagIssue(err error) (term.Issue, bool) {
+	invalidValue, _ := errors.AsType[*pflag.InvalidValueError](err)
+	missingValue, _ := errors.AsType[*pflag.ValueRequiredError](err)
+	unknown, _ := errors.AsType[*pflag.NotExistError](err)
+	switch {
+	case invalidValue != nil:
+		return term.Issue{Code: "invalid_arguments", Field: invalidValue.GetFlag().Name, Reason: "invalid_value"}, true
+	case missingValue != nil:
+		return term.Issue{Code: "invalid_arguments", Field: missingValue.GetFlag().Name, Reason: "required"}, true
+	case unknown != nil:
+		return term.Issue{Code: "invalid_arguments", Reason: "unknown_field"}, true
+	}
+	return term.Issue{}, false
+}
+
 // ConfigureFailure retains safe details for a machine-mode early exit. Call after
 // Cobra returns and before the existing deferred CommandOutput.Finish.
 func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []string, err error) {
@@ -30,16 +47,10 @@ func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []str
 	}
 	issue, labeled := term.IssueOf(err)
 	if !labeled {
-		invalidValue, _ := errors.AsType[*pflag.InvalidValueError](err)
-		missingValue, _ := errors.AsType[*pflag.ValueRequiredError](err)
-		unknown, _ := errors.AsType[*pflag.NotExistError](err)
+		issue, labeled = FlagIssue(err)
+	}
+	if !labeled {
 		switch {
-		case invalidValue != nil:
-			issue = term.Issue{Code: "invalid_arguments", Field: invalidValue.GetFlag().Name, Reason: "invalid_value"}
-		case missingValue != nil:
-			issue = term.Issue{Code: "invalid_arguments", Field: missingValue.GetFlag().Name, Reason: "required"}
-		case unknown != nil:
-			issue = term.Issue{Code: "invalid_arguments", Reason: "unknown_field"}
 		case errors.Is(err, context.DeadlineExceeded):
 			issue.Code = "timeout"
 		case errors.Is(err, context.Canceled):
@@ -57,8 +68,8 @@ func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []str
 		}
 	}
 	schema := ""
-	if MachineOutput(cmd, args) {
-		schema = resultSchema(cmd)
+	if machine, preview := outputFlags(cmd, args); machine {
+		schema = variantSchema(cmd, preview)
 	}
 	output.Failure(schema, issue)
 	if reported, ok := errors.AsType[interface {
@@ -75,18 +86,28 @@ const parsedFlags = "gatework.dev/flags-parsed"
 // Conflicting --format and --json requests are usage errors. Report such
 // errors as JSON when either final option requests JSON.
 func MachineOutput(cmd *cobra.Command, args []string) bool {
+	machine, _ := outputFlags(cmd, args)
+	return machine
+}
+
+func outputFlags(cmd *cobra.Command, args []string) (machine, preview bool) {
 	if !cmd.DisableFlagParsing && cmd.Annotations[parsedFlags] == "true" {
 		selected, _ := cmd.Flags().GetBool("json")
 		format, _ := cmd.Flags().GetString("format")
-		return selected || format == "json"
+		preview, _ = cmd.Flags().GetBool("dry-run")
+		return selected || format == "json", preview
 	}
 	// An unknown flag can stop parsing before --json. Use Cobra to identify
-	// the command, then inspect only the format switches and known arities.
+	// the command, then inspect output switches and known arities.
 	if cmd == cmd.Root() {
 		if selected, _, err := cmd.Find(args); err == nil && selected != nil {
 			cmd = selected
 		}
 	}
+	return unparsedOutputFlags(cmd, args)
+}
+
+func unparsedOutputFlags(cmd *cobra.Command, args []string) (machine, preview bool) {
 	var selected, format bool
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -95,11 +116,23 @@ func MachineOutput(cmd *cobra.Command, args []string) bool {
 		}
 		key, value, hasValue := strings.Cut(arg, "=")
 		switch key {
-		case "--json":
-			if !hasValue {
-				selected = true
-			} else if b, err := strconv.ParseBool(value); err == nil {
-				selected = b
+		case "--json", "--dry-run":
+			if !hasValue && consumesValue(cmd, key) {
+				i++
+				continue
+			}
+			enabled := true
+			if hasValue {
+				parsed, err := strconv.ParseBool(value)
+				if err != nil {
+					continue
+				}
+				enabled = parsed
+			}
+			if key == "--json" {
+				selected = enabled
+			} else {
+				preview = enabled
 			}
 		case "--format":
 			if !hasValue && i+1 < len(args) {
@@ -113,7 +146,7 @@ func MachineOutput(cmd *cobra.Command, args []string) bool {
 			}
 		}
 	}
-	return selected || format
+	return selected || format, preview
 }
 
 func consumesValue(cmd *cobra.Command, key string) bool {

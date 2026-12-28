@@ -10,6 +10,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/gatework/netops/v2/cache"
 	"github.com/gatework/netops/v2/evidence"
 )
 
@@ -89,15 +90,32 @@ func tablePresent(ctx context.Context, q querier, name string) (bool, error) {
 	return ok, err
 }
 
+// Include fresh attempts too. A new conflicting receipt must never displace
+// the last usable observation of a device whose older runs may rotate.
+const rotationHeaders = `WITH affected AS MATERIALIZED (
+ SELECT DISTINCT c.module,m.device_key FROM collections c JOIN members m USING(collection_id)
+ WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND c.finished_at<?2
+)
+SELECT m.collection_id,m.device_key,` + headerColumns + `
+ FROM affected a JOIN members m ON m.device_key=a.device_key
+ JOIN collections c ON c.collection_id=m.collection_id AND c.module=a.module
+ LEFT JOIN private_members p ON p.collection_id=m.collection_id AND p.device_key=m.device_key`
+
 // Retain complete runs. A new publication of old data never advances its sample day.
 // Keep the latest attempt, latest success and latest failure independently, including
 // failures with no dimension. A verified configuration has its own acquisition path.
-const candidatesSQL = `WITH observations_ranked AS (
+// Give the rejection keys TEXT affinity to permit indexed joins on both keys.
+const candidatesSQL = `WITH rejected AS MATERIALIZED (
+ SELECT CAST(json_extract(value,'$.collection_id') AS TEXT) AS collection_id,
+ CAST(json_extract(value,'$.device_key') AS TEXT) AS device_key,
+ CAST(json_extract(value,'$.dimension') AS TEXT) AS dimension FROM json_each(?5)
+), observations_ranked AS (
  SELECT c.collection_id, m.device_key, c.module, coalesce(nullif(c.finished_at,''),c.started_at) AS finished,
- coalesce(v.dimension,'') AS dim, v.observed_at AS sampled, coalesce(v.status,'') AS status,
- CASE WHEN v.status='complete' AND v.observed_at<>'' AND v.source NOT IN ('fallback','unavailable') THEN 1 ELSE 0 END AS usable
+ coalesce(v.dimension,'') AS dim, v.observed_at AS sampled, CASE WHEN r.collection_id IS NOT NULL AND v.status!='not_requested' THEN 'failed' ELSE coalesce(v.status,'') END AS status,
+ CASE WHEN r.collection_id IS NULL AND ` + usableCoverage + ` THEN 1 ELSE 0 END AS usable
  FROM collections c JOIN members m USING(collection_id)
  LEFT JOIN coverage v USING(collection_id,device_key)
+ LEFT JOIN rejected r USING(collection_id,device_key,dimension)
  WHERE c.module IN (SELECT value FROM json_each(?1))
 ), ranked AS (
  SELECT collection_id,finished,usable,status,sampled,
@@ -112,11 +130,15 @@ const candidatesSQL = `WITH observations_ranked AS (
  UNION SELECT collection_id FROM (
  SELECT o.collection_id,row_number() OVER(PARTITION BY o.device_key ORDER BY o.observed_at DESC,o.collection_id DESC) AS n
  FROM observations o JOIN private_outputs p USING(observation_id) JOIN coverage v USING(collection_id,device_key)
- WHERE p.command='running-config' AND v.dimension='configuration' AND v.status='complete'
+ LEFT JOIN rejected r USING(collection_id,device_key,dimension)
+ WHERE r.collection_id IS NULL AND p.command='running-config' AND v.dimension='configuration' AND ` + usableCoverage + `
  AND o.status='complete' AND o.observed_at=v.observed_at) WHERE n=1
  UNION SELECT collection_id FROM (
  SELECT c.collection_id,row_number() OVER(PARTITION BY c.module,m.device_key ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,c.collection_id DESC) AS n
  FROM collections c JOIN members m USING(collection_id)) WHERE n=1
+ UNION SELECT collection_id FROM (
+ SELECT c.collection_id,row_number() OVER(PARTITION BY c.module,m.device_key ORDER BY coalesce(nullif(c.finished_at,''),c.started_at) DESC,c.collection_id DESC) AS n
+ FROM collections c JOIN members m USING(collection_id) WHERE ` + unscopedFailure + `) WHERE n=1
 )
 SELECT c.collection_id,json_array(c.module,c.started_at,c.finished_at,h.digest) FROM collections c JOIN collection_hash h USING(collection_id)
  WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND c.finished_at<?2
@@ -145,6 +167,36 @@ func heldIDs(ctx context.Context, q historyReader) ([]string, error) {
 	return ids, rows.Err()
 }
 
+func rotationCandidates(ctx context.Context, q historyReader, p Retention, holds []string, now time.Time) (*sql.Rows, error) {
+	modules, err := json.Marshal(p.Modules)
+	if err != nil {
+		return nil, err
+	}
+	protected, err := json.Marshal(holds)
+	if err != nil {
+		return nil, err
+	}
+	now = now.UTC()
+	cutoff := utc(now.AddDate(0, 0, -p.FullDays))
+	var rejected []coverageRef
+	_, err = visitReceipts(ctx, q, func(ref MemberRef, r *cache.Receipt) {
+		conflict := r.IdentityConflict()
+		for _, d := range r.Dimensions {
+			if conflict || d.HasFallback() {
+				rejected = append(rejected, coverageRef{ref, d.Dimension})
+			}
+		}
+	}, rotationHeaders, string(modules), cutoff)
+	if err != nil {
+		return nil, fmt.Errorf("environment: rotation receipts: %w", err)
+	}
+	conflicts, err := json.Marshal(rejected)
+	if err != nil {
+		return nil, err
+	}
+	return q.QueryContext(ctx, candidatesSQL, string(modules), cutoff, utc(now.AddDate(0, 0, -p.DailyDays)), string(protected), string(conflicts))
+}
+
 func historyPlan(ctx context.Context, q historyReader, name string, p Retention, now time.Time) (HistorySummary, []string, error) {
 	var out HistorySummary
 	if now.IsZero() || p.FullDays < 1 || p.DailyDays < p.FullDays || p.DailyDays > 36500 || len(p.Modules) == 0 {
@@ -166,21 +218,12 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 	if err = q.QueryRowContext(ctx, "SELECT count(*) FROM collections").Scan(&out.Collections); err != nil {
 		return out, nil, err
 	}
-	modules, err := json.Marshal(p.Modules)
-	if err != nil {
-		return out, nil, err
-	}
-	protected, err := json.Marshal(holds)
-	if err != nil {
-		return out, nil, err
-	}
-	now = now.UTC()
-	rows, err := q.QueryContext(ctx, candidatesSQL, string(modules), utc(now.AddDate(0, 0, -p.FullDays)), utc(now.AddDate(0, 0, -p.DailyDays)), string(protected))
+	rows, err := rotationCandidates(ctx, q, p, holds, now)
 	if err != nil {
 		return out, nil, fmt.Errorf("environment: retention candidates: %w", err)
 	}
 	defer rows.Close()
-	h := evidence.NewHasher("retention-v2").String("environment", name).
+	h := evidence.NewHasher("retention-v4").String("environment", name).
 		Set("modules", p.Modules).Int("full_days", int64(p.FullDays)).Int("daily_days", int64(p.DailyDays))
 	var ids []string
 	for rows.Next() {
@@ -198,6 +241,9 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 	if len(ids) > 0 {
 		payload, err := json.Marshal(ids)
 		if err != nil {
+			return out, nil, err
+		}
+		if err := hashReplayEvidence(ctx, q, h, string(payload)); err != nil {
 			return out, nil, err
 		}
 		if err := hashHistoryViews(ctx, q, h, string(payload)); err != nil {
@@ -266,11 +312,7 @@ func verifyHistoryMembers(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		for _, ref := range page {
-			m, err := loadMember(ctx, db, ref[0], ref[1])
-			if err != nil {
-				return err
-			}
-			if err = verifyCoverage(ctx, db, ref, m); err != nil {
+			if _, err := loadMember(ctx, db, ref[0], ref[1]); err != nil {
 				return err
 			}
 		}
@@ -293,11 +335,14 @@ func PruneHistory(ctx context.Context, path, name, backup string, p Retention, n
 	if err != nil {
 		return HistorySummary{}, err
 	}
-	copyInfo, err := os.Stat(backup)
+	copyState, err := generations(backup)
 	if err != nil {
 		return HistorySummary{}, err
 	}
-	if os.SameFile(origin, copyInfo) {
+	if copyState[0].info == nil {
+		return HistorySummary{}, os.ErrNotExist
+	}
+	if os.SameFile(origin, copyState[0].info) {
 		return HistorySummary{}, errors.New("environment: retention backup aliases live database")
 	}
 	if err := VerifyHistory(ctx, backup, name); err != nil {
@@ -335,6 +380,15 @@ func PruneHistory(ctx context.Context, path, name, backup string, p Retention, n
 		}
 		if err := retire(ctx, tx, ids, now); err != nil {
 			return err
+		}
+		// Reject replacement, removal or a concurrent write to the copy
+		// between verification and deletion. An error rolls back the batch.
+		after, err := generations(backup)
+		if err != nil {
+			return err
+		}
+		if !sameGenerations(copyState, after) {
+			return ErrGenerationChanged
 		}
 		result.Removed = len(ids)
 		return nil
@@ -403,38 +457,6 @@ func historyPage(ctx context.Context, db *sql.DB, last [2]string) ([][2]string, 
 	return page, rows.Err()
 }
 
-// Compare the query indexes used by retention with the authenticated private
-// receipt. A corrupted projection must never drive a deletion decision.
-func verifyCoverage(ctx context.Context, db *sql.DB, ref [2]string, m Member) error {
-	rows, err := db.QueryContext(ctx, `SELECT dimension,status,source,observed_at FROM coverage WHERE collection_id=? AND device_key=?`, ref[0], ref[1])
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	expected := map[string][3]string{}
-	for _, d := range m.Receipt.Dimensions {
-		expected[string(d.Dimension)] = [3]string{string(d.Status), string(d.Source), utc(d.ObservedAt)}
-	}
-	for rows.Next() {
-		var dim string
-		var actual [3]string
-		if err := rows.Scan(&dim, &actual[0], &actual[1], &actual[2]); err != nil {
-			return err
-		}
-		if value, ok := expected[dim]; !ok || value != actual {
-			return integrityError("coverage_mismatch")
-		}
-		delete(expected, dim)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if len(expected) != 0 {
-		return integrityError("coverage_mismatch")
-	}
-	return nil
-}
-
 // Findings and object evaluations can be attached after acquisition. Include
 // their sorted content so a backup made before assessment cannot authorize
 // deletion of the new evidence.
@@ -471,17 +493,5 @@ func hashEvaluations(ctx context.Context, q historyReader, h *evidence.Hasher, i
 		query += ` UNION ALL SELECT json_array(collection_id,evaluation_id,policy)
  FROM private_evaluation_headers WHERE collection_id IN (SELECT value FROM json_each(?1))`
 	}
-	rows, err := q.QueryContext(ctx, query+" ORDER BY data", ids)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var data string
-		if err := rows.Scan(&data); err != nil {
-			return err
-		}
-		h.String("evaluation", data)
-	}
-	return rows.Err()
+	return hashHistoryRows(ctx, q, h, ids, "evaluation", query+" ORDER BY data")
 }

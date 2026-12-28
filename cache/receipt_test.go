@@ -117,3 +117,20 @@ func TestIdentityConflictScope(t *testing.T) {
 		t.Fatal("ignored explicit command drift")
 	}
 }
+
+func TestAttemptScopeAndConflict(t *testing.T) {
+	t.Parallel()
+	var r cache.Receipt
+	if r.HasRequestedDimension() {
+		t.Fatal("empty receipt created an attempt")
+	}
+	r.Dimensions = []cache.DimensionReceipt{{Status: evidence.StatusNotRequested}}
+	if r.HasRequestedDimension() {
+		t.Fatal("placeholder created an attempt")
+	}
+	d := cache.DimensionReceipt{Status: evidence.StatusFailed, Commands: []cache.CommandReceipt{{Failure: failure.CodeDrifted}}}
+	r.Dimensions = append(r.Dimensions, d)
+	if !r.HasRequestedDimension() || !d.IdentityConflict() || !r.IdentityConflict() {
+		t.Fatal("explicit command drift lost")
+	}
+}
