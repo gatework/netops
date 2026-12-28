@@ -46,6 +46,9 @@ func recordOutcomes(ctx context.Context, tx *sql.Tx, id string, rows []assess.Ob
 	}
 	seen := make(map[[3]string]bool, len(rows))
 	for _, o := range rows {
+		if len(o.Evidence) > 0 {
+			return errors.New("environment: evidence requires a versioned evaluation")
+		}
 		k := [3]string{o.DeviceKey, o.Rule, o.Subject}
 		if seen[k] {
 			return errors.New("environment: duplicate evaluation object")
@@ -102,7 +105,7 @@ func EvaluatedOutcomes(ctx context.Context, path string, ref CollectionRef, id s
 		if err != nil {
 			return err
 		}
-		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at,supporting_at FROM ` + source
+		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at,supporting_at,proofs FROM ` + source
 		if keys != nil {
 			raw, err := json.Marshal(keys)
 			if err != nil {
@@ -142,11 +145,15 @@ func EvaluatedOutcomes(ctx context.Context, path string, ref CollectionRef, id s
 
 func readObservation(rows *sql.Rows) (assess.Observation, error) {
 	var o assess.Observation
-	var at, support string
-	if err := rows.Scan(&o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &o.Severity, &o.ObservationID, &at, &support); err != nil {
+	var at, support, proofs string
+	if err := rows.Scan(&o.DeviceKey, &o.Rule, &o.Subject, &o.Policy, &o.Status, &o.Severity, &o.ObservationID, &at, &support, &proofs); err != nil {
 		return o, fmt.Errorf("environment: outcome: %w", err)
 	}
-	err := observationClocks(&o, at, support)
+	if err := observationClocks(&o, at, support); err != nil {
+		return o, err
+	}
+	var err error
+	o.Evidence, err = DecodeProofs(proofs)
 	return o, err
 }
 

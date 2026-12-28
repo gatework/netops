@@ -7,6 +7,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-cmp/cmp"
+
 	"github.com/gatework/netops/v2/assess"
 	"github.com/gatework/netops/v2/store/environment"
 )
@@ -57,7 +59,7 @@ func TestOutcomeScopeAndAtomicity(t *testing.T) {
 		t.Fatalf("partial evaluation: %d %v", n, err)
 	}
 	got, err := environment.Outcomes(ctx, path, ref)
-	if err != nil || len(got) != 1 || got[0] != o {
+	if err != nil || len(got) != 1 || !cmp.Equal(got[0], o) {
 		t.Fatal(got, err)
 	}
 	dst := filepath.Join(root, "public.sqlite")

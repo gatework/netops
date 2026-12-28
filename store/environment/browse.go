@@ -144,20 +144,30 @@ func PinnedMember(ctx context.Context, path string, ref CollectionRef, key strin
 	}
 	var m VerifiedMember
 	err := Read(ctx, path, func(db *sql.DB) error {
-		if err := privateScope(ctx, db, ref); err != nil {
-			return err
-		}
 		var err error
-		m, err = loadVerifiedMember(ctx, db, ref.ID, key)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrReplayUnavailable
-		}
+		m, err = PinnedMemberInView(ctx, db, ref, key)
 		return err
 	})
 	if err != nil {
 		return VerifiedMember{}, err
 	}
 	return m, nil
+}
+
+// PinnedMemberInView reads one verified member inside an existing Read callback.
+// The caller must discard all results if the outer generation check fails.
+func PinnedMemberInView(ctx context.Context, db *sql.DB, ref CollectionRef, key string) (VerifiedMember, error) {
+	if ref.ID == "" || key == "" {
+		return VerifiedMember{}, ErrReplayUnavailable
+	}
+	if err := privateScope(ctx, db, ref); err != nil {
+		return VerifiedMember{}, err
+	}
+	m, err := loadVerifiedMember(ctx, db, ref.ID, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return VerifiedMember{}, ErrReplayUnavailable
+	}
+	return m, err
 }
 
 // ListScopedBatches counts only authorized historical members, before applying
