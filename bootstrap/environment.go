@@ -17,9 +17,11 @@ import (
 
 // Environment describes the common sources and connection settings for one network.
 type Environment struct { //nolint:recvcheck // Value accessors support temporary profiles. Resolution also accepts a nil optional profile.
+	Refresh              Refresh            `yaml:"refresh,omitempty" json:"-"`
 	Collect              CollectionSettings `yaml:"collect,omitempty" json:"-"`
 	Freshness            Freshness          `yaml:"freshness,omitempty" json:"-"`
 	root                 RootSettings
+	legacy               legacySettings
 	loginSet, commandSet bool
 	Name                 string `yaml:"-"`
 	// ExecutionOwner is the environment's explicit device-write authority.

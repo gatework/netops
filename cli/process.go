@@ -57,6 +57,9 @@ func RunAppProcessArgs(app string, args []string, commands func() *cobra.Command
 	defer stop()
 	ctx = term.WithRequest(ctx)
 	var opts bootstrap.ProcessOptions
+	if app != "" && commands != nil && DiscoveryRequest(args) {
+		return Discover(ctx, commands(), args, os.Stdout, os.Stderr)
+	}
 	if app != "" {
 		opts = ProcessOptions(commands, args)
 		if opts.Command == "help" || opts.Command == "completion" || len(args) == 0 {
@@ -83,21 +86,41 @@ func startupFailure(ctx context.Context, args []string, commands func() *cobra.C
 	if commands != nil {
 		root = commands()
 	}
-	field, _ := errors.AsType[bootstrap.FieldError](err)
 	if !MachineOutput(root, args) {
-		if field == "GATEWORK_LOG_LEVEL" {
-			_, _ = fmt.Fprintln(os.Stderr, invalidLogLevel)
-		} else {
-			_, _ = fmt.Fprintln(os.Stderr, err)
-		}
+		_, _ = fmt.Fprintln(os.Stderr, startupDiagnostic(err))
 		return term.ExitUsage
 	}
 	output := term.NewCommandOutput(os.Stdout)
 	output.SetRequestID(term.RequestID(ctx))
-	output.Failure(startupSchema(root, args, bind), term.Issue{Code: "invalid_config", Field: string(field)})
+	issue := configurationIssue(output, err)
+	output.Failure(startupSchema(root, args, bind), issue)
 	code := term.ExitUsage
 	output.Finish(&code)
 	return code
+}
+
+// Collapse joined bootstrap errors into a single action. Only missing
+// managed files warrant initialization. Machine issues stay independent.
+func startupDiagnostic(err error) string {
+	if cmd := bootstrap.InitCommand(err); cmd != "" {
+		return "项目缺少配置，请运行 " + cmd
+	}
+	field, ok := errors.AsType[bootstrap.FieldError](err)
+	if !ok {
+		return err.Error()
+	}
+	switch field {
+	case "GATEWORK_LOG_LEVEL":
+		return invalidLogLevel
+	case "layout_version":
+		return "项目布局版本不兼容，请运行 netops settings doctor 检查迁移要求"
+	case "environment":
+		return "环境名称无效，请检查 --environment 和 GATEWORK_ENVIRONMENT"
+	case "parallel", "collect.parallel", "collect.max_parallel":
+		return "并发配置无效，请核对 collect.parallel、模块覆盖值和 collect.max_parallel，再运行 netops settings validate"
+	default:
+		return "配置字段无效 " + term.SingleLine(string(field)) + "，请运行 netops settings validate 检查配置"
+	}
 }
 
 // ProcessOptions reads only the disposable command tree. Cobra resolves option

@@ -384,6 +384,10 @@ func (r RefreshRequest) liveResults(now func() time.Time, rep batch.Report[captu
 		at := now()
 		entry := cache.Entry{Device: item.Device, Recorded: recordedBy(r.Probes, item.Device, c, r.Dimensions, at)}
 		online := out.Receipts[i].Source != cache.SourceReused
+		if online {
+			entry.Status.LastAttempt = out.Receipts[i].LastAttempt
+			entry.Status.Failure = out.Receipts[i].Failure
+		}
 		fr := r.Policy.Fresh(at, entry, r.Dimensions, cache.Decision{}, online && item.State == batch.StateSucceeded)
 		fr.Receipt = &out.Receipts[i]
 		if online {

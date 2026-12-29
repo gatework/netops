@@ -36,6 +36,18 @@ func FlagIssue(err error) (term.Issue, bool) {
 	return term.Issue{}, false
 }
 
+func configurationIssue(output *term.CommandOutput, err error) term.Issue {
+	field, _ := errors.AsType[bootstrap.FieldError](err)
+	issue := term.Issue{Code: "invalid_config", Field: string(field)}
+	if cmd := bootstrap.InitCommand(err); cmd != "" {
+		output.SetInitCommand(cmd)
+		issue.Reason = "initialization_required"
+	} else if field == "layout_version" {
+		issue.Reason = "migration_required"
+	}
+	return issue
+}
+
 // ConfigureFailure retains safe details for a machine-mode early exit. Call after
 // Cobra returns and before the existing deferred CommandOutput.Finish.
 func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []string, err error) {
@@ -49,6 +61,9 @@ func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []str
 	if !labeled {
 		issue, labeled = FlagIssue(err)
 	}
+	if labeled && issue.Code == "invalid_config" && bootstrap.InitCommand(err) != "" {
+		issue = configurationIssue(output, err)
+	}
 	if !labeled {
 		switch {
 		case errors.Is(err, context.DeadlineExceeded):
@@ -56,7 +71,7 @@ func ConfigureFailure(output *term.CommandOutput, cmd *cobra.Command, args []str
 		case errors.Is(err, context.Canceled):
 			issue.Code = "interrupted"
 		case errors.Is(err, bootstrap.ErrConfig):
-			issue.Code = "invalid_config"
+			issue = configurationIssue(output, err)
 		case errors.Is(err, ErrUsage):
 			issue.Code = "invalid_arguments"
 		case errors.Is(err, ErrNoData):

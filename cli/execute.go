@@ -33,14 +33,7 @@ func Execute(ctx context.Context, root *cobra.Command) (*cobra.Command, error) {
 			helpErr = err
 			return
 		}
-		description := helpDescription(cmd)
-		if description != "" {
-			if _, err := fmt.Fprintln(out, description+"\n"); err != nil {
-				helpErr = err
-				return
-			}
-		}
-		helpErr = usage.Execute(out, cmd)
+		helpErr = PrintHelp(out, cmd)
 	})
 	// A panic prevents Cobra from returning its selected command. The
 	// argument hook has already bound the safe operation name in that case.

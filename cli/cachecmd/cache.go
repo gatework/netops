@@ -146,6 +146,7 @@ type ConfigurationStatus struct {
 
 // DeviceStatus separates runtime coverage, configuration and refresh outcomes.
 type DeviceStatus struct {
+	Windows              []cache.Window       `json:"windows,omitempty"`
 	ConfigurationAttempt *cache.Status        `json:"configuration_attempt,omitempty"`
 	Configuration        *ConfigurationStatus `json:"configuration,omitempty"`
 	ConfigurationError   failure.Code         `json:"configuration_error,omitempty"`
@@ -190,6 +191,24 @@ func (s Scope) Status(cmd *cobra.Command) error {
 	err := s.configurationStatus(ctx, devices, rows)
 	if err != nil && !errors.Is(err, ErrPartial) {
 		return err
+	}
+	now := time.Now()
+	policy, _ := s.Profile.ResolveCollection("netops", 0)
+	age := cache.Policy{DefaultTTL: policy.RuntimeTTL, TTL: map[evidence.Dimension]time.Duration{"configuration": policy.ConfigTTL}, Backoff: policy.RetryAfter}
+	for i := range rows {
+		row := &rows[i]
+		var runtime, configState cache.Status
+		var configAt time.Time
+		if row.Attempt != nil {
+			runtime = *row.Attempt
+		}
+		if row.ConfigurationAttempt != nil {
+			configState = *row.ConfigurationAttempt
+		}
+		if row.Configuration != nil {
+			configAt = row.Configuration.Checked
+		}
+		row.Windows = []cache.Window{age.Window(now, "runtime", row.RecordedAt, runtime), age.Window(now, "configuration", configAt, configState)}
 	}
 	if jsonOutput(cmd) {
 		return errors.Join(err, cli.WriteCommandResult(cmd, StatusResult{Environment: s.Profile.Name, Devices: rows}, nil))

@@ -185,6 +185,14 @@ func (a *Archive) putLocked(ctx context.Context, e config.Backup, idx index, raw
 		if e.At.Before(p.At) || e.At.Before(idx.Checked) {
 			return config.Archived{}, fmt.Errorf("archive: %s: backup at %s predates the latest observation of version %d", e.Device, e.At.Format(time.RFC3339), p.Seq)
 		}
+		if e.At.Equal(idx.Checked) {
+			if rawDigest == "" {
+				rawDigest = evidence.DigestString(e.Text)
+			}
+			if rawDigest != p.Digest || p.Normalized != e.Normalized {
+				return config.Archived{}, fmt.Errorf("archive: conflicting configuration at %s", e.At)
+			}
+		}
 		if p.Normalized == e.Normalized && (rawDigest == "" || p.Digest == rawDigest) {
 			if _, err := a.Get(ctx, p); err != nil {
 				return config.Archived{}, err

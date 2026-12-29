@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -110,6 +111,31 @@ func TestHistoryRotation(t *testing.T) {
 	post, err := env.PruneHistory(ctx, path, "lab", backup, policy, now, pre.Digest)
 	if err != nil || post.Removed != 2 {
 		t.Fatal(post, err)
+	}
+	report := post.CapacityReport
+	if report == nil || report.SourceBefore == nil || report.Backup == nil || report.SourceAfter == nil || report.AfterIssue != "" {
+		t.Fatalf("incomplete capacity report %+v", report)
+	}
+	before, saved, after := report.SourceBefore, report.Backup, report.SourceAfter
+	for _, sample := range []*env.Capacity{before, saved, after} {
+		stamp, err := time.Parse(time.RFC3339Nano, sample.MeasuredAt)
+		if err != nil || stamp.Location() != time.UTC || !sample.Generation.Valid() {
+			t.Fatalf("invalid sample %+v", sample)
+		}
+	}
+	if before.WALBytes == 0 || saved.WALBytes != 0 || !reflect.DeepEqual(saved, post.Capacity) || before.BodyBytes != saved.BodyBytes {
+		t.Fatalf("source and backup attribution before=%+v saved=%+v legacy=%+v", before, saved, post.Capacity)
+	}
+	if before.Generation == after.Generation || before.BodyBytes-after.BodyBytes != pre.Reclaimable || after.LastRemoved != post.Removed {
+		t.Fatalf("unchanged rotation before=%+v after=%+v", before, after)
+	}
+	checkAfter, err := env.PreviewHistory(ctx, path, "lab", policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkAfter.Capacity.MeasuredAt = after.MeasuredAt
+	if !reflect.DeepEqual(after, checkAfter.Capacity) {
+		t.Fatalf("post-commit capacity differs from status %+v %+v", after, checkAfter.Capacity)
 	}
 	if err := db.Save(ctx, old); err == nil {
 		t.Fatal("reused retired ID")
@@ -307,5 +333,62 @@ func TestHistoryGuards(t *testing.T) {
 				t.Error("unsafe history accepted")
 			}
 		})
+	}
+}
+
+func TestHistoryCancelledMeasurementAfterCommit(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	path := filepath.Join(root, "lab.sqlite")
+	backup := filepath.Join(root, "backup.sqlite")
+	policy := env.Retention{Modules: []string{"unit"}, FullDays: 7, DailyDays: 30}
+	now := time.Now().UTC()
+	d := device.Device{ID: "a", Mgmt: netip.MustParseAddr("192.0.2.1")}
+	db, err := env.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []env.Collection{
+		historyFixture(d, now.AddDate(0, 0, -90), "old", "retire", "cpu"),
+		historyFixture(d, now, "latest", "current", "cpu"),
+	} {
+		if err := db.Save(ctx, c); err != nil {
+			_ = db.Close()
+			t.Fatal(err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pre, err := env.PreviewHistory(ctx, path, "lab", policy, now)
+	if err != nil || pre.Candidates != 1 {
+		t.Fatal(pre, err)
+	}
+	if err := env.Export(ctx, path, backup, true); err != nil {
+		t.Fatal(err)
+	}
+	txCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	writes := 0
+	watched := env.ObserveWrites(txCtx, func(time.Duration) {
+		writes++
+		cancel()
+	})
+	got, err := env.PruneHistory(watched, path, "lab", backup, policy, now, pre.Digest)
+	if err != nil || writes != 1 || got.Removed != 1 {
+		t.Fatalf("committed prune writes=%d removed=%d err=%v", writes, got.Removed, err)
+	}
+	if report := got.CapacityReport; report == nil || report.SourceAfter != nil || report.AfterIssue != failure.CodeCancelled || report.AfterAttemptedAt == "" {
+		t.Fatalf("missing read failure %+v", report)
+	}
+	for file, want := range map[string]int{path: 1, backup: 2} {
+		if err := env.VerifyHistory(ctx, file, "lab"); err != nil {
+			t.Fatal(err)
+		}
+		status, err := env.PreviewHistory(ctx, file, "lab", policy, now)
+		if err != nil || status.Collections != want || status.Candidates != want-1 {
+			t.Fatal(status, err)
+		}
 	}
 }

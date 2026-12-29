@@ -45,6 +45,9 @@ func (o *CommandOutput) Failure(schema string, issue Issue) {
 	o.schema, o.issue = schema, issue
 }
 
+// SetInitCommand attaches a validated managed environment to the startup hint.
+func (o *CommandOutput) SetInitCommand(command string) { o.initCommand = command }
+
 // FailureDiagnostic returns only public contract tokens when the invocation has
 // an unreported machine-mode error. Callers can keep their normal text diagnostics otherwise.
 func (o *CommandOutput) FailureDiagnostic(exit int) (string, bool) {
@@ -101,6 +104,16 @@ func (o *CommandOutput) failureStatus(exit int) string {
 func (o *CommandOutput) writeFailure(exit int, actions ...map[string]any) error {
 	status := o.final
 	doc := OperationDocument("", o.request, map[string]any{"schema": o.schema, "generated": time.Now().UTC(), "status": status, "result": nil, "evidence": []any{}, "issues": []map[string]any{o.failureIssue(exit)}, "next_actions": []any{}})
+	if len(actions) == 0 && o.issue.Code == "invalid_config" {
+		switch o.issue.Reason {
+		case "initialization_required":
+			actions = []map[string]any{{"command": o.initCommand, "effect": "local_write"}}
+		case "migration_required":
+			actions = []map[string]any{{"command": "netops settings migrate --from-config DIR --dry-run", "effect": "read"}}
+		default:
+			actions = []map[string]any{{"command": "netops settings doctor --json", "effect": "read"}}
+		}
+	}
 	if len(actions) > 0 {
 		doc["next_actions"] = actions
 	}
@@ -111,6 +124,9 @@ func (o *CommandOutput) writeFailure(exit int, actions ...map[string]any) error 
 func (o *CommandOutput) Diagnostic(exit int, fallback string) string {
 	if public, ok := o.FailureDiagnostic(exit); ok {
 		return public
+	}
+	if o.initCommand != "" && o.issue.Reason == "initialization_required" {
+		return "缺少项目配置，请运行 " + o.initCommand
 	}
 	return fallback
 }

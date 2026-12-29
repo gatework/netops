@@ -258,6 +258,13 @@ func (r RefreshRequest) resolve(now time.Time, e storedDevice, decision cache.De
 	}
 	e.Recorded = recorded
 	online := attempted && current.Source != cache.SourceReused
+	if online {
+		e.Status.LastAttempt = current.LastAttempt
+		e.Status.Failure = current.Failure
+		if current.Failure == "" && result.State == batch.StateSucceeded {
+			e.Status.LastSuccess = current.LastAttempt
+		}
+	}
 	f := r.Policy.Fresh(now, e.Entry, r.Dimensions, decision, online && result.State == batch.StateSucceeded)
 	f.Receipt, f.Failure = &receipt, receipt.Failure
 	if online {

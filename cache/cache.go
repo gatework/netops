@@ -127,6 +127,14 @@ type Decision struct {
 	Skip   Skip
 }
 
+// RetryAt reports the exclusive end of a failed observation's backoff.
+func (p Policy) RetryAt(now time.Time, s Status) time.Time {
+	if !s.Failed() || s.LastAttempt.IsZero() || s.LastAttempt.After(now) || now.Sub(s.LastAttempt) >= p.Backoff {
+		return time.Time{}
+	}
+	return s.LastAttempt.Add(p.Backoff)
+}
+
 // Decide returns the stale wanted dimensions of e at now and whether to
 // fetch them.
 func (p Policy) Decide(now time.Time, e Entry, wanted []evidence.Dimension) Decision {
@@ -140,7 +148,7 @@ func (p Policy) Decide(now time.Time, e Entry, wanted []evidence.Dimension) Deci
 		d.Skip = SkipOffline
 	case !e.CanConnect:
 		d.Skip = SkipNoCredentials
-	case p.Mode != ModeLive && e.Status.Failed() && !e.Status.LastAttempt.After(now) && now.Sub(e.Status.LastAttempt) < p.Backoff:
+	case p.Mode != ModeLive && !p.RetryAt(now, e.Status).IsZero():
 		d.Skip = SkipBackoff
 	default:
 		d.Fetch = true
@@ -204,6 +212,7 @@ func key(dims []evidence.Dimension) string {
 
 // Freshness reports the age of the evidence a query used for one device.
 type Freshness struct {
+	Windows []Window `json:"windows,omitempty"`
 	// Attempt records the actual online read, including errors even when older evidence was used.
 	Attempt   *Receipt             `json:"attempt,omitempty"`
 	Receipt   *Receipt             `json:"receipt,omitempty"`
@@ -219,6 +228,9 @@ type Freshness struct {
 // whether this query fetched it successfully.
 func (p Policy) Fresh(now time.Time, e Entry, wanted []evidence.Dimension, d Decision, refreshed bool) Freshness {
 	f := Freshness{Device: e.Device, Stale: p.Stale(now, e.Recorded, wanted), Refreshed: refreshed, Skipped: d.Skip}
+	for _, dim := range wanted {
+		f.Windows = append(f.Windows, p.Window(now, dim, e.Recorded[dim], e.Status))
+	}
 	for _, dim := range wanted {
 		at, ok := e.Recorded[dim]
 		if !ok || at.IsZero() {

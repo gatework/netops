@@ -17,7 +17,7 @@ func CollectionFlags(flags *pflag.FlagSet, collect *bool, maxAge *time.Duration)
 	if collect != nil {
 		flags.BoolVar(collect, "collect", false, "先采集选定设备，再使用本次证据分析")
 	}
-	flags.DurationVar(maxAge, "max-age", 0, "采集时可复用完整证据的最大年龄（例如 10m，默认重新采集）")
+	flags.DurationVar(maxAge, "max-age", 0, "采集时可复用完整证据的最大年龄（例如 10m，显式 0 强制采集，省略时遵循刷新配置）")
 }
 
 // ValidateCollection rejects reuse without an explicit acquisition request.

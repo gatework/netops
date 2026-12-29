@@ -325,3 +325,28 @@ func TestCachedReadDuringLiveRefresh(t *testing.T) {
 		}
 	}
 }
+
+func TestVerifiedObservationRejectsConflictingBytesAtSameTime(t *testing.T) {
+	t.Parallel()
+	_, a, d := sessionArchive(t)
+	at := time.Now().UTC().Add(-time.Minute)
+	observe := func(text, id string) error {
+		_, err := a.ObserveVerified(t.Context(), d, "", cache.ModeLive, time.Hour, func(context.Context) (archive.ReadResult, error) {
+			return archive.ReadResult{Identity: cache.IdentityMatched, CollectionID: id, Text: text, ObservedAt: at}, nil
+		})
+		return err
+	}
+	if err := observe("original", "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := observe("original", "repeat"); err != nil {
+		t.Fatal(err)
+	}
+	if err := observe("different", "conflict"); err == nil {
+		t.Fatal("accepted conflicting observation")
+	}
+	head, err := a.Head(t.Context(), store.DeviceKey(d, ""))
+	if err != nil || head.Proof == nil || head.Proof.CollectionID != "repeat" || head.Version.Seq != 1 || head.Version.Digest != evidence.DigestString("original") {
+		t.Fatalf("displaced earlier proof: %+v %v", head, err)
+	}
+}

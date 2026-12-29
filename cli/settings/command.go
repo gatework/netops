@@ -125,8 +125,7 @@ func ResolvedCommand(env bootstrap.Env, validate func(context.Context, bootstrap
 			return nil
 		}
 	}
-	group.Args = cobra.NoArgs
-	group.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+	cli.HelpGroup(group)
 	group.AddCommand(show, check, imp)
 	return group
 }

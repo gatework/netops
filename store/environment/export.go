@@ -40,6 +40,9 @@ type ExportReceipt struct {
 // WriteExport publishes a SQLite export or one raw observation and returns its receipt.
 // The source is the database's environment name or the observation ID, respectively.
 func WriteExport(ctx context.Context, path, destination, observationID string, private bool) (ExportReceipt, error) {
+	if reservedSidecar(path, destination) {
+		return ExportReceipt{}, errors.New("environment: export destination is a SQLite sidecar")
+	}
 	receipt := ExportReceipt{Kind: "public_sqlite", File: destination}
 	if observationID != "" {
 		if private || !strings.EqualFold(filepath.Ext(destination), ".txt") {
@@ -83,6 +86,23 @@ func WriteExport(ctx context.Context, path, destination, observationID string, p
 		return ExportReceipt{}, err
 	}
 	return receipt, nil
+}
+
+// SQLite may create or remove these names when opening the source again.
+// Compare file identity so that relative paths and directory aliases agree.
+func reservedSidecar(path, destination string) bool {
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		if !strings.HasSuffix(strings.ToLower(destination), suffix) {
+			continue
+		}
+		base, err := os.Stat(destination[:len(destination)-len(suffix)])
+		if err != nil {
+			return false
+		}
+		source, err := os.Stat(path)
+		return err == nil && os.SameFile(source, base)
+	}
+	return false
 }
 
 func exportDatabase(ctx context.Context, path, tmp string, private bool) error {

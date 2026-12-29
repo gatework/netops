@@ -192,6 +192,9 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
  module,coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC)`); err != nil {
 		return fmt.Errorf("environment: index collection history: %w", err)
 	}
+	if err = installConfigIndex(ctx, tx, app == 0); err != nil {
+		return fmt.Errorf("environment: migrate configuration history: %w", err)
+	}
 	return errors.Join(tx.Commit())
 }
 
@@ -215,11 +218,19 @@ func checkVersion(ctx context.Context, q querier) error {
 // Close releases writer resources.
 func (s *DB) Close() error { return errors.Join(s.db.Close()) }
 
+type writeObserverKey struct{}
+
 // Write commits a domain operation atomically with all its references.
 func (s *DB) Write(ctx context.Context, f func(*sql.Tx) error) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("environment: begin write: %w", err)
+	}
+	// BEGIN IMMEDIATE has acquired the writer lock. Exclude queueing time
+	// and include COMMIT or ROLLBACK when measuring its duration.
+	if observe, ok := ctx.Value(writeObserverKey{}).(func(time.Duration)); ok {
+		started := time.Now()
+		defer func() { observe(time.Since(started)) }()
 	}
 	defer tx.Rollback() //nolint:errcheck // rollback is only needed until commit
 	if err = f(tx); err != nil {

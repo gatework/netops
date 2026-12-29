@@ -85,7 +85,10 @@ def check(binary, home):
         run("help", "config")
         help_ok = children.get("completion") == "更多功能"
     else:
-        help_ok = children.get("help") == children.get("completion") == "其他命令"
+        expected_section = "其他命令" if name == "firemon" else "帮助与工具"
+        help_ok = children.get("help") == children.get("completion") == expected_section
+        if help_text.count("https://github.com/gatework") != 1:
+            raise ValueError(f"{name}: missing or duplicate project URL")
     if len(examples) < 2 or not help_ok:
         raise ValueError(f"{name}: missing root examples or help/completion section")
 

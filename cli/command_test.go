@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/netip"
+	"slices"
 	"strings"
 	"testing"
 
@@ -187,6 +188,78 @@ func TestVersionAndActionContracts(t *testing.T) {
 		}
 		if json.Unmarshal(buf.Bytes(), &doc) != nil || doc.Operation != tc.op || doc.Status != tc.status || rc != term.ExitStatus(tc.status) || rc == 0 && doc.Result.Version != "1.2.3" {
 			t.Fatalf("%v: %d %s", tc.args, rc, buf.String())
+		}
+	}
+}
+
+func TestChangeAndSampleDiscovery(t *testing.T) {
+	t.Parallel()
+	root := &cobra.Command{Use: "netops"}
+	change := &cobra.Command{Use: "change"}
+	schedule, sample := &cobra.Command{Use: "schedule"}, &cobra.Command{Use: "sample"}
+	root.AddCommand(change, schedule)
+	schedule.AddCommand(sample)
+	for _, verb := range []string{"plan", "run", "status"} {
+		sample.AddCommand(&cobra.Command{Use: verb})
+	}
+	actions := []string{"plan", "show", "apply", "verify"}
+	change.Flags().Bool("plan", false, "")
+	for _, name := range []string{"show", "apply", "verify", "action", "confirm", "ticket"} {
+		change.Flags().String(name, "", "")
+	}
+	change.MarkFlagsMutuallyExclusive(actions...)
+	cli.DescribeChangeActions(change, []string{"action"}, []string{"confirm", "ticket"})
+	if err := change.ValidateFlagGroups(); err != nil {
+		t.Fatalf("discovery changed parser behavior: %v", err)
+	}
+
+	var out bytes.Buffer
+	if code := cli.Discover(t.Context(), root, []string{"commands", "--json"}, &out, io.Discard); code != 0 {
+		t.Fatalf("commands exited %d", code)
+	}
+	type option struct {
+		Name, Effect        string
+		Exclusive, Requires []string
+		OneRequired         []string `json:"one_required"`
+	}
+	var doc struct {
+		Result struct {
+			Commands []struct {
+				Path, Effect, Configuration string
+				Flags                       []option
+			}
+		}
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	flags := map[string]option{}
+	want := map[string]string{"plan": "offline_read", "run": "collect", "status": "offline_read"}
+	for _, cmd := range doc.Result.Commands {
+		if cmd.Path == "netops change" {
+			for _, f := range cmd.Flags {
+				flags[f.Name] = f
+			}
+		}
+		if name, ok := strings.CutPrefix(cmd.Path, "netops schedule sample "); ok {
+			if cmd.Effect != want[name] || cmd.Configuration != "environment" {
+				t.Errorf("sample %s: got %s/%s", name, cmd.Effect, cmd.Configuration)
+			}
+			delete(want, name)
+		}
+	}
+	if len(want) > 0 {
+		t.Errorf("missing sampling actions: %v", want)
+	}
+	for name, effect := range map[string]string{"plan": "plan", "show": "read", "apply": "operator", "verify": "verify"} {
+		f := flags[name]
+		if f.Effect != effect || !slices.Equal(f.OneRequired, actions) || len(f.Exclusive) != 3 || slices.Contains(f.Exclusive, name) {
+			t.Errorf("invalid action: %+v", f)
+		}
+	}
+	for name, requires := range map[string][]string{"plan": {"action"}, "action": {"plan"}, "apply": {"confirm", "ticket"}, "confirm": {"apply"}, "ticket": {"apply"}} {
+		if !slices.Equal(flags[name].Requires, requires) {
+			t.Errorf("--%s requires %v, want %v", name, flags[name].Requires, requires)
 		}
 	}
 }

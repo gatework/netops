@@ -22,7 +22,7 @@ func checkHistoryReferences(ctx context.Context, q querier) error {
 	unknown := `WITH managed(name) AS (VALUES
 	 ('collections'),('members'),('coverage'),('observations'),('private_outputs'),
 	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),
-	 ('findings'),('private_outcomes'),('private_evaluations'),('private_evaluation_evidence'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
+	 ('findings'),('private_config_cutoff_v2'),('private_config_pending_v3'),('private_config_samples_v2'),('private_config_samples_v1'),('private_config_samples_v3'),('private_outcomes'),('private_evaluations'),('private_evaluation_evidence'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
 	 SELECT EXISTS(SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk
 	 WHERE s.type='table' AND lower(fk."table") IN managed
 	 AND lower(s.name) NOT IN managed AND lower(s.name)<>'private_collection_holds')`
@@ -74,6 +74,12 @@ func hashReplayEvidence(ctx context.Context, q historyReader, h *evidence.Hasher
 	records := []struct {
 		label, optional, query string
 	}{
+		{"configuration_cutoff", "private_config_cutoff_v2", `SELECT json_array(collection_id,cutoff)
+ FROM private_config_cutoff_v2 WHERE collection_id` + selected + ` ORDER BY collection_id`},
+		{"configuration", "private_config_samples_v2", `SELECT json_array(collection_id,device_key,observed_at,normalized,rule,first_at,version_id,cmd)
+ FROM private_config_samples_v2 WHERE collection_id` + selected + ` ORDER BY collection_id,device_key`},
+		{"configuration", "private_config_samples_v3", `SELECT json_array(collection_id,device_key,observed_at,normalized,rule,first_at,version_id,cmd)
+ FROM private_config_samples_v3 WHERE collection_id` + selected + ` ORDER BY collection_id,device_key`},
 		{"member", "", `SELECT json_array(m.collection_id,m.device_key,m.source,m.failure,p.witness_sha256)
  FROM members m LEFT JOIN private_members p USING(collection_id,device_key)
  WHERE m.collection_id` + selected + ` ORDER BY m.collection_id,m.device_key`},
@@ -108,7 +114,11 @@ func hashReplayEvidence(ctx context.Context, q historyReader, h *evidence.Hasher
 }
 
 func hashHistoryRows(ctx context.Context, q historyReader, h *evidence.Hasher, ids, label, query string) error {
-	rows, err := q.QueryContext(ctx, query, ids)
+	return hashOrderedRows(ctx, q, h, label, query, ids)
+}
+
+func hashOrderedRows(ctx context.Context, q historyReader, h *evidence.Hasher, label, query string, args ...any) error {
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}

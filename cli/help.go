@@ -12,7 +12,10 @@ import (
 	"github.com/spf13/pflag"
 )
 
-const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name)}}
+// ProjectURL is shared by human help and machine-readable help.
+const ProjectURL = "https://github.com/gatework"
+
+const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name) (not (executable .))}}
   {{.CommandPath}} [命令]{{else}}{{if .Runnable}}
   {{useLine .UseLine}}{{end}}{{if .HasAvailableSubCommands}}
   {{.CommandPath}} <子命令>{{end}}{{end}}{{if gt (len .Aliases) 0}}
@@ -39,6 +42,9 @@ const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name
 {{cleanFlags .InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableSubCommands}}
 
 运行 "{{.CommandPath}} <子命令> --help" 查看子命令用法。{{end}}
+
+命令目录  {{.Root.Name}} commands --json
+项目主页  ` + ProjectURL + `
 `
 
 var (
@@ -71,6 +77,7 @@ func cleanFlags(s string) string {
 }
 
 var usage = template.Must(template.New("usage").Funcs(template.FuncMap{
+	"executable": executable,
 	"cleanFlags": cleanFlags, "useLine": func(s string) string { return strings.ReplaceAll(s, "[flags]", "[参数]") },
 	"trimTrailingWhitespaces": func(s string) string { return strings.TrimRight(s, " \t\r\n") },
 	"rpad":                    func(s string, width int) string { return fmt.Sprintf("%-*s", width, s) },
@@ -84,7 +91,34 @@ func machineHelp(cmd *cobra.Command) bool {
 	return flag != nil && flag.Changed && flag.Value.String() == "json"
 }
 
-func writeHelp(out io.Writer, cmd *cobra.Command, description string) error {
+type helpSection struct {
+	Title    string   `json:"title"`
+	Commands []string `json:"commands"`
+}
+
+func helpSections(cmd *cobra.Command) []helpSection {
+	result := []helpSection{}
+	for _, g := range cmd.Groups() {
+		s := helpSection{Title: strings.TrimSuffix(g.Title, "：")}
+		for _, c := range cmd.Commands() {
+			if c.GroupID == g.ID && c.IsAvailableCommand() {
+				s.Commands = append(s.Commands, c.Name())
+			}
+		}
+		if len(s.Commands) > 0 {
+			result = append(result, s)
+		}
+	}
+	return result
+}
+
+func writeHelp(out io.Writer, cmd *cobra.Command) error {
+	return WriteResult(out, cmd.Root().Name()+".help.v1", HelpResult(cmd), nil)
+}
+
+// HelpResult describes the same topic for callers with their own output envelope.
+func HelpResult(cmd *cobra.Command) map[string]any {
+	initHelpFlag(cmd)
 	children := []string{}
 	for _, c := range cmd.Commands() {
 		if c.IsAvailableCommand() {
@@ -104,10 +138,29 @@ func writeHelp(out io.Writer, cmd *cobra.Command, description string) error {
 			}
 		})
 	}
-	return WriteResult(out, cmd.Root().Name()+".help.v1", map[string]any{
-		"command": cmd.CommandPath(), "usage": cmd.UseLine(), "description": description,
+	return map[string]any{
+		"project_url": ProjectURL, "sections": helpSections(cmd),
+		"command": cmd.CommandPath(), "usage": cmd.UseLine(), "description": helpDescription(cmd),
 		"commands": children, "flags": options, "example": cmd.Example,
-	}, nil)
+	}
+}
+
+func initHelpFlag(cmd *cobra.Command) {
+	cmd.InitDefaultHelpFlag()
+	if flag := cmd.Flags().Lookup("help"); flag != nil {
+		flag.Usage = "查看帮助"
+	}
+}
+
+// PrintHelp renders a static topic also used by native flag dispatchers.
+func PrintHelp(out io.Writer, cmd *cobra.Command) error {
+	initHelpFlag(cmd)
+	if desc := helpDescription(cmd); desc != "" {
+		if _, err := fmt.Fprintln(out, desc+"\n"); err != nil {
+			return err
+		}
+	}
+	return usage.Execute(out, cmd)
 }
 
 func helpDescription(cmd *cobra.Command) string {
@@ -124,7 +177,7 @@ func WriteMachineHelp(cmd *cobra.Command) (bool, error) {
 		return false, nil
 	}
 	SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
-	return true, writeHelp(cmd.OutOrStdout(), cmd, helpDescription(cmd))
+	return true, writeHelp(cmd.OutOrStdout(), cmd)
 }
 
 // ShowHelp displays the requested topic and reports an unrecognized command path.
@@ -135,7 +188,7 @@ func ShowHelp(cmd *cobra.Command, args []string) error {
 	}
 	if machineHelp(cmd) {
 		SetResultSchema(cmd, cmd.Root().Name()+".help.v1")
-		return writeHelp(cmd.OutOrStdout(), target, helpDescription(target))
+		return writeHelp(cmd.OutOrStdout(), target)
 	}
 	return target.Help()
 }

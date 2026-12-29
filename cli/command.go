@@ -39,16 +39,23 @@ func FormatFlags(flags *pflag.FlagSet) {
 	}
 }
 
+// HelpGroup binds a branch whose only action is to display its children.
+// The command catalog can distinguish it from a runnable dispatcher.
+func HelpGroup(cmd *cobra.Command) {
+	if cmd.Annotations == nil {
+		cmd.Annotations = make(map[string]string)
+	}
+	cmd.Annotations[helpGroup] = "true"
+	cmd.Args = cobra.NoArgs
+	cmd.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+}
+
 func configureCommand(cmd *cobra.Command, run *Invocation) {
 	describeFlags(cmd.PersistentFlags())
 	describeFlags(cmd.Flags())
-	cmd.InitDefaultHelpFlag()
-	if flag := cmd.Flags().Lookup("help"); flag != nil {
-		flag.Usage = "查看帮助"
-	}
+	initHelpFlag(cmd)
 	if cmd.HasSubCommands() && !cmd.Runnable() {
-		cmd.Args = cobra.NoArgs
-		cmd.RunE = func(cmd *cobra.Command, _ []string) error { return cmd.Help() }
+		HelpGroup(cmd)
 	}
 	validate := cmd.Args
 	cmd.Args = func(cmd *cobra.Command, args []string) error {

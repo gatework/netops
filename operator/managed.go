@@ -66,6 +66,13 @@ type capturedReview struct {
 	devices   []device.Device
 }
 
+// WithManagedActor carries the authenticated principal into native planning,
+// receipt and execution code. It does not grant any operation or device access.
+// Transports must obtain actor from authenticated state, never tool arguments.
+func WithManagedActor(ctx context.Context, actor string) context.Context {
+	return context.WithValue(ctx, actorKey{}, actor)
+}
+
 // ManagedActor identifies the authenticated actor at the native execution layer.
 func ManagedActor(ctx context.Context) string {
 	actor, _ := ctx.Value(actorKey{}).(string)
@@ -137,7 +144,7 @@ func (runner boundRunner) execute(ctx context.Context, ref, actor, expected stri
 	if err != nil {
 		return "", "failed", err
 	}
-	ctx = context.WithValue(ctx, actorKey{}, actor)
+	ctx = WithManagedActor(ctx, actor)
 	var attempt string
 	ctx = journal.WithAttemptObserver(ctx, ref, func(id string) error {
 		if attempt != "" {
