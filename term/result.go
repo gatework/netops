@@ -56,17 +56,18 @@ func documentOutcome(status string, exit int, freshness any) outcome {
 // CommandOutput forwards text and defers a single result document. Finish adds
 // its status once the CLI has mapped domain findings or errors to an exit code.
 type CommandOutput struct {
-	dst      io.Writer
-	pending  *Document
-	request  string
-	command  string
-	reported string
-	final    string
-	lost     bool
-	sent     bool
-	schema   string
-	issue    Issue
-	wrote    bool
+	dst         io.Writer
+	pending     *Document
+	request     string
+	command     string
+	reported    string
+	final       string
+	lost        bool
+	sent        bool
+	schema      string
+	issue       Issue
+	initCommand string
+	wrote       bool
 }
 
 // NewCommandOutput wraps stdout for one invocation.

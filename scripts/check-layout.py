@@ -149,8 +149,10 @@ def check_binary(binary, home):
     (base / "artifacts").mkdir(mode=0o700)
     artifact = base / "artifacts" / "sample.txt"
     artifact.write_text("synthetic")
-    (base / "secrets").mkdir(mode=0o700)
-    (base / "secrets/devices.env").touch(mode=0o600)
+    assert (base / "secrets").stat().st_mode & 0o777 == 0o700
+    example = base / "secrets/devices.env"
+    assert example.stat().st_mode & 0o777 == 0o600
+    assert all(line.startswith("#") for line in example.read_text().splitlines())
     transfer = settings("paths", "--transfer")["paths"]
     assert all(row["purpose"] not in {"leases","secrets","logs","run","cache","security","recordings"}
                for row in transfer)

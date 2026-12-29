@@ -16,13 +16,18 @@ import (
 
 // Retention is scoped to explicitly managed modules. Unknown producers are never retired.
 type Retention struct {
-	Modules   []string `json:"modules"`
-	FullDays  int      `json:"full_days"`
-	DailyDays int      `json:"daily_days"`
+	ConfigVersions int      `json:"config_versions"`
+	Modules        []string `json:"modules"`
+	FullDays       int      `json:"full_days"`
+	DailyDays      int      `json:"daily_days"`
 }
 
 // HistorySummary contains no device names, commands, credentials or paths.
 type HistorySummary struct {
+	CapacityReport *CapacityReport `json:"capacity_report,omitempty"`
+	// Capacity retains the original semantics: the queried database for
+	// previews and the verified backup for a completed prune.
+	Capacity    *Capacity       `json:"capacity,omitempty"`
 	Collections int             `json:"collections"`
 	Held        int             `json:"held"`
 	Candidates  int             `json:"candidates"`
@@ -88,7 +93,7 @@ func changeHolds(ctx context.Context, tx *sql.Tx, holds []Hold, protect bool) er
 		return err
 	}
 	for _, h := range holds {
-		if !validName.MatchString(h.Kind) || h.CollectionID == "" || h.Owner == "" || len(h.Owner) > 256 {
+		if h.Kind == pendingKind || !validName.MatchString(h.Kind) || h.CollectionID == "" || h.Owner == "" || len(h.Owner) > 256 {
 			return errors.New("environment: invalid retention owner")
 		}
 		stmt := "INSERT INTO private_collection_holds VALUES(?,?,?) ON CONFLICT DO NOTHING"
@@ -117,7 +122,7 @@ func tablePresent(ctx context.Context, q querier, name string) (bool, error) {
 // the last usable observation of a device whose older runs may rotate.
 const rotationHeaders = `WITH affected AS MATERIALIZED (
  SELECT DISTINCT c.module,m.device_key FROM collections c JOIN members m USING(collection_id)
- WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND c.finished_at<?2
+ WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND (c.finished_at<?2 OR c.collection_id IN (SELECT collection_id FROM private_config_samples_v3))
 )
 SELECT m.collection_id,m.device_key,` + headerColumns + `
  FROM affected a JOIN members m ON m.device_key=a.device_key
@@ -128,7 +133,18 @@ SELECT m.collection_id,m.device_key,` + headerColumns + `
 // Keep the latest attempt, latest success and latest failure independently, including
 // failures with no dimension. A verified configuration has its own acquisition path.
 // Give the rejection keys TEXT affinity to permit indexed joins on both keys.
-const candidatesSQL = `WITH rejected AS MATERIALIZED (
+// Only fully confirmed, configuration-only runs can bypass the time window.
+// Mixed batches, failed members and unrecognized captures remain on the full policy.
+const pureRuns = ` pure AS MATERIALIZED (
+ SELECT s.collection_id FROM (SELECT DISTINCT collection_id FROM private_config_samples_v3) s
+ WHERE NOT EXISTS(SELECT 1 FROM members m LEFT JOIN private_config_samples_v3 z USING(collection_id,device_key)
+ WHERE m.collection_id=s.collection_id AND (z.device_key IS NULL OR m.failure<>''))
+ AND NOT EXISTS(SELECT 1 FROM coverage v WHERE v.collection_id=s.collection_id AND v.dimension NOT IN ('configuration','config') AND v.status<>'not_requested')
+ AND NOT EXISTS(SELECT 1 FROM observations o JOIN private_outputs p USING(observation_id)
+ JOIN private_config_samples_v3 z USING(collection_id,device_key) WHERE o.collection_id=s.collection_id AND p.command<>z.cmd)
+) `
+
+const candidatesSQL = versionRanking + "," + pureRuns + `, rejected AS MATERIALIZED (
  SELECT CAST(json_extract(value,'$.collection_id') AS TEXT) AS collection_id,
  CAST(json_extract(value,'$.device_key') AS TEXT) AS device_key,
  CAST(json_extract(value,'$.dimension') AS TEXT) AS dimension FROM json_each(?5)
@@ -149,7 +165,7 @@ const candidatesSQL = `WITH rejected AS MATERIALIZED (
  FROM observations_ranked WHERE status<>'not_requested'
 ), guarded AS (
  SELECT collection_id FROM ranked WHERE attempt=1 OR (status='failed' AND state=1) OR
- (usable=1 AND (success=1 OR (sampled>=?3 AND daily=1)))
+ (usable=1 AND (success=1 OR (sampled>=?3 AND daily=1 AND collection_id NOT IN (SELECT collection_id FROM pure))))
  UNION SELECT collection_id FROM (
  SELECT o.collection_id,row_number() OVER(PARTITION BY o.device_key ORDER BY o.observed_at DESC,o.collection_id DESC) AS n
  FROM observations o JOIN private_outputs p USING(observation_id) JOIN coverage v USING(collection_id,device_key)
@@ -164,7 +180,8 @@ const candidatesSQL = `WITH rejected AS MATERIALIZED (
  FROM collections c JOIN members m USING(collection_id) WHERE ` + unscopedFailure + `) WHERE n=1
 )
 SELECT c.collection_id,json_array(c.module,c.started_at,c.finished_at,h.digest) FROM collections c JOIN collection_hash h USING(collection_id)
- WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND c.finished_at<?2
+ WHERE c.module IN(SELECT value FROM json_each(?1)) AND c.finished_at<>'' AND (c.finished_at<?2 OR c.collection_id IN (SELECT collection_id FROM pure))
+ AND c.collection_id NOT IN (SELECT collection_id FROM versions WHERE position<=?6)
  AND c.collection_id NOT IN (SELECT collection_id FROM guarded)
  AND c.collection_id NOT IN (SELECT value FROM json_each(?4) WHERE value IS NOT NULL)
  ORDER BY c.collection_id`
@@ -190,7 +207,7 @@ func heldIDs(ctx context.Context, q historyReader) ([]string, error) {
 	return ids, rows.Err()
 }
 
-func rotationCandidates(ctx context.Context, q historyReader, p Retention, holds []string, now time.Time) (*sql.Rows, error) {
+func rotationCandidates(ctx context.Context, q historyReader, version configIndex, p Retention, holds []string, now time.Time) (*sql.Rows, error) {
 	modules, err := json.Marshal(p.Modules)
 	if err != nil {
 		return nil, err
@@ -209,7 +226,7 @@ func rotationCandidates(ctx context.Context, q historyReader, p Retention, holds
 				rejected = append(rejected, coverageRef{ref, d.Dimension})
 			}
 		}
-	}, rotationHeaders, string(modules), cutoff)
+	}, version.selectSQL(rotationHeaders), string(modules), cutoff)
 	if err != nil {
 		return nil, fmt.Errorf("environment: rotation receipts: %w", err)
 	}
@@ -217,12 +234,34 @@ func rotationCandidates(ctx context.Context, q historyReader, p Retention, holds
 	if err != nil {
 		return nil, err
 	}
-	return q.QueryContext(ctx, candidatesSQL, string(modules), cutoff, utc(now.AddDate(0, 0, -p.DailyDays)), string(protected), string(conflicts))
+	return q.QueryContext(ctx, version.selectSQL(candidatesSQL), string(modules), cutoff, utc(now.AddDate(0, 0, -p.DailyDays)), string(protected), string(conflicts), p.ConfigVersions)
+}
+
+func rotationIndex(ctx context.Context, q historyReader) (configIndex, error) {
+	version, err := configIndexVersion(ctx, q)
+	if err != nil {
+		return 0, err
+	}
+	if version < 2 {
+		return 0, ErrConfigIndexMissing
+	}
+	if err = checkHistoryReferences(ctx, q); err != nil {
+		return 0, err
+	}
+	if version == ConfigurationIndexVersion {
+		if err = verifyPending(ctx, q); err != nil {
+			return 0, err
+		}
+	}
+	return version, nil
 }
 
 func historyPlan(ctx context.Context, q historyReader, name string, p Retention, now time.Time) (HistorySummary, []string, error) {
 	var out HistorySummary
-	if now.IsZero() || p.FullDays < 1 || p.DailyDays < p.FullDays || p.DailyDays > 36500 || len(p.Modules) == 0 {
+	if p.ConfigVersions == 0 {
+		p.ConfigVersions = 3
+	}
+	if p.ConfigVersions < 1 || now.IsZero() || p.FullDays < 1 || p.DailyDays < p.FullDays || p.DailyDays > 36500 || len(p.Modules) == 0 {
 		return out, nil, errors.New("environment: invalid retention policy")
 	}
 	for _, module := range p.Modules {
@@ -230,7 +269,8 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 			return out, nil, errors.New("environment: invalid retention module")
 		}
 	}
-	if err := checkHistoryReferences(ctx, q); err != nil {
+	version, err := rotationIndex(ctx, q)
+	if err != nil {
 		return out, nil, err
 	}
 	holds, err := heldIDs(ctx, q)
@@ -241,13 +281,13 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 	if err = q.QueryRowContext(ctx, "SELECT count(*) FROM collections").Scan(&out.Collections); err != nil {
 		return out, nil, err
 	}
-	rows, err := rotationCandidates(ctx, q, p, holds, now)
+	rows, err := rotationCandidates(ctx, q, version, p, holds, now)
 	if err != nil {
 		return out, nil, fmt.Errorf("environment: retention candidates: %w", err)
 	}
 	defer rows.Close()
-	h := evidence.NewHasher("retention-v4").String("environment", name).
-		Set("modules", p.Modules).Int("full_days", int64(p.FullDays)).Int("daily_days", int64(p.DailyDays))
+	h := evidence.NewHasher("retention-v7").Int("index_version", int64(version)).Int("config_versions", int64(p.ConfigVersions)).String("environment", name).
+		Set("holds", holds).Set("modules", p.Modules).Int("full_days", int64(p.FullDays)).Int("daily_days", int64(p.DailyDays))
 	var ids []string
 	for rows.Next() {
 		var id, digest string
@@ -258,6 +298,9 @@ func historyPlan(ctx context.Context, q historyReader, name string, p Retention,
 		h.String("collection", id).String("digest", digest)
 	}
 	if err := rows.Err(); err != nil {
+		return out, nil, err
+	}
+	if err = hashProtections(ctx, q, h); err != nil {
 		return out, nil, err
 	}
 	out.Candidates = len(ids)
@@ -292,7 +335,11 @@ func PreviewHistory(ctx context.Context, path, name string, p Retention, now tim
 	var out HistorySummary
 	err := Read(WithPrivateEnvironment(ctx, name), path, func(db *sql.DB) error {
 		var err error
-		out, _, err = historyPlan(ctx, db, name, p, now)
+		var ids []string
+		out, ids, err = historyPlan(ctx, db, name, p, now)
+		if err == nil {
+			out.Capacity, err = capacity(ctx, db, path, name, p.ConfigVersions, ids)
+		}
 		return err
 	})
 	if err != nil {
@@ -328,6 +375,25 @@ func VerifyHistory(ctx context.Context, path, name string) error {
 }
 
 func verifyHistoryMembers(ctx context.Context, db *sql.DB) error {
+	version, err := configIndexVersion(ctx, db)
+	if err != nil {
+		return err
+	}
+	if version == 3 {
+		if err := verifyPending(ctx, db); err != nil {
+			return err
+		}
+	}
+	if version >= 2 {
+		var inconsistent bool
+		if err = db.QueryRowContext(ctx, version.selectSQL(`SELECT EXISTS(SELECT 1 FROM private_config_samples_v3 GROUP BY device_key,version_id
+        HAVING count(DISTINCT normalized)>1 OR count(DISTINCT rule)>1 OR count(DISTINCT first_at)>1)`)).Scan(&inconsistent); err != nil {
+			return err
+		}
+		if inconsistent {
+			return integrityError("invalid_configuration_version")
+		}
+	}
 	var last [2]string
 	for {
 		page, err := historyPage(ctx, db, last)
@@ -335,8 +401,14 @@ func verifyHistoryMembers(ctx context.Context, db *sql.DB) error {
 			return err
 		}
 		for _, ref := range page {
-			if _, err := loadMember(ctx, db, ref[0], ref[1]); err != nil {
+			m, err := loadMember(ctx, db, ref[0], ref[1])
+			if err != nil {
 				return err
+			}
+			if version >= 2 {
+				if err = verifyConfigSample(ctx, db, ref, m, version); err != nil {
+					return err
+				}
 			}
 		}
 		if len(page) == 128 {
@@ -348,25 +420,47 @@ func verifyHistoryMembers(ctx context.Context, db *sql.DB) error {
 	}
 }
 
+// retentionBackupState rejects missing files and aliases before any writer
+// is opened. The transaction checks this snapshot again before committing.
+func retentionBackupState(path, backup string) ([3]generation, error) {
+	origin, err := os.Stat(path)
+	if err != nil {
+		return [3]generation{}, err
+	}
+	copyState, err := generations(backup)
+	if err != nil {
+		return [3]generation{}, err
+	}
+	if copyState[0].info == nil {
+		return [3]generation{}, os.ErrNotExist
+	}
+	if os.SameFile(origin, copyState[0].info) {
+		return [3]generation{}, errors.New("environment: retention backup aliases live database")
+	}
+	return copyState, nil
+}
+
 // PruneHistory only retires a previously previewed set, after verifying that
 // the operator's private backup covers exactly those collection identities.
 func PruneHistory(ctx context.Context, path, name, backup string, p Retention, now time.Time, expected evidence.Digest) (HistorySummary, error) {
 	if backup == "" || backup == path || !expected.Valid() {
 		return HistorySummary{}, errors.New("environment: missing retention backup or preview")
 	}
-	origin, err := os.Stat(path)
+	if err := CheckHistoryWriter(ctx, path, name); err != nil {
+		return HistorySummary{}, err
+	}
+	state, err := retentionBackupState(path, backup)
 	if err != nil {
 		return HistorySummary{}, err
 	}
-	copyState, err := generations(backup)
+	// Sample outside BEGIN IMMEDIATE. The transaction still recomputes every
+	// candidate and hold, regardless of either preflight measurement.
+	source, err := PreviewHistory(ctx, path, name, p, now)
 	if err != nil {
 		return HistorySummary{}, err
 	}
-	if copyState[0].info == nil {
-		return HistorySummary{}, os.ErrNotExist
-	}
-	if os.SameFile(origin, copyState[0].info) {
-		return HistorySummary{}, errors.New("environment: retention backup aliases live database")
+	if source.Digest != expected {
+		return HistorySummary{}, ErrGenerationChanged
 	}
 	if err := VerifyHistory(ctx, backup, name); err != nil {
 		return HistorySummary{}, err
@@ -410,21 +504,33 @@ func PruneHistory(ctx context.Context, path, name, backup string, p Retention, n
 		if err != nil {
 			return err
 		}
-		if !sameGenerations(copyState, after) {
+		if !sameGenerations(state, after) {
 			return ErrGenerationChanged
 		}
 		result.Removed = len(ids)
-		return nil
+		return recordPrune(ctx, tx, now, len(ids))
 	})
+	if err == nil && result.Removed > 0 {
+		// Best effort only. Readers may still pin WAL frames, and the
+		// deletion is already committed. Never turn this into a retry.
+		_, _ = db.db.ExecContext(ctx, "PRAGMA wal_checkpoint(PASSIVE)")
+	}
 	if err = errors.Join(err, db.Close()); err != nil {
 		return HistorySummary{}, err
 	}
+	// The copy has no managed backup slot of its own, even if its parent
+	// directory is shared with the original. Preserve the legacy field as is.
+	backupUsage := *saved.Capacity
+	backupUsage.BackupBytes = 0
+	result.Capacity = saved.Capacity
+	result.CapacityReport = &CapacityReport{SourceBefore: source.Capacity, Backup: &backupUsage}
+	result.CapacityReport.measureAfter(ctx, path, name, p, now)
 	return result, nil
 }
 
 func retire(ctx context.Context, tx *sql.Tx, ids []string, now time.Time) error {
 	var tables []string
-	for _, table := range []string{"private_outcomes", "private_handoffs", "scoped_locations", "locations", "findings"} {
+	for _, table := range []string{"private_config_samples_v3", "private_config_cutoff_v2", "private_outcomes", "private_handoffs", "scoped_locations", "locations", "findings"} {
 		ok, err := tablePresent(ctx, tx, table)
 		if err != nil {
 			return err

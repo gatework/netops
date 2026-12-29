@@ -17,7 +17,7 @@ netops settings doctor --json
 netops settings validate --all-environments --json
 ```
 
-首次指定环境会生成根设置、环境设置、空清单和 NetOps 模板。后续增加环境不会覆盖旧文件，也不会替换原默认环境。直接运行 `netops settings init` 可先建立独立的 default 环境，仅提供 `environment.yml.example`。需要共享清单时显式运行 `netops settings init --environment default`。业务目录按需创建。仅查路径不会打开数据库、创建目录或连接设备。
+首次指定环境会生成根设置、环境设置、空清单和 NetOps 模板。后续增加环境不会覆盖旧文件，也不会替换原默认环境。新目录省略环境名时默认创建 `prd`。可重复传 `--module` 补建领域配置，或在交互终端使用 `--interactive` 确认后创建。缺少项目、环境或默认清单时展示带环境名的初始化命令。自定义清单不由初始化修复。非空旧目录先预览迁移。普通查询和补全不会安装文件。使用 `netops commands --json` 获取命令目录，使用 `netops completion bash` 输出 Bash 补全脚本。业务目录按需创建。仅查路径不会打开数据库、创建目录或连接设备。
 
 ```text
 ~/.gatework/
@@ -105,11 +105,22 @@ ssh:
   login_timeout: 15s
   command_timeout: 30s
 freshness:
-  runtime: 10m
-  running_config: 24h
+  fast: 30m
+  runtime: 2h
+  running_config: 48h
+refresh:
+  mode: offline
+  retry_after: 2m
+schedule:
+  enabled: false
+  fast: 30m
+  runtime: 2h
+  running_config: 48h
+  timeout: 20m
+  # offset: 0s
 ```
 
-`environments/prd/config/environment.yml` 持有本环境清单、信任文件与共享上限。模块文件只存领域参数。原模块的 parallel、workers、timeout、ssh 等通用键及旧环境的 runtime_ttl、config_ttl 会触发配置错误。
+`environments/prd/config/environment.yml` 持有本环境清单、信任文件与共享上限。模块文件只存领域参数。早期 v4 配置中的模块 `parallel` 作为最后一级显式并发来源，仍受当前上限约束。环境的 `runtime_ttl`、`config_ttl` 兼容读取，同级 `freshness.runtime`、`freshness.running_config` 优先。模块中的 workers、timeout、ssh 等其他公共键仍会触发配置错误。用 `netops settings defaults --templates` 查看注释示例，已有文件在初始化时保留。
 
 ```yaml
 inventory: inventory.yml
@@ -121,13 +132,30 @@ collect:
   modules:
     fabric: {parallel: 20}
     wireless: {parallel: 10}
+history:
+  config_versions: 3
+  full_days: 7
+  daily_days: 30
 ```
 
-优先顺序为显式 `--parallel`、模块例外、环境、根、内置值，取值 1 到 500。环境上限、服务或 MCP 的更低限制始终有效。若请求复用，`--max-age` 和所需维度的有效期取最短值。零表示重新采集。查询默认读已有证据。显式采集按模块能力选择 `--kind runtime`、`--kind running-config`、`--kind both` 或 `--dimension`。
+优先顺序为显式 `--parallel`、模块例外、环境、根、旧模块 `parallel`、内置值，取值 1 到 500。环境上限、服务或 MCP 的更低限制始终有效。若请求复用，按各维度取 `--max-age` 和该维度有效期的较短值。依赖完整批次的操作取最短窗口。零表示重新采集。查询默认读已有证据。`refresh.mode: auto` 只调整已授权且支持复用的采集请求。终端定位和快速指标使用 `fast` 与 `runtime` 中较短的一项。巡检与历史维护须单独启动。显式采集按模块能力选择 `--kind runtime`、`--kind running-config`、`--kind both` 或 `--dimension`。
+
+计划由项目 `schedule.enabled` 和各环境 `collect.modules.<模块>.schedule.enabled` 共同控制。模块需指定 `select: [site=lab]` 或 `all: true`，周期字段继承项目值，显式 `0s` 停用一类。预览用 `netops schedule plan --json`，核对范围后用 `netops schedule run` 在前台运行。计划与 `freshness` 分别配置。历史维护使用单独授权。
 
 共享目录 `environments/<环境>/run/admission` 存放本机任务和锁。使用 `netops settings explain --module wireless --json` 看额度来源，使用 `netops jobs list --json` 和 `netops jobs show JOB_ID --json` 查看占用和峰值。冲突发布、活跃期间改变环境上限或同模块共享默认会在准入时被拒绝。先排空旧任务，再修改策略。不要删除运行中的锁文件。独立服务根和其他主机分别限流。
 
 跨布局切换请使用新的私有根。保留 v3 目录只读。仅从可验证原始资料重建，或在授权环境重新采集。不要跨版本复制运行库、指针或审批记录。同版搬迁步骤只适用于相同布局。
+
+## 配置历史索引升级
+
+布局 v4 与环境库内部的配置索引分别演进。新建环境库使用私有索引 v3，旧库仍可读取。既有库在首次写入前须显式升级。普通读取不会创建索引。不要混用新旧写入端。
+
+1. 停止该环境的采集、定时任务、后台服务与维护程序，保留一致备份，在副本先演练。确认未决审批、回滚和固定批次引用。
+2. 使用 `store/environment.PreviewConfigurationIndex` 校验原始证据与引用，审阅返回的环境、当前版本、目标版本和摘要。源库或计划发生变化时重新预览。
+3. 确认环境和目标后，向 `ApplyConfigurationIndex` 提供同一环境、一个不存在的新备份路径和已核对的摘要。该操作先创建并验证备份，再在写事务中复核并应用。遇到拒绝或中断时先核实索引版本和备份，切勿直接重试。
+4. 用 `CheckHistoryWriter` 和 `VerifyHistory` 核实兼容性和完整性。复核各设备的版本与待核证据后，逐一恢复写入程序。若需回退，先再次停写，保留切换后的库并评估增量，再从升级前的一致备份恢复。旧程序不得接管新索引。
+
+`history.config_versions` 默认值为 3，包含当前版本。连续采集相同配置只延长观测区间。已回收的变化版本若使迟到记录无法唯一归属，保留两端已发布版本及首次时间，将中间证据列为待核。受审批、回滚、固定引用或待核保护的批次可能额外占用空间。历史维护须单独授权。SQLite 会复用空闲页，回收后文件大小可能不变。
 
 ## 诊断日志
 

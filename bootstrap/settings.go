@@ -14,6 +14,10 @@ type FieldError string
 
 func (f FieldError) Error() string { return "设置字段无效：" + string(f) }
 
+// Unwrap gives the common CLI the same classification for a bare
+// field error and for one returned by a schema decoder.
+func (FieldError) Unwrap() error { return ErrConfig }
+
 // SettingsFile identifies the YAML document selected for an invocation.
 type SettingsFile struct {
 	Path   string

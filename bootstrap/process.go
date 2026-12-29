@@ -11,6 +11,30 @@ import (
 	"strings"
 )
 
+// InitCommand returns a copyable command only for an absent managed file.
+// Never suggest initialization for unreadable or malformed configurations.
+func InitCommand(err error) string {
+	if e, ok := errors.AsType[*missingProjectError](err); ok {
+		return e.command
+	}
+	return ""
+}
+
+type missingProjectError struct {
+	cause   error
+	command string
+}
+
+func (e *missingProjectError) Error() string { return e.cause.Error() + "，请运行 " + e.command }
+func (e *missingProjectError) Unwrap() error { return e.cause }
+func missingSettings(field, env string) error {
+	command := "netops settings init"
+	if environmentName.MatchString(env) {
+		command += " --environment " + env
+	}
+	return &missingProjectError{fmt.Errorf("%w: %w，缺少配置", ErrConfig, FieldError(field)), command}
+}
+
 // ProcessOptions contains only the parsed startup options. The caller owns
 // the command tree, so startup never has to guess which flags take values.
 type ProcessOptions struct {
@@ -58,10 +82,15 @@ func (o ProcessOptions) StartContext(ctx context.Context, app string) (context.C
 	}
 	s, err := l.processSettings(ctx, cmd, e)
 	if err != nil {
-		return ctx, err
+		return ctx, projectError(err, env)
 	}
 	if s.Version == LayoutVersion {
 		ctx = WithRootSettings(ctx, l, s)
+	}
+	// Only new installations start in prd. Preview and initialization must
+	// agree on the implicit "default" of an existing layout.
+	if (cmd == "settings.init" || cmd == "settings.defaults") && env == "" && s.Version == 0 {
+		env = "prd"
 	}
 	if env == "" && s.DefaultEnvironment != "default" {
 		env = s.DefaultEnvironment
@@ -89,6 +118,13 @@ func (o ProcessOptions) StartContext(ctx context.Context, app string) (context.C
 	return ctx, nil
 }
 
+func projectError(err error, env string) error {
+	if InitCommand(err) != "" && env != "" {
+		return missingSettings("gatework.yml", env)
+	}
+	return err
+}
+
 func preview(cmd string) bool {
 	switch cmd {
 	case "settings.paths", "settings.doctor", "settings.migrate", "settings.init", "settings.defaults":
@@ -109,7 +145,14 @@ func (l Layout) processSettings(ctx context.Context, cmd string, e Env) (RootSet
 	switch {
 	case err == nil:
 		return s, nil
-	case preview(cmd), cmd == "settings.show" && errors.Is(err, fs.ErrNotExist):
+	case errors.Is(err, fs.ErrNotExist) && !preview(cmd):
+		if entries, readErr := os.ReadDir(l.root); readErr == nil && len(entries) > 0 {
+			return RootSettings{}, fmt.Errorf("%w: %w，旧配置或未知目录，请先运行 netops settings migrate --from-config DIR --dry-run", ErrConfig, FieldError("layout_version"))
+		} else if readErr != nil && !errors.Is(readErr, fs.ErrNotExist) {
+			return RootSettings{}, fmt.Errorf("%w: %w，请检查目录权限", ErrConfig, FieldError("GATEWORK_HOME"))
+		}
+		return RootSettings{}, missingSettings("gatework.yml", "")
+	case preview(cmd):
 		return RootSettings{}, nil
 	default:
 		if _, ok := errors.AsType[FieldError](err); ok {
@@ -137,7 +180,7 @@ func (l Layout) preflight(ctx context.Context, app, cmd, env string) (context.Co
 	// when the root selects "default". Keep service requests independent.
 	collect := cmd == "collect" || cmd == "watch" || cmd == "backup.run" || cmd == "exec.run" ||
 		cmd == "backup.remote" || cmd == "backup.tftp" || cmd == "cache.refresh" || strings.HasSuffix(cmd, ".retry-submit")
-	if strings.HasPrefix(cmd, "settings.") || env == "" && !collect {
+	if (strings.HasPrefix(cmd, "settings.") && cmd != "settings.show" && cmd != "settings.explain" && cmd != "settings.diff") || env == "" && !collect {
 		return ctx, nil
 	}
 	p, _ := l.Environment(name)
@@ -146,14 +189,14 @@ func (l Layout) preflight(ctx context.Context, app, cmd, env string) (context.Co
 		return ctx, err
 	}
 	if !collect {
-		if _, err := os.Stat(file); err != nil {
-			return ctx, fmt.Errorf("%w: %w，所选环境缺少 config/environment.yml", ErrConfig, FieldError("environment"))
-		}
-		return ctx, nil
+		return ctx, l.RequireEnvironment(name)
 	}
 	body, _, err := ReadFile(ctx, file, false)
 	if err != nil {
-		return ctx, fmt.Errorf("%w: %w，无法读取 config/environment.yml: %w", ErrConfig, FieldError("environment"), err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return ctx, missingSettings("environment", name)
+		}
+		return ctx, fmt.Errorf("%w: %w，无法读取 config/environment.yml，请检查权限: %w", ErrConfig, FieldError("environment"), err)
 	}
 	return context.WithValue(ctx, environmentSnapshotKey{}, environmentSnapshot{file, body}), nil
 }

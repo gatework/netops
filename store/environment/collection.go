@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"iter"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/gatework/netops/v2/cache"
@@ -18,6 +19,7 @@ import (
 
 // Collection binds observed facts to one acquisition.
 type Collection struct {
+	configCutoff string
 	// CommitHolds protects dependent projections in the initial commit. Holds
 	// are mutable retention state, never part of the immutable acquisition
 	// digest. Idempotent retries must not resurrect already released holds.
@@ -31,6 +33,7 @@ type Collection struct {
 
 // Member preserves selection even when acquisition failed.
 type Member struct {
+	sample *configSample
 	// Index writes private, rebuildable indexes in this member's transaction.
 	// It runs only on first publication, after verifying the raw evidence.
 	Index      func(context.Context, *sql.Tx, string) error `json:"-"`
@@ -84,7 +87,10 @@ func ObservationID(collection, key string, sequence int) string {
 // Save publishes a collection and its evidence together. Retrying the same
 // collection is idempotent. A reused ID with different evidence is rejected.
 func (s *DB) Save(ctx context.Context, c Collection) error {
-	members := c.Devices
+	members := slices.Clone(c.Devices)
+	for i := range members {
+		members[i].sample = prepareConfig(ctx, members[i])
+	}
 	c.Devices = nil
 	return s.savePrepared(ctx, c, func(yield func(Member, error) bool) {
 		for _, m := range members {
@@ -95,8 +101,19 @@ func (s *DB) Save(ctx context.Context, c Collection) error {
 	})
 }
 
-func (c Collection) validStream() bool {
+func (c *Collection) validStream() bool {
 	return c.ID != "" && validName.MatchString(c.Module) && (c.Started.IsZero() || c.Finished.IsZero() || !c.Started.After(c.Finished)) && len(c.Devices) == 0
+}
+
+func (c *Collection) setConfigCutoff(ctx context.Context, tx *sql.Tx, publish bool) error {
+	c.configCutoff = utc(c.Finished)
+	if now := utc(time.Now()); publish && c.configCutoff > now {
+		c.configCutoff = now
+		if err := exec(ctx, tx, "INSERT INTO private_config_cutoff_v2 VALUES(?,?)", c.ID, now); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *DB) savePrepared(ctx context.Context, c Collection, members iter.Seq2[Member, error]) error {
@@ -119,6 +136,9 @@ func (s *DB) savePrepared(ctx context.Context, c Collection, members iter.Seq2[M
 			if err := exec(ctx, tx, "INSERT INTO collections VALUES(?,?,?,?)", c.ID, c.Module, utc(c.Started), utc(c.Finished)); err != nil {
 				return err
 			}
+		}
+		if err := c.setConfigCutoff(ctx, tx, old == ""); err != nil {
+			return err
 		}
 		if job != nil {
 			if err := changeHolds(ctx, tx, []Hold{job.hold(c.ID)}, true); err != nil {
@@ -253,6 +273,11 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member, proofs
 	}
 	for i, o := range m.Capture.Outputs {
 		if err = saveOutput(ctx, tx, run, key, i, o, proofs[i].Digest); err != nil {
+			return err
+		}
+	}
+	if m.sample.eligible(c.configCutoff) {
+		if err = m.sample.insert(ctx, tx, key, run); err != nil {
 			return err
 		}
 	}

@@ -16,10 +16,12 @@ var ErrInvalid = errors.New("job: invalid")
 
 // Spec is a schedule. The zero Spec never fires.
 type Spec struct {
-	text  string
-	every time.Duration
-	cron  cron.Schedule
-	loc   *time.Location
+	text    string
+	every   time.Duration
+	aligned bool
+	offset  time.Duration
+	cron    cron.Schedule
+	loc     *time.Location
 }
 
 // Every schedules a job at a fixed interval with the scheduler's one-second
@@ -29,6 +31,15 @@ func Every(interval time.Duration) (Spec, error) {
 		return Spec{}, fmt.Errorf("%w: interval must be at least 1s", ErrInvalid)
 	}
 	return Spec{text: "@every " + interval.String(), every: interval}, nil
+}
+
+// Aligned schedules absolute intervals from the UTC Unix epoch. Unlike
+// Every, a restart preserves phase and a slow job skips elapsed slots.
+func Aligned(interval, offset time.Duration) (Spec, error) {
+	if interval < time.Second || interval%time.Second != 0 || offset < 0 || offset >= interval || offset%time.Second != 0 {
+		return Spec{}, fmt.Errorf("%w: invalid aligned interval", ErrInvalid)
+	}
+	return Spec{text: fmt.Sprintf("@aligned %s +%s", interval, offset), every: interval, aligned: true, offset: offset}, nil
 }
 
 // ParseSpec parses expr in loc (nil means UTC).
@@ -102,6 +113,13 @@ func (s Spec) String() string { return s.text }
 // the spec never fires within five years.
 func (s Spec) Next(after time.Time) time.Time {
 	switch {
+	case s.aligned:
+		seconds := int64(s.every / time.Second)
+		phase := (after.Unix()%seconds - int64(s.offset/time.Second)) % seconds
+		if phase < 0 {
+			phase += seconds
+		}
+		return time.Unix(after.Unix()+seconds-phase, 0).UTC()
 	case s.every > 0:
 		return after.Add(s.every).Truncate(time.Second)
 	case s.cron == nil:

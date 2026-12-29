@@ -14,6 +14,8 @@ import (
 
 // RootSettings is the complete schema of gatework.yml.
 type RootSettings struct {
+	Schedule           ScheduleSettings   `yaml:"schedule,omitempty"`
+	Refresh            Refresh            `yaml:"refresh,omitempty"`
 	Collect            CollectionDefaults `yaml:"collect,omitempty"`
 	SSH                Deadlines          `yaml:"ssh,omitempty"`
 	Freshness          Freshness          `yaml:"freshness,omitempty"`
@@ -249,6 +251,9 @@ func (e Env) managedProfile(ctx context.Context, explicit, configured string) (s
 		return "", "", nil, err
 	}
 	body, ok, err := readEnvironmentDocument(ctx, file, source == "default")
+	if errors.Is(err, fs.ErrNotExist) {
+		return name, source, nil, missingSettings("environment", name)
+	}
 	if err != nil {
 		return name, source, nil, fmt.Errorf("%w: environment %s: %w", ErrConfig, name, err)
 	}
@@ -263,7 +268,7 @@ func (e Env) managedProfile(ctx context.Context, explicit, configured string) (s
 	if yaml.Unmarshal(body, &raw) != nil || policyScalars(body) != nil {
 		return name, source, nil, ErrConfig
 	}
-	for _, key := range []string{"runtime_ttl", "config_ttl", "parallel", "timeout"} {
+	for _, key := range []string{"parallel", "timeout"} {
 		if _, ok := raw[key]; ok {
 			return name, source, nil, FieldError(key)
 		}
@@ -272,24 +277,68 @@ func (e Env) managedProfile(ctx context.Context, explicit, configured string) (s
 	if err != nil {
 		return name, source, nil, err
 	}
-	profile.loginSet = profile.SSH.LoginTimeout != 0
-	profile.commandSet = profile.SSH.CommandTimeout != 0
-	if ssh, ok := raw["ssh"]; ok {
-		var fields map[string]yaml.Node
-		if ssh.Decode(&fields) != nil {
-			return name, source, nil, FieldError("ssh")
-		}
-		if _, ok = fields["login_timeout"]; ok && !profile.loginSet {
-			return name, source, nil, FieldError("ssh.login_timeout")
-		}
-		if _, ok = fields["command_timeout"]; ok && !profile.commandSet {
-			return name, source, nil, FieldError("ssh.command_timeout")
-		}
+	if err := profile.legacyFreshness(raw); err != nil {
+		return name, source, nil, err
+	}
+	if err := profile.checkDeclaredSSH(raw); err != nil {
+		return name, source, nil, err
 	}
 	if err = profile.applyDefaults(root); err != nil {
 		return name, source, nil, fmt.Errorf("%w: %w", ErrConfig, err)
 	}
+	if snapshot, ok := ctx.Value(environmentSnapshotKey{}).(environmentSnapshot); ok && snapshot.file == file && profile.Inventory == filepath.Join(p.Config(), "inventory.yml") {
+		if err = profile.CheckInventory(); err != nil {
+			return name, source, nil, err
+		}
+	}
 	return name, source, profile, nil
+}
+
+func (e *Environment) checkDeclaredSSH(raw map[string]yaml.Node) error {
+	e.loginSet = e.SSH.LoginTimeout != 0
+	e.commandSet = e.SSH.CommandTimeout != 0
+	if ssh, ok := raw["ssh"]; ok {
+		var fields map[string]yaml.Node
+		if ssh.Decode(&fields) != nil {
+			return FieldError("ssh")
+		}
+		if _, ok = fields["login_timeout"]; ok && !e.loginSet {
+			return FieldError("ssh.login_timeout")
+		}
+		if _, ok = fields["command_timeout"]; ok && !e.commandSet {
+			return FieldError("ssh.command_timeout")
+		}
+	}
+
+	return nil
+}
+
+// CheckInventory suggests initialization only if it can restore the declared file.
+func (e Environment) CheckInventory() error {
+	if e.Inventory == "" {
+		return nil
+	}
+	info, err := os.Lstat(e.Inventory)
+	if errors.Is(err, fs.ErrNotExist) && e.Inventory == filepath.Join(e.Paths.Config(), "inventory.yml") {
+		return missingSettings("inventory", e.Name)
+	}
+	if err != nil || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: %w，请检查清单路径和权限", ErrConfig, FieldError("inventory"))
+	}
+	return nil
+}
+
+// RequireEnvironment ensures the configured default has a managed profile.
+func (l Layout) RequireEnvironment(name string) error {
+	if err := l.CheckEnvironment(name); err != nil {
+		return err
+	}
+	p, _ := l.Environment(name)
+	_, err := os.Lstat(filepath.Join(p.Config(), "environment.yml"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return missingSettings("environment", name)
+	}
+	return err
 }
 
 func readEnvironmentDocument(ctx context.Context, file string, optional bool) ([]byte, bool, error) {
@@ -310,7 +359,10 @@ func CheckModuleSettings(body []byte) error {
 	if err := yaml.Unmarshal(body, &refs); err != nil {
 		return ErrConfig
 	}
-	for _, k := range []string{"environment", "environments", "parallel", "workers", "timeout", "ssh", "collect", "freshness", "config_ttl", "runtime_ttl", "device_timeout", "max_parallel"} {
+	if _, err := legacyParallel(refs); err != nil {
+		return err
+	}
+	for _, k := range []string{"environment", "environments", "workers", "timeout", "ssh", "collect", "freshness", "config_ttl", "runtime_ttl", "device_timeout", "max_parallel"} {
 		if _, ok := refs[k]; ok {
 			return FieldError(k)
 		}
@@ -325,7 +377,7 @@ func policyScalars(body []byte) error {
 	if err := yaml.Unmarshal(body, &raw); err != nil {
 		return ErrConfig
 	}
-	for _, section := range []string{"collect", "freshness", "ssh"} {
+	for _, section := range []string{"collect", "freshness", "ssh", "refresh", "history", "schedule"} {
 		node, ok := raw[section]
 		if !ok {
 			continue
@@ -353,11 +405,19 @@ func checkPolicyNode(n *yaml.Node, section string) error {
 			continue
 		}
 		switch k {
-		case "parallel", "max_parallel":
+		case "parallel", "max_parallel", "full_days", "daily_days", "config_versions":
 			if v.ShortTag() != "!!int" {
 				return FieldError(section)
 			}
-		case "device_timeout", "command_timeout", "login_timeout", "runtime", "running_config":
+		case "enabled", "all":
+			if v.ShortTag() != "!!bool" {
+				return FieldError(section)
+			}
+		case "select":
+			if !stringSequence(v) {
+				return FieldError(section)
+			}
+		case "offset", "timeout", "device_timeout", "command_timeout", "login_timeout", "runtime", "running_config", "fast", "mode", "retry_after":
 			if v.ShortTag() != "!!str" {
 				return FieldError(section)
 			}
@@ -368,4 +428,16 @@ func checkPolicyNode(n *yaml.Node, section string) error {
 		}
 	}
 	return nil
+}
+
+func stringSequence(v *yaml.Node) bool {
+	if v.Kind != yaml.SequenceNode {
+		return false
+	}
+	for _, item := range v.Content {
+		if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+			return false
+		}
+	}
+	return true
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -308,6 +309,55 @@ func TestCollectionPreviewEarlyResult(t *testing.T) {
 			SetPreviewSchema(cmd, "fixture.collect.preview.v3")
 			if got := startupSchema(root, tc.args, nil); got != tc.schema {
 				t.Fatalf("got %s want %s", got, tc.schema)
+			}
+		})
+	}
+}
+
+func TestCatalogJSONPrefix(t *testing.T) {
+	t.Parallel()
+	for _, flag := range []string{"--json", "--json=true", "--json=false", "--json=1", "--json=0", "--json=T", "--json=False"} {
+		t.Run(flag, func(t *testing.T) {
+			t.Parallel()
+			catalog := func(args []string) string {
+				t.Helper()
+				before := slices.Clone(args)
+				if !DiscoveryRequest(args) {
+					t.Fatalf("metadata route not recognized: %q", args)
+				}
+				root := &cobra.Command{Use: "example"}
+				var out bytes.Buffer
+				if code := Discover(t.Context(), root, args, &out, io.Discard); code != term.ExitOK || !slices.Equal(args, before) {
+					t.Fatalf("Discover(%q) exited %d, args after %q", before, code, args)
+				}
+				if !json.Valid(out.Bytes()) {
+					return out.String()
+				}
+				var doc struct{ Result json.RawMessage }
+				if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Result) == 0 {
+					t.Fatalf("missing catalog for %q", args)
+				}
+				return string(doc.Result)
+			}
+			want := catalog([]string{"commands", flag})
+			if got := catalog([]string{flag, "commands"}); got == "" || got != want {
+				t.Fatalf("catalog differs for prefix %s", flag)
+			}
+		})
+	}
+}
+
+func TestCatalogJSONPrefixDoesNotConsumeOperands(t *testing.T) {
+	t.Parallel()
+	for _, args := range []string{
+		"--settings commands", "--config commands", "-- commands", "--json -- commands", "--json=true --settings commands",
+		"show commands", "--json lookup commands", "--json=invalid commands", "--format=json commands", "-json commands",
+		"--json commands extra", "--json completion bash", "--json __complete", "__bam_cache_worker", "--root commands",
+	} {
+		t.Run(args, func(t *testing.T) {
+			t.Parallel()
+			if DiscoveryRequest(strings.Fields(args)) {
+				t.Fatalf("unexpected metadata route %q", args)
 			}
 		})
 	}

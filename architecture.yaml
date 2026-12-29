@@ -244,8 +244,12 @@ rules:
     packages: [./inventory]
     only_local: [./device, ./secret, ./store/disk, ./set/ipset]
 
-  - name: bootstrap and term are generic tool plumbing
-    packages: [./bootstrap, ./term]
+  - name: bootstrap validates schedule selectors with the device grammar
+    packages: [./bootstrap]
+    only_local: [./internal/layout, ./admission, ./device]
+
+  - name: terminal plumbing stays independent of device selection
+    packages: [./term]
     only_local: [./internal/layout, ./admission]
 
   - name: admission coordinates local device sessions

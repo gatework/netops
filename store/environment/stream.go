@@ -68,6 +68,7 @@ func (s *DB) SaveStream(ctx context.Context, c Collection, members iter.Seq2[Mem
 
 func stageMember(ctx context.Context, spool *CaptureSpool, m *Member) error {
 	// The producer may reuse storage once yield returns.
+	m.sample = prepareConfig(ctx, *m)
 	m.Device = m.Device.Clone()
 	m.Receipt = m.Receipt.Clone()
 	m.Locations = slices.Clone(m.Locations)

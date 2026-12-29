@@ -1,9 +1,11 @@
 package bootstrap_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -44,7 +46,7 @@ collect:
 	if err != nil {
 		t.Fatal(err)
 	}
-	if p.ConfigTTL != 24*time.Hour || p.RuntimeTTL != 10*time.Minute || p.SSH.LoginTimeout != 15*time.Second || p.SSH.CommandTimeout != 13*time.Second {
+	if p.ConfigTTL != 24*time.Hour || p.RuntimeTTL != 2*time.Hour || p.SSH.LoginTimeout != 15*time.Second || p.SSH.CommandTimeout != 13*time.Second {
 		t.Fatal("deadline or freshness inheritance")
 	}
 	for _, tt := range []struct {
@@ -79,7 +81,7 @@ func TestManagedPolicyRejectsAmbiguousInputs(t *testing.T) {
 	for _, tt := range []struct{ root, env string }{
 		{"layout_version: 3", "{}"}, {"layout_version: 4\ncollect: {parallel: 0}", "{}"}, {"layout_version: 4\ncollect: {parallel: 1.5}", "{}"},
 		{"layout_version: 4\ncollect: {parallel: null}", "{}"}, {"layout_version: 4\nssh: {port: 22}", "{}"},
-		{"layout_version: 4", "runtime_ttl: 24h"}, {"layout_version: 4", "collect: {max_parallel: 501}"},
+		{"layout_version: 4", "runtime_ttl: 0s"}, {"layout_version: 4", "collect: {max_parallel: 501}"},
 		{"layout_version: 4", "collect: {modules: {swteel: {parallel: 9}}}"}, {"layout_version: 4", "collect: {parallel: 0}"},
 		{"layout_version: 4", "ssh: {login_timeout: 0s}"}, {"layout_version: 4", "freshness: {runtime: 0s}"},
 	} {
@@ -112,6 +114,84 @@ func TestReuseAgeCapsAllRequiredEvidence(t *testing.T) {
 	} {
 		if got := p.ReuseAge(tc.requested, tc.runtime, tc.config); got != tc.want {
 			t.Fatalf("ReuseAge(%v,%t,%t) = %v, want %v", tc.requested, tc.runtime, tc.config, got, tc.want)
+		}
+	}
+}
+
+func TestRefreshAndHistoryPolicy(t *testing.T) {
+	t.Parallel()
+	defaults, err := (*bootstrap.Environment)(nil).ResolveCollection("netops", 0)
+	if err != nil || defaults.RefreshMode != "offline" || defaults.FastTTL != 30*time.Minute || defaults.RuntimeTTL != 2*time.Hour || defaults.ConfigTTL != 48*time.Hour || defaults.RetryAfter != 2*time.Minute || defaults.ConfigVersions != 3 {
+		t.Fatal(defaults, err)
+	}
+	e := settingsFixture(t, "layout_version: 4\nrefresh: {mode: auto, retry_after: 3m}\nfreshness: {fast: 4m}\n", "inventory: devices.yml\nhistory: {config_versions: 5}\nfreshness: {runtime: 2m}\n")
+	p, err := e.ReadEnvironment(t.Context(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := p.ResolveCollection("swtele", 0)
+	if err != nil || policy.FastTTL != 2*time.Minute || policy.RetryAfter != 3*time.Minute || policy.ConfigVersions != 5 || p.AutomaticAge(true, false) != 2*time.Minute || p.AutomaticAge(false, true) != 48*time.Hour || policy.ReuseAge(0, true, true) != 0 {
+		t.Fatal(err, policy)
+	}
+	for _, bad := range []string{"refresh: {mode: live}", "refresh: {retry_after: 0s}", "freshness: {fast: -2m}", "history: {config_versions: 0}", "history: {config_versions: 1.5}"} {
+		e := settingsFixture(t, "layout_version: 4\n", "inventory: devices.yml\n"+bad)
+		if _, err := e.ReadEnvironment(t.Context(), "", ""); err == nil {
+			t.Fatal("accepted", bad)
+		}
+	}
+}
+
+func TestResolvedCollectionArchiveRoundTrip(t *testing.T) {
+	t.Parallel()
+	policy, err := (*bootstrap.Environment)(nil).ResolveCollection("netops", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got bootstrap.ResolvedCollection
+	decode := func(b []byte) error {
+		d := json.NewDecoder(bytes.NewReader(b))
+		d.DisallowUnknownFields()
+		return d.Decode(&got)
+	}
+	if err := decode(b); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, policy) {
+		t.Fatal("resolved limits changed on disk")
+	}
+	for _, bad := range []string{`{"fast":"invalid"}`, `{"other":1}`, `{"runtime":"-1h"}`} {
+		if decode([]byte(bad)) == nil || !reflect.DeepEqual(got, policy) {
+			t.Fatal("non-atomic decode", bad)
+		}
+	}
+}
+
+func TestLegacyLayout4Defaults(t *testing.T) {
+	t.Parallel()
+	env := settingsFixture(t, "layout_version: 4\n", "runtime_ttl: 10m\nconfig_ttl: 24h\n")
+	file := filepath.Join(env.ConfigDir(), "baseline.yml")
+	if err := os.WriteFile(file, []byte("parallel: 7\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	p, err := env.ReadEnvironment(t.Context(), "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := p.ExplainCollection(t.Context(), "baseline", 0, false)
+	if err != nil || resolved.Parallel != 7 || resolved.RuntimeTTL != 10*time.Minute || resolved.ConfigTTL != 24*time.Hour || resolved.Source != "baseline.yml:parallel" || resolved.Sources["freshness.runtime"] != "environment.yml:runtime_ttl" {
+		t.Fatal(resolved, err)
+	}
+	standard, err := p.ExplainCollection(t.Context(), "baseline", 0, true)
+	if err != nil || standard.Parallel != bootstrap.DefaultParallel {
+		t.Fatal(standard, err)
+	}
+	for _, s := range []string{"0", "501", "-1", "1.0", "true", "null", "'5'"} {
+		if bootstrap.CheckModuleSettings([]byte("parallel: "+s)) == nil {
+			t.Fatal(s)
 		}
 	}
 }
