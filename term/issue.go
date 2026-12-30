@@ -48,6 +48,10 @@ func (o *CommandOutput) Failure(schema string, issue Issue) {
 // SetInitCommand attaches a validated managed environment to the startup hint.
 func (o *CommandOutput) SetInitCommand(command string) { o.initCommand = command }
 
+// SetReadHint attaches a public, copyable, read-only follow-up to a local CLI
+// failure. Linked callers must project authorized operation arguments instead.
+func (o *CommandOutput) SetReadHint(command string) { o.failureRead = command }
+
 // FailureDiagnostic returns only public contract tokens when the invocation has
 // an unreported machine-mode error. Callers can keep their normal text diagnostics otherwise.
 func (o *CommandOutput) FailureDiagnostic(exit int) (string, bool) {
@@ -113,6 +117,9 @@ func (o *CommandOutput) writeFailure(exit int, actions ...map[string]any) error 
 		default:
 			actions = []map[string]any{{"command": "netops settings doctor --json", "effect": "read"}}
 		}
+	}
+	if len(actions) == 0 && o.failureRead != "" && exit == ExitError && status != "denied" {
+		actions = []map[string]any{{"command": o.failureRead, "effect": "read"}}
 	}
 	if len(actions) > 0 {
 		doc["next_actions"] = actions

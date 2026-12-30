@@ -1,5 +1,7 @@
 # netops
 
+`patrol.ReviewCommand` 和 `patrol.ReviewOperation` 复用领域只读来源。来源先执行原授权和范围校验，再按稳定对象、规则、区域和实采时钟投影。配置、运行、业务结果分别判定。未提供完整的同目标端到端证据时，业务保留 `not_verified`。内部身份和核验字段不进入旧版巡检输出。
+
 网络运维工具的厂商无关内核：设备清单、配置解析、批量采集与缓存、配置备份与比对、合规检查、受控变更（规划、审批、分波下发、健康门禁、回滚）。
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。
@@ -24,7 +26,7 @@
 | 缓存管理 | `cache` `ops.Read` `ops.Refresh` | 按维度 TTL、按需联机、离线回放、失败退避与逐命令取数回执 |
 | 差异比对 | `diff` `drift` | 有界行级 diff 与统一格式、配置块结构 diff；语义偏差与共识 |
 | 配置管理 | `store/archive` `baseline` `ops.Backup` `ops.Compare` `ops.Compliance` | 内容寻址版本库；分层基线与文本合规 |
-| 巡检 | `assess` `health` | 规则引擎与类型化参数；健康快照、门禁与评级 |
+| 巡检 | `patrol` `assess` `health` | 常规巡检选批、规则引擎与类型化参数、健康快照、门禁与评级 |
 | 变更管理 | `change` `governance` `rollout` `store/journal` | 不可变计划与防篡改信封；窗口、封网、审批；分波与反亲和；审计 |
 | 批量下发 | `apply` `ops.Deploy` `ops.Rollback` | 分波、现场复核、门禁、保存。恢复操作独立审批与执行 |
 | 工具装配 | `credential` `bootstrap` `term` | 凭据提供者；配置发现与 .env；退出码、表格、确认、JSON、中文文案 |
@@ -42,6 +44,12 @@
 动态探针 `PlannedProbes` 在会话中发现后续命令。需要离线复用时，调用方应通过 `ReadProbes` 提供完整、可信的静态命令集合，例如展开后的 `ops.CommandSet`。没有该集合时，Auto 遵守权限、预算和失败退避，重新发现依赖。Offline 只展示已知命令的证据并标记不完整，不会触发会话。缓存中的命令文本不会变成下发清单。
 
 平台能力（事件、调度、租约、生命周期、权限、报表）的设计与商用产品对照见 [docs/design-platform.md](docs/design-platform.md)。
+
+## 常规巡检选批
+
+`patrol.SelectRounds(ctx, query, limit)` 仅读取本地巡检回执并核验 SQLite 中的成员、维度、采集来源和时间，按新到旧返回最多 `limit` 轮已核验记录，`limit` 取 2 至 5。调用方提供已解析的环境、模块、目录、数据库路径、配置和当前时间。设备授权受限时需要先确认全环境授权才能使用 `patrol.WithFullSchedule`。结果包含内部路径和批次引用，CLI 与 MCP 应按业务权限投影。
+
+自动选批要求任务、范围、成员和维度一致，采集时间严格递进。swtele 的态势查询仅使用 `runtime`，原有 `patrol` 命令保留其他任务类别的回退规则。最近两轮可比时，`Selection.Query` 中的 `Before` 和 `After` 是业务批次 ID。否则两项留空并报告 `regular_pair_unverified`，仅有一轮时仍可读取 `Rounds[0]`。失败、复用或中断会截断 `Rounds[:Continuous]` 的连续趋势窗口，保留可比的两轮及缺口。显式指定两个不同批次时原样返回这对 ID，`Scheduled` 为假，由业务侧核验授权、批次和可比性。
 
 ## 规划与执行
 

@@ -252,3 +252,34 @@ func TestOperationResultVersionBinding(t *testing.T) {
 		}
 	}
 }
+
+func TestSensitiveReadRequiresNativeGrant(t *testing.T) {
+	t.Parallel()
+	called := 0
+	op := operator.Operation{
+		ID: "sample.detail", Effect: "read",
+		InputSchema:  map[string]any{"type": "object", "additionalProperties": false},
+		OutputSchema: map[string]any{"type": "object"},
+		Invoke: func(context.Context, map[string]any) (map[string]any, error) {
+			called++
+			return map[string]any{"status": "ok"}, nil
+		},
+	}
+	protected := op.WithSensitiveRead()
+	op.ID = "sample.summary"
+	reg, err := operator.NewRegistry([]operator.Operation{op, protected})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, grants := range []operator.Grants{nil, {"read": true}, {"sensitive_read": false, "collect": true}} {
+		if _, err := reg.Call(t.Context(), protected.ID, nil, grants); !errors.Is(err, operator.ErrDenied) || called != 0 {
+			t.Fatalf("unauthorized detail invoked %d times: %v", called, err)
+		}
+	}
+	if _, err := reg.Call(t.Context(), op.ID, nil, nil); err != nil || called != 1 {
+		t.Fatal(err, called)
+	}
+	if _, err := reg.Call(t.Context(), protected.ID, nil, operator.Grants{"sensitive_read": true}); err != nil || called != 2 {
+		t.Fatal(err, called)
+	}
+}

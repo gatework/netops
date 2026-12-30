@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
 	"strings"
 
@@ -136,14 +137,28 @@ func addExamples(c *cobra.Command, module string) {
 	}
 }
 
-func (p Page) renderGaps(b *strings.Builder) int {
-	reasons := map[string]string{"regular_pair_unverified": "没有两份可核验的常规巡检回执，变化待核",
+func gapLabels() map[string]string {
+	labels := map[string]string{
+		"regular_pair_unverified":         "没有两份可核验的常规巡检回执，变化待核",
 		"source_unavailable":              "无法核验来源",
 		"comparison_unavailable":          "缺少可比数据",
 		"no_observations":                 "缺少观测",
+		"round_interrupted":               "中间巡检未完整更新",
 		"last_round_incomplete":           "最近一次巡检未完成",
 		"invalid_receipt":                 "巡检回执不可核验",
 		"scope_changed":                   "巡检范围已改变",
+		"latest_attempt_failed":           "最近一次查询失败",
+		"latest_attempt_incomplete":       "最近查询尚未确认",
+		"policy_scope_ambiguous":          "策略身份或范围不唯一",
+		"rule_semantics_changed":          "同一规则的判断条件已改变",
+		"conflicting_observations":        "同一时刻的观测互相矛盾",
+		"pinned_object_unavailable":       "原对象不可核验，未切换至最新观测",
+		"before_not_verified":             "未核验前批",
+		"after_not_verified":              "未核验后批",
+		"invalid_skip_receipt":            "跳过记录不可核验",
+		"no_pair_fast":                    "快速指标缺少可比的两轮",
+		"no_pair_runtime":                 "运行态缺少可比的两轮",
+		"no_pair_running_config":          "配置缺少可比的两轮",
 		"latest_attempt_unknown":          "上次尝试状态未知",
 		"targets_not_configured":          "未设关注清单",
 		"dns_not_observed":                "尚无本地 DNS 观测",
@@ -189,6 +204,37 @@ func (p Page) renderGaps(b *strings.Builder) int {
 		"runtime_clock_skew":              "运行时钟偏差",
 		"dimension_missing":               "缺少采集维度",
 	}
+	addReviewLabels(labels)
+	return labels
+}
+
+func addReviewLabels(labels map[string]string) {
+	maps.Copy(labels, map[string]string{
+		"no_matching_observation":      "缺少同一对象的观测",
+		"end_to_end_evidence_required": "缺少同目标的有效端到端结果",
+		"missing_reference":            "缺少可追溯的引用",
+		"insufficient_evidence":        "证据不足",
+		"missing_sample":               "缺少本次实采样本",
+		"missing_proof":                "缺少核验依据",
+		"missing_baseline":             "缺少前驱计数器样本",
+		"counter_reset":                "计数器已重置",
+		"counter_ratio_unavailable":    "缺少计算比率的总包数",
+		"query_not_covered":            "所选批次未覆盖该查询",
+		"dns_evidence_incomplete":      "DNS 证据不完整",
+		"intent_changed":               "配置意图已变化",
+		"generation_changed":           "证据文件已更换",
+		"assessment_source_changed":    "评估来源已变化",
+		"ledger_receipt_mismatch":      "台账与采集回执不一致",
+	})
+	for class, title := range map[string]string{"fast": "快速指标", "runtime": "运行态", "running_config": "配置"} {
+		for reason, label := range map[string]string{"backoff": "失败退避", "publication_timeout": "等待发布超时", "publication_cancelled": "等待发布已取消", "policy_changed": "策略变化", "history_error": "回执读取失败"} {
+			labels["skipped_"+class+"_"+reason] = title + "已跳过（" + label + "）"
+		}
+	}
+}
+
+func (p Page) renderGaps(b *strings.Builder) int {
+	reasons := gapLabels()
 	gapped := 0
 	for _, r := range p.Reports {
 		if len(r.Gaps) > 0 {
@@ -284,18 +330,33 @@ func (p Page) renderFollowUp(b *strings.Builder, o Options) {
 
 // Bind replaces a discovered handoff with its typed, read-only provider.
 func Bind(ops []operator.Operation, module string, read Source, bound ...string) []operator.Operation {
+	return bindProviders(ops, module, read, false, bound)
+}
+
+// BindWithReview opts a provider into the additional read-only review operation.
+// Existing providers keep their original catalog and access declarations.
+func BindWithReview(ops []operator.Operation, module string, read Source, bound ...string) []operator.Operation {
+	return bindProviders(ops, module, read, true, bound)
+}
+
+func bindProviders(ops []operator.Operation, module string, read Source, review bool, bound []string) []operator.Operation {
 	env := ""
 	if len(bound) > 0 {
 		env = bound[0]
 	}
-	item := operation(module, []Provider{{module, read}}, env)
-	for i := range ops {
-		if ops[i].ID == item.ID {
+	sources := []Provider{{module, read}}
+	items := []operator.Operation{operation(module, sources, env)}
+	if review {
+		items = append(items, reviewOperation(module, sources, nil, env))
+	}
+	for _, item := range items {
+		if i := slices.IndexFunc(ops, func(o operator.Operation) bool { return o.ID == item.ID }); i >= 0 {
 			ops[i] = item
-			return ops
+		} else {
+			ops = append(ops, item)
 		}
 	}
-	return append(ops, item)
+	return ops
 }
 
 // OverviewOperation uses host-projected sources only.

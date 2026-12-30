@@ -11,6 +11,8 @@ import (
 // Query is resolved once per invocation. Before/After are immutable module-native IDs.
 // For an unverified latest observation they are empty and the source must not infer a change.
 type Query struct {
+	SubjectKey                                 string // Optional scope of a single review, never an authorization grant.
+	Review                                     bool   // Include domain evidence for the read-only review projection.
 	Environment, Module, Before, After, Region string
 	Layout                                     bootstrap.Env
 	Profile                                    *bootstrap.Environment
@@ -42,20 +44,33 @@ type Round struct {
 
 // Report covers the requested scope. Checked counts inspected objects, not findings.
 type Report struct {
-	Module     string    `json:"module"`
-	Before     string    `json:"before,omitempty"`
-	After      string    `json:"after,omitempty"`
-	Source     string    `json:"source"`
-	Selection  string    `json:"selection,omitempty"`
-	ObservedAt time.Time `json:"observed_at,omitzero"`
-	Checked    int       `json:"checked"`
-	Comparable bool      `json:"comparable"`
-	Gaps       []string  `json:"gaps"`
-	Items      []Item    `json:"items"`
+	Coverage   map[string]int `json:"-"` // Optional domain coverage counters, review only.
+	Module     string         `json:"module"`
+	Before     string         `json:"before,omitempty"`
+	After      string         `json:"after,omitempty"`
+	Source     string         `json:"source"`
+	Selection  string         `json:"selection,omitempty"`
+	ObservedAt time.Time      `json:"observed_at,omitzero"`
+	Checked    int            `json:"checked"`
+	Comparable bool           `json:"comparable"`
+	Gaps       []string       `json:"gaps"`
+	Items      []Item         `json:"items"`
 }
 
 // Item is a projected, terminal-safe issue. No raw captures, command text or credentials.
 type Item struct {
+	// Internal projection metadata. Identity must not contain display labels or secrets.
+	Identity     string        `json:"-"`
+	ServiceScope string        `json:"-"` // Exact target including the service context, never inferred from a label.
+	RemediatedAt time.Time     `json:"-"` // Latest confirmed corrective action for this target.
+	Verification *Verification `json:"-"`
+	Unobserved   bool          `json:"-"`
+	Layer        string        `json:"-"` // configuration or runtime
+	ObservedAt   time.Time     `json:"-"`
+	Gaps         []string      `json:"-"`
+	Verify       []string      `json:"-"` // Human verification instructions only.
+	Dimensions   []string      `json:"-"` // Required dimensions for regular rounds.
+
 	Module   string   `json:"module"`
 	Region   string   `json:"region,omitempty"`
 	Subject  string   `json:"subject"`

@@ -36,6 +36,15 @@ func DeclareAccess(ops []Operation, groups []AccessGroup) []Operation {
 // ManagedAccess returns the permission and target resolution for a managed deployment.
 func (op Operation) ManagedAccess() (string, string) { return op.managedPermission, op.managedScope }
 
+// WithSensitiveRead requires an explicit native sensitive_read grant before
+// Registry.Call can invoke this operation. The effect remains read so that
+// approved readers use the normal query transport. A managed access declaration
+// still determines the scope and visibility at the transport boundary.
+func (op Operation) WithSensitiveRead() Operation {
+	op.requiresSensitiveRead = true
+	return op
+}
+
 type authorizationKey struct{}
 
 // WithDeviceAuthorization binds per-source checks for aggregations to this invocation.

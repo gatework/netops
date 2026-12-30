@@ -72,6 +72,31 @@ func TestProjectionHandoff(t *testing.T) {
 	if err != nil || !slices.Equal(keys, []string{key}) {
 		t.Fatalf("handoff keys %v: %v", keys, err)
 	}
+	if err := environment.Read(ctx, path, func(view *sql.DB) error {
+		payload, err := environment.ReadProjectionInView(ctx, view, ref, key)
+		if err != nil || !bytes.Equal(payload, m.Projection) {
+			t.Errorf("projection %q: %v", payload, err)
+		}
+		got, err := environment.HandoffKeysInView(ctx, view, ref)
+		if err != nil || !slices.Equal(keys, got) {
+			t.Errorf("mismatched in-view keys %v, err=%v", got, err)
+		}
+		for _, wrong := range []environment.CollectionRef{
+			{ID: c.ID, Module: c.Module, Environment: "lab"},
+			{ID: "missing", Module: c.Module, Environment: "prod"},
+			{ID: c.ID, Module: "baseline", Environment: "prod"},
+		} {
+			if data, err := environment.ReadProjectionInView(ctx, view, wrong, key); data != nil || !errors.Is(err, sql.ErrNoRows) {
+				t.Errorf("out of scope projection: %v", err)
+			}
+			if ids, err := environment.HandoffKeysInView(ctx, view, wrong); !errors.Is(err, environment.ErrReplayUnavailable) || ids != nil {
+				t.Errorf("out of scope keys %v, err=%v", ids, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 	check := func(file string, ref environment.CollectionRef, key string, ok bool) {
 		t.Helper()
 		got, err := environment.LoadHandoff(ctx, file, ref, key)
