@@ -89,6 +89,17 @@ func OpenAttempt(ctx context.Context, root, id string) (*Attempt, error) {
 	return &Attempt{Journal: j, ID: id, Plan: plan}, nil
 }
 
+// AttemptCount reports how many attempts were started for a reviewed plan,
+// including attempts that stopped before they reached an external index.
+func (j *Journal) AttemptCount(ctx context.Context, planDigest string) (int, error) {
+	if planDigest == "" {
+		return 0, errors.New("journal: missing attempt plan")
+	}
+	var count int
+	err := j.db.QueryRowContext(ctx, "SELECT count(*) FROM attempts WHERE plan_digest=?", planDigest).Scan(&count)
+	return count, err
+}
+
 type observerKey struct{}
 
 type attemptObserver struct {

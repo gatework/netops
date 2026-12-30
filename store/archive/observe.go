@@ -50,7 +50,14 @@ func (o Observation) Proof() *cache.CommandReceipt {
 // Reusable requires the original successful physical observation, not the last
 // attempt or the time at which another batch copied it.
 func (o Observation) Reusable(at time.Time, age time.Duration) bool {
-	if age <= 0 || !o.Cached || o.Text == "" || o.RefreshError != nil || o.Attempt != nil && o.Attempt.Failed() {
+	return age > 0 && (o.Attempt == nil || !o.Attempt.Failed()) && o.HasVerifiedObservation(at) && at.Sub(o.RecordedAt) <= age
+}
+
+// HasVerifiedObservation reports whether the stored bytes have a matching
+// physical session witness as of at. It ignores expiration and subsequent
+// failed attempts, which block reuse but do not invalidate historical evidence.
+func (o Observation) HasVerifiedObservation(at time.Time) bool {
+	if !o.Cached || o.Text == "" || o.RefreshError != nil {
 		return false
 	}
 	p := o.Proof()
@@ -59,7 +66,7 @@ func (o Observation) Reusable(at time.Time, age time.Duration) bool {
 	}
 	r := o.Receipt
 	return r.Identity == cache.IdentityMatched && r.Failure == "" && r.CloseFailure == "" && r.StorageFailure == "" &&
-		p.Digest.Valid() && p.Digest == o.Digest && p.ObservedAt.Equal(o.RecordedAt) && !p.ObservedAt.IsZero() && !p.ObservedAt.After(at) && at.Sub(p.ObservedAt) <= age
+		p.Digest.Valid() && p.Digest == o.Digest && p.ObservedAt.Equal(o.RecordedAt) && !p.ObservedAt.IsZero() && !p.ObservedAt.After(at)
 }
 
 func (o Observation) fresh(ttl time.Duration, requireIdentity bool) bool {

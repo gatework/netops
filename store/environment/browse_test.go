@@ -44,6 +44,27 @@ func TestPrivateReplayScopeAndIntegrity(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	devices := func() error {
+		return environment.Read(ctx, db, func(conn *sql.DB) error {
+			batch, err := environment.OpenPinnedBatch(ctx, conn, ref)
+			if err != nil {
+				return err
+			}
+			defer batch.Close()
+			got, err := batch.Devices(ctx)
+			if err != nil {
+				return err
+			}
+			if len(got) != 1 || cache.DeviceKey(got[0], got[0].Labels["view"]) != key {
+				t.Error("unexpected batch membership")
+			}
+			_, err = batch.Member(ctx, key)
+			return err
+		})
+	}
+	if err := devices(); err != nil {
+		t.Fatal(err)
+	}
 	check(public, ref)
 	other := ref
 	other.Module = "foreign"
@@ -76,6 +97,9 @@ func TestPrivateReplayScopeAndIntegrity(t *testing.T) {
 	}
 	if got, err := environment.ListMembers(ctx, db, ref, 0, 1); err == nil || len(got) != 0 {
 		t.Error("corrupt receipt accepted in the member directory")
+	}
+	if err := devices(); err == nil {
+		t.Error("corrupt receipt accepted by pinned reader")
 	}
 	head := ref
 	head.ID = ""

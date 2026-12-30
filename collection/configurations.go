@@ -266,29 +266,34 @@ func (c *Configurations) offline(ctx context.Context, d device.Device) (archive.
 	if err != nil && !errors.Is(err, archive.ErrNotFound) {
 		return archive.Observation{}, err
 	}
-	// A failed attempt carries no configuration bytes. Preserve it separately
-	// regardless of which store supplied the newest successful observation.
+	return selectConfiguration(stored, previous, time.Now())
+}
+
+// Compare physical evidence before timestamps. An import has its own pinned
+// snapshot, but its file time cannot displace an observation from a session.
+func selectConfiguration(stored, previous archive.Observation, now time.Time) (archive.Observation, error) {
 	attempt := previous.Attempt
-	if stored.Attempt != nil && (attempt == nil || stored.Attempt.LastAttempt.After(attempt.LastAttempt)) {
-		attempt = stored.Attempt
+	if s := stored.Attempt; s != nil && (attempt == nil || !attempt.Failed() || s.LastAttempt.After(attempt.LastAttempt)) {
+		// The environment only supplies failures. A later unverified legacy
+		// success is not sufficient to supersede one.
+		attempt = s
 	}
-	if attempt != nil && (attempt.LastAttempt.Before(stored.RecordedAt) || attempt.LastAttempt.Before(previous.RecordedAt)) {
+	if !stored.Cached && !previous.Cached {
+		return archive.Observation{Attempt: attempt}, archive.ErrNotFound
+	}
+	if stored.Cached && previous.Cached && previous.RecordedAt.Equal(stored.RecordedAt) && previous.Digest != stored.Digest {
+		return archive.Observation{Attempt: attempt}, failure.New(failure.CodeStorage, "read configuration").Because("conflicting_observations")
+	}
+	selected, verified := stored, stored.HasVerifiedObservation(now)
+	legacyVerified := previous.HasVerifiedObservation(now)
+	if !stored.Cached || legacyVerified && !verified || legacyVerified == verified && previous.RecordedAt.After(stored.RecordedAt) {
+		selected, verified = previous, legacyVerified
+	}
+	if verified && attempt != nil && attempt.LastAttempt.Before(selected.RecordedAt) {
 		attempt = nil
 	}
-	stored.Attempt, previous.Attempt = attempt, attempt
-	if stored.Cached && previous.Cached && previous.RecordedAt.Equal(stored.RecordedAt) {
-		if previous.Digest != stored.Digest {
-			return archive.Observation{Attempt: attempt}, failure.New(failure.CodeStorage, "read configuration").Because("conflicting_observations")
-		}
-		// Republishing the same bytes via a legacy batch cannot remove the proof.
-		if previous.Receipt.Identity == cache.IdentityMatched && stored.Receipt.Identity != cache.IdentityMatched {
-			return previous, nil
-		}
-	}
-	if stored.Cached && !previous.RecordedAt.After(stored.RecordedAt) {
-		return stored, nil
-	}
-	return previous, err
+	selected.Attempt = attempt
+	return selected, nil
 }
 
 func (c *Configurations) legacyObservation(ctx context.Context, d device.Device) (archive.Observation, error) {

@@ -99,6 +99,9 @@ func TestAttemptsRetainIndependentExecutions(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = opened.Close() })
+	if count, err := opened.AttemptCount(ctx, "digest"); err != nil || count != 2 {
+		t.Fatalf("attempt count: %d %v", count, err)
+	}
 	rec, err := opened.Record(ctx, "plan", "device")
 	if err != nil || rec.Status != apply.StatusUncertain || opened.Plan != "digest" {
 		t.Fatalf("first attempt: %+v, %v", rec, err)

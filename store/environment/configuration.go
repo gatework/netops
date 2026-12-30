@@ -156,9 +156,15 @@ func Configuration(ctx context.Context, path string, d device.Device) (archive.O
 		return archive.Observation{}, err
 	}
 	result.BatchID = ref.success
-	if failed.Failed() && !failed.LastAttempt.Before(result.RecordedAt) {
-		failed.LastSuccess = result.RecordedAt
-		result.Attempt = &failed
+	if failed.Failed() {
+		// A legacy or future body still supports offline inspection, but
+		// cannot supersede a failed refresh or establish its last success.
+		if !result.HasVerifiedObservation(time.Now()) {
+			result.Attempt = &failed
+		} else if !failed.LastAttempt.Before(result.RecordedAt) {
+			failed.LastSuccess = result.RecordedAt
+			result.Attempt = &failed
+		}
 	}
 	return result, nil
 }

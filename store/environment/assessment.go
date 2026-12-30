@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 
 	"github.com/gatework/netops/v2/assess"
 )
@@ -18,12 +19,23 @@ func recordAssessment(ctx context.Context, tx *sql.Tx, id string, rows []Finding
 	if id == "" {
 		return errors.New("environment: missing assessed collection")
 	}
+	if len(rows) == 0 {
+		return nil
+	}
+	stmt, err := tx.PrepareContext(ctx, `INSERT INTO findings
+ SELECT ?1,?2,nullif(?3,''),?4,?5,?6 WHERE NOT EXISTS (
+ SELECT 1 FROM findings WHERE collection_id=?1 AND device_key=?2 AND observation_id IS nullif(?3,'')
+ AND rule=?4 AND severity=?5 AND status=?6)`)
+	if err != nil {
+		return fmt.Errorf("environment: prepare finding: %w", err)
+	}
+	defer stmt.Close()
 	for _, f := range rows {
 		if f.Rule == "" || f.Status == "" {
 			return errors.New("environment: missing rule or outcome")
 		}
-		if err := exec(ctx, tx, `INSERT INTO findings SELECT ?,?,nullif(?,''),?,?,? WHERE NOT EXISTS (SELECT 1 FROM findings WHERE collection_id=? AND device_key=? AND observation_id IS nullif(?,'') AND rule=? AND severity=? AND status=?)`, id, f.DeviceKey, f.ObservationID, f.Rule, f.Severity, f.Status, id, f.DeviceKey, f.ObservationID, f.Rule, f.Severity, f.Status); err != nil {
-			return err
+		if _, err := stmt.ExecContext(ctx, id, f.DeviceKey, f.ObservationID, f.Rule, f.Severity, f.Status); err != nil {
+			return fmt.Errorf("environment: persist finding: %w", err)
 		}
 	}
 	return nil

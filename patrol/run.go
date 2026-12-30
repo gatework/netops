@@ -360,18 +360,13 @@ func pageKey(key string, n int) string {
 }
 
 func (p Page) status() string {
-	if p.Unknown > 0 || slices.ContainsFunc(p.Reports, func(r Report) bool { return len(r.Gaps) > 0 }) {
-		return "partial"
-	}
-	if p.Failures > 0 {
-		return "findings"
-	}
-	if p.Differences > 0 {
-		return "needs_review"
-	}
-	return "ok"
+	incomplete := p.Unknown > 0 || slices.ContainsFunc(p.Reports, func(r Report) bool { return len(r.Gaps) > 0 })
+	return term.AssessmentStatus(incomplete, p.Failures > 0, p.Differences > 0)
 }
 func (p Page) document(ctx context.Context, module string) map[string]any {
+	return p.operationDocument(ctx, module, true)
+}
+func (p Page) operationDocument(ctx context.Context, module string, includeEnv bool) map[string]any {
 	id := module + ".patrol"
 	issues := []map[string]string{}
 	evidence := []string{}
@@ -385,5 +380,5 @@ func (p Page) document(ctx context.Context, module string) map[string]any {
 			}
 		}
 	}
-	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": []any{}})
+	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": p.nextActions(includeEnv)})
 }

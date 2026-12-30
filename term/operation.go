@@ -144,3 +144,18 @@ func marshalOutcome(doc map[string]any) (body []byte, err error) {
 	}()
 	return json.Marshal(doc)
 }
+
+// AssessmentStatus keeps incomplete coverage visible even when the same
+// selection contains confirmed findings. The findings remain in the rows.
+func AssessmentStatus(incomplete, findings, review bool) string {
+	switch {
+	case incomplete:
+		return "partial"
+	case findings:
+		return "findings"
+	case review:
+		return "needs_review"
+	default:
+		return "ok"
+	}
+}
