@@ -20,6 +20,7 @@ import (
 // commas or whitespace. Each repeated flag supplies an alternative clause.
 type Selector struct {
 	include, exclude []clause
+	sites            [][]string
 	platformKey      func(string) string
 }
 
@@ -119,7 +120,18 @@ func looksLikeAddress(s string) bool {
 }
 
 // Empty reports whether the selector has no constraints.
-func (s Selector) Empty() bool { return len(s.include) == 0 && len(s.exclude) == 0 }
+func (s Selector) Empty() bool {
+	return len(s.include) == 0 && len(s.exclude) == 0 && len(s.sites) == 0
+}
+
+// WithSites narrows a selector to the named inventory sites. Site names
+// are literal, never selector expressions. Each call adds an intersection
+// with all existing constraints, including previous calls to WithSites.
+// An empty list matches no devices.
+func (s Selector) WithSites(sites ...string) Selector {
+	s.sites = append(slices.Clip(s.sites), slices.Clone(sites))
+	return s
+}
 
 // WithPlatformKey uses an application-provided platform equivalence for
 // platform terms, leaving recorded identities and all other fields intact.
@@ -135,7 +147,7 @@ func (s Selector) Match(d Device) bool { return s.MatchNames(d) }
 // prompt hostname. A match on any excluded name vetoes the whole device.
 func (s Selector) MatchNames(d Device, aliases ...string) bool {
 	match := func(c clause) bool { return c.match(d, aliases, false, s.platformKey) }
-	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
+	return s.matchesSites(d.Site) && (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
 }
 
 // Excludes reports an explicitly matched exclusion, using the known identity and aliases.
@@ -153,12 +165,18 @@ func (s Selector) MayMatchAddress(addr netip.Addr) bool {
 // positively established from this identity can discard it.
 func (s Selector) MayMatchKnown(d Device, aliases ...string) bool {
 	match := func(c clause) bool { return c.match(d, aliases, true, s.platformKey) }
-	return (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
+	return (d.Site == "" || s.matchesSites(d.Site)) && (len(s.include) == 0 || slices.ContainsFunc(s.include, match)) && !s.Excludes(d, aliases...)
 }
 
 // String describes the inclusion and exclusion clauses.
 func (s Selector) String() string {
 	positive := listClauses(s.include)
+	for _, group := range s.sites {
+		if positive != "" {
+			positive = "(" + positive + ") 且 "
+		}
+		positive += fmt.Sprintf("site∈%q", group)
+	}
 	if len(s.exclude) == 0 {
 		return positive
 	}
@@ -166,6 +184,15 @@ func (s Selector) String() string {
 		positive = "*"
 	}
 	return positive + " 除外 " + listClauses(s.exclude)
+}
+
+func (s Selector) matchesSites(site string) bool {
+	for _, allowed := range s.sites {
+		if site == "" || !slices.Contains(allowed, site) {
+			return false
+		}
+	}
+	return true
 }
 
 func listClauses(clauses []clause) string {
