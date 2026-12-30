@@ -61,11 +61,14 @@ func RunAppProcessArgs(app string, args []string, commands func() *cobra.Command
 		return Discover(ctx, commands(), args, os.Stdout, os.Stderr)
 	}
 	if app != "" {
-		opts = ProcessOptions(commands, args)
+		var err error
+		opts, err = processOptions(commands, args)
+		if err != nil {
+			return startupFailure(ctx, args, commands, bind, err)
+		}
 		if opts.Command == "help" || opts.Command == "completion" || len(args) == 0 {
 			return term.RunQuiet(ctx, os.Stdin, os.Stderr, run)
 		}
-		var err error
 		ctx, err = opts.StartContext(ctx, app)
 		if err != nil {
 			return startupFailure(ctx, args, commands, bind, err)
@@ -97,7 +100,10 @@ func startupFailure(ctx context.Context, args []string, commands func() *cobra.C
 	}
 	output := term.NewCommandOutput(os.Stdout)
 	output.SetRequestID(term.RequestID(ctx))
-	issue := configurationIssue(output, err)
+	issue, ok := term.IssueOf(err)
+	if !ok || !errors.Is(err, ErrUsage) {
+		issue = configurationIssue(output, err)
+	}
 	output.Failure(startupSchema(root, args, bind), issue)
 	code := term.ExitUsage
 	output.Finish(&code)
@@ -132,20 +138,27 @@ func startupDiagnostic(err error) string {
 // arity, aliases and "--" exactly as it will for the later dispatch. No pre-run
 // hooks execute here. Dispatch retains responsibility for flag syntax errors.
 func ProcessOptions(commands func() *cobra.Command, args []string) bootstrap.ProcessOptions {
+	opts, _ := processOptions(commands, args)
+	return opts
+}
+
+// Reject explicitly excluded options before reading settings. In particular,
+// an unsupported --live must never select acquisition preflight.
+func processOptions(commands func() *cobra.Command, args []string) (bootstrap.ProcessOptions, error) {
 	var opts bootstrap.ProcessOptions
 	if len(args) == 0 {
-		return opts
+		return opts, nil
 	}
 	opts.Command = "unknown"
 	if commands == nil {
-		return opts
+		return opts, nil
 	}
 	root := commands()
 	// ExecuteC normally installs the root help command before calling Find.
 	root.InitDefaultHelpCmd()
 	cmd, rest, err := root.Find(args)
 	if err != nil || cmd == nil || cmd.DisableFlagParsing {
-		return opts
+		return opts, nil //nolint:nilerr // Dispatch owns unknown commands and suggestions.
 	}
 	if cmd != root {
 		opts.Command = strings.ReplaceAll(strings.TrimPrefix(cmd.CommandPath(), root.Name()+" "), " ", ".")
@@ -153,13 +166,15 @@ func ProcessOptions(commands func() *cobra.Command, args []string) bootstrap.Pro
 	cmd.InitDefaultHelpFlag()
 	cmd.InitDefaultVersionFlag()
 	if cmd.ParseFlags(rest) != nil {
-		return opts
+		return opts, nil //nolint:nilerr // Keep the command's own flag error handler.
 	}
 	flags := cmd.Flags()
 	if help, _ := flags.GetBool("help"); help {
 		opts.Command = "help"
 	} else if version, _ := flags.GetBool("version"); version && cmd == root {
 		opts.Command = "version"
+	} else if err := validateInheritedFlags(cmd); err != nil {
+		return opts, err
 	}
 	live, _ := flags.GetBool("live")
 	collect, _ := flags.GetBool("collect")
@@ -168,7 +183,7 @@ func ProcessOptions(commands func() *cobra.Command, args []string) bootstrap.Pro
 	if opts.EnvironmentSet {
 		opts.Environment, _ = flags.GetString("environment")
 	}
-	return opts
+	return opts, nil
 }
 
 // InvocationEnvironment selects the environment of a linked request. Bound

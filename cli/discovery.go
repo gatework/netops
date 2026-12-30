@@ -186,7 +186,7 @@ func metadataTree(src *cobra.Command) *cobra.Command {
 	if executable(src) {
 		dst.RunE = metadataOnly
 	}
-	for _, set := range []*pflag.FlagSet{src.LocalFlags(), src.InheritedFlags()} {
+	for _, set := range []*pflag.FlagSet{src.LocalFlags(), visibleInheritedFlags(src)} {
 		set.VisitAll(func(f *pflag.Flag) {
 			if f.Hidden || f.Deprecated != "" {
 				return
@@ -350,6 +350,14 @@ func describeOption(c *cobra.Command, f *pflag.Flag) flagInfo {
 	v.Requires = optionGroup(f, "cobra_annotation_required_if_others_set", slices.Clone(f.Annotations["gatework.dev/requires"]), false)
 	v.Exclusive = optionGroup(f, "cobra_annotation_mutually_exclusive", slices.Clone(f.Annotations["gatework.dev/exclusive"]), false)
 	v.OneRequired = optionGroup(f, "cobra_annotation_one_required", slices.Clone(f.Annotations["gatework.dev/one-required"]), true)
+	if excluded := inheritedExclusions(c); len(excluded) != 0 {
+		unavailable := func(name string) bool {
+			return slices.Contains(excluded, name) && c.LocalFlags().Lookup(name) == nil
+		}
+		v.Requires = slices.DeleteFunc(v.Requires, unavailable)
+		v.Exclusive = slices.DeleteFunc(v.Exclusive, unavailable)
+		v.OneRequired = slices.DeleteFunc(v.OneRequired, unavailable)
+	}
 	v.Effect = optionEffect(c, f)
 	if c.Name() == "collect" || c.Name() == "watch" {
 		group := []string{"kind", "dimension"}
@@ -378,8 +386,8 @@ func catalog(root *cobra.Command) []commandInfo {
 	var visit func(*cobra.Command)
 	visit = func(c *cobra.Command) {
 		effect, setting := commandScope(c)
-		row := commandInfo{Section: c.Annotations["gatework.dev/section"], Details: c.Long, Runnable: executable(c), Aliases: c.Aliases, Path: c.CommandPath(), Usage: c.UseLine(), Description: c.Short, Example: c.Example, Effect: effect, Configuration: setting, Flags: []flagInfo{}}
-		for _, set := range []*pflag.FlagSet{c.LocalFlags(), c.InheritedFlags()} {
+		row := commandInfo{Section: c.Annotations["gatework.dev/section"], Details: c.Long, Runnable: executable(c), Aliases: c.Aliases, Path: c.CommandPath(), Usage: helpUseLine(c), Description: c.Short, Example: helpExample(c), Effect: effect, Configuration: setting, Flags: []flagInfo{}}
+		for _, set := range []*pflag.FlagSet{c.LocalFlags(), visibleInheritedFlags(c)} {
 			set.VisitAll(func(f *pflag.Flag) {
 				if !f.Hidden && f.Deprecated == "" {
 					row.Flags = append(row.Flags, describeOption(c, f))

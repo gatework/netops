@@ -11,16 +11,17 @@ import (
 // Query is resolved once per invocation. Before/After are immutable module-native IDs.
 // For an unverified latest observation they are empty and the source must not infer a change.
 type Query struct {
-	SubjectKey                                 string // Optional scope of a single review, never an authorization grant.
-	Review                                     bool   // Include domain evidence for the read-only review projection.
-	Environment, Module, Before, After, Region string
-	Layout                                     bootstrap.Env
-	Profile                                    *bootstrap.Environment
-	Path                                       string // environment.sqlite
-	Now                                        time.Time
-	Scheduled                                  bool // Before and After came from regular schedule receipts
-	BeforeRound, AfterRound                    Round
-	Assistant                                  bool // operator surface, apply the module's MCP projection
+	SubjectKey                                        string // Optional scope of a single review, never an authorization grant.
+	Review                                            bool   // Include domain evidence for the read-only review projection.
+	Environment, Module, Before, After, Region, Focus string
+	Filtered                                          bool // Keep historical context separate from filtered findings.
+	Layout                                            bootstrap.Env
+	Profile                                           *bootstrap.Environment
+	Path                                              string // environment.sqlite
+	Now                                               time.Time
+	Scheduled                                         bool // Before and After came from regular schedule receipts
+	BeforeRound, AfterRound                           Round
+	Assistant                                         bool // operator surface, apply the module's MCP projection
 }
 
 // Source returns all observable findings and gaps. Pagination happens after ranking.
@@ -44,7 +45,10 @@ type Round struct {
 
 // Report covers the requested scope. Checked counts inspected objects, not findings.
 type Report struct {
-	Coverage map[string]int `json:"-"` // Optional domain coverage counters, review only.
+	Breakdown           []Count        `json:"breakdown,omitempty"`
+	ObservationCoverage *Coverage      `json:"coverage,omitempty"`
+	NextAction          *NextAction    `json:"next_action,omitempty"`
+	Coverage            map[string]int `json:"-"` // Optional domain coverage counters, review only.
 	// CheckCounts records all original decisions, even when the page only shows changes.
 	CheckCounts map[string]int `json:"check_counts,omitempty"`
 	Module      string         `json:"module"`
@@ -59,8 +63,31 @@ type Report struct {
 	Items       []Item         `json:"items"`
 }
 
+// Count is a domain-specific observation total within the assessed batch.
+// These totals do not contribute to the number or severity of findings.
+type Count struct {
+	Key   string `json:"key"`
+	Title string `json:"title"`
+	Value int    `json:"value"`
+}
+
+// History describes observations, never a confirmed outage or recovery.
+type History struct {
+	Kind    string    `json:"kind"`
+	Samples int       `json:"samples"`
+	Changes int       `json:"changes"`
+	First   time.Time `json:"first_observed_at,omitzero"`
+	Last    time.Time `json:"last_observed_at,omitzero"`
+}
+
 // Item is a projected, terminal-safe issue. No raw captures, command text or credentials.
 type Item struct {
+	HistoryDeviceKey string      `json:"-"`
+	HistoryObjectKey string      `json:"-"`
+	Topics           []string    `json:"-"`
+	Assessment       *History    `json:"assessment,omitempty"`
+	Confirmation     string      `json:"confirmation,omitempty"`
+	NextAction       *NextAction `json:"next_action,omitempty"`
 	// Internal projection metadata. Identity must not contain display labels or secrets.
 	Identity     string        `json:"-"`
 	ServiceScope string        `json:"-"` // Exact target including the service context, never inferred from a label.
@@ -90,4 +117,57 @@ type Item struct {
 	Unit        string   `json:"unit,omitempty"`
 	Evidence    []string `json:"evidence,omitempty"`
 	Next        string   `json:"next,omitempty"` // read-only operation ID for authorized follow-up
+}
+
+// NextAction identifies one read-only operation, never an instruction to run it.
+// Its arguments are replayable within the same authorization and environment.
+// The domain supplies the trusted CLI route separately from the wire fields.
+type NextAction struct {
+	Operation string            `json:"operation"`
+	Purpose   string            `json:"purpose"`
+	Arguments map[string]string `json:"arguments"`
+	Route     []string          `json:"-"`
+}
+
+// Coverage separates the evaluated scope from the last attempt, which may
+// have failed or covered only a subset. Counts are always authorization-local.
+type Coverage struct {
+	NextAction *NextAction `json:"next_action,omitempty"`
+	Unit       string      `json:"unit"`
+	Selected   int         `json:"selected"`
+	Members    int         `json:"members"`
+	Latest     *Attempt    `json:"latest,omitempty"`
+	Reference  *Reference  `json:"reference,omitempty"`
+}
+
+// Attempt describes a publication, not the time of any individual observation.
+type Attempt struct {
+	ID      string    `json:"id"`
+	At      time.Time `json:"at,omitzero"`
+	Members int       `json:"members"`
+	Failed  int       `json:"failed"`
+}
+
+// Reference is a complete inventory in one dimension within the visible scope.
+// Its objects and findings are never added to the evaluated report.
+type Reference struct {
+	ID           string         `json:"id"`
+	First        time.Time      `json:"first_observed_at"`
+	Last         time.Time      `json:"last_observed_at"`
+	Members      int            `json:"members"`
+	Unit         string         `json:"unit"`
+	Observations int            `json:"observations"`
+	Objects      int            `json:"objects"`
+	Checks       []CheckSummary `json:"checks,omitempty"`
+}
+
+// CheckSummary counts rule matches, not affected users or distinct incidents.
+type CheckSummary struct {
+	Rule         string      `json:"rule"`
+	Title        string      `json:"title"`
+	Severity     string      `json:"severity"`
+	Confirmation string      `json:"confirmation"`
+	Count        int         `json:"count"`
+	Gaps         []string    `json:"gaps,omitempty"`
+	NextAction   *NextAction `json:"next_action,omitempty"`
 }

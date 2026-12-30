@@ -26,7 +26,8 @@
 | 缓存管理 | `cache` `ops.Read` `ops.Refresh` | 按维度 TTL、按需联机、离线回放、失败退避与逐命令取数回执 |
 | 差异比对 | `diff` `drift` | 有界行级 diff 与统一格式、配置块结构 diff；语义偏差与共识 |
 | 配置管理 | `store/archive` `baseline` `ops.Backup` `ops.Compare` `ops.Compliance` | 内容寻址版本库；分层基线与文本合规 |
-| 巡检 | `patrol` `assess` `health` | 常规巡检选批、规则引擎与类型化参数、健康快照、门禁与评级 |
+| 值班交接 | `patrol` | 回放常规巡检或指定批次，分别展示采集覆盖、评估范围、参考清单与只读复核操作 |
+| 巡检 | `assess` `health` | 规则引擎与类型化参数；健康快照、门禁与评级 |
 | 变更管理 | `change` `governance` `rollout` `store/journal` | 不可变计划与防篡改信封；窗口、封网、审批；分波与反亲和；审计 |
 | 批量下发 | `apply` `ops.Deploy` `ops.Rollback` | 分波、现场复核、门禁、保存。恢复操作独立审批与执行 |
 | 工具装配 | `credential` `bootstrap` `term` | 凭据提供者；配置发现与 .env；退出码、表格、确认、JSON、中文文案 |

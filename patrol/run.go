@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -28,6 +29,7 @@ type Provider struct {
 
 // Options selects an inspection. Pagination is over the filtered, ranked scope.
 type Options struct {
+	Focus        string   `json:"focus,omitempty"`
 	Environment  string   `json:"environment,omitempty"`
 	Module       string   `json:"module,omitempty"`
 	Region       string   `json:"region,omitempty"`
@@ -45,18 +47,19 @@ type Options struct {
 
 // Page separates authorized coverage from the visible slice of prioritized findings.
 type Page struct {
-	Environment string    `json:"environment"`
-	Scope       string    `json:"scope"`
-	AsOf        time.Time `json:"as_of"`
-	Reports     []Report  `json:"reports"`
-	Total       int       `json:"total"`
-	Matched     int       `json:"matched"`
-	Failures    int       `json:"failures"`
-	Changes     int       `json:"changes"`
-	Unknown     int       `json:"unknown"`
-	Differences int       `json:"differences"`
-	Items       []Item    `json:"items"`
-	NextCursor  string    `json:"next_cursor,omitempty"`
+	Environment       string    `json:"environment"`
+	Scope             string    `json:"scope"`
+	AsOf              time.Time `json:"as_of"`
+	Reports           []Report  `json:"reports"`
+	Total             int       `json:"total"`
+	Matched           int       `json:"matched"`
+	Failures          int       `json:"failures"`
+	NeedsVerification int       `json:"needs_verification"` // subset of failures, before filtering
+	Changes           int       `json:"changes"`
+	Unknown           int       `json:"unknown"`
+	Differences       int       `json:"differences"`
+	Items             []Item    `json:"items"`
+	NextCursor        string    `json:"next_cursor,omitempty"`
 }
 
 type accessKey struct{}
@@ -69,7 +72,13 @@ func WithAccess(ctx context.Context, a Access) context.Context {
 	return context.WithValue(ctx, accessKey{}, a)
 }
 
+func (o Options) validFocus(module string) bool {
+	return o.Focus == "" || slices.Contains(wirelessTopics, o.Focus) && (module == "wireless" || module == "netops" && o.Module == "wireless")
+}
 func (o Options) valid(module string) bool {
+	if !o.validFocus(module) {
+		return false
+	}
 	if o.Changes && len(o.Change) > 0 || len(o.Change) > len(changeTypes) {
 		return false
 	}
@@ -144,7 +153,7 @@ func walk(ctx context.Context, module string, sources []Provider, layout bootstr
 		}
 		env := layout
 		env.App = p.Module
-		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Assistant: assistant}
+		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Focus: opts.Focus, Assistant: assistant, Filtered: opts.Rule != "" || opts.Changes || len(opts.Change) > 0 || opts.FailuresOnly}
 		permitted = true
 		if err := visit(child, q, p.Read); err != nil {
 			return err
@@ -193,6 +202,9 @@ func include(page *Page, report Report, opts Options, all []Item) []Item {
 		switch item.Status {
 		case "fail":
 			page.Failures++
+			if item.Confirmation == "needs_verification" {
+				page.NeedsVerification++
+			}
 		case "difference":
 			page.Differences++
 		case "pass":
@@ -280,6 +292,9 @@ func inspect(ctx context.Context, read Source, q Query) (Report, error) {
 var changeTypes = []string{"new", "worse", "persistent", "resolved", "improved", "unchanged", "incomparable"}
 
 func (o Options) matches(i Item) bool {
+	if o.Focus != "" && !slices.Contains(i.Topics, o.Focus) {
+		return false
+	}
 	if len(o.Change) > 0 && !slices.Contains(o.Change, i.Change) || o.Rule != "" && i.Rule != o.Rule {
 		return false
 	}
@@ -330,6 +345,9 @@ func (p Page) paginate(ctx context.Context, o Options, items []Item) (Page, erro
 	start := 0
 	cursor := o.Cursor
 	o.Cursor = ""
+	// A copyable continuation makes the resolved environment explicit, even
+	// if the first request relied on the current default.
+	o.Environment = p.Environment
 	// No private data is encoded in the cursor. Reproject before checking it. A
 	// changed policy, scope, selected pair, ranking or evidence invalidates it.
 	if cursor != "" || len(items) > limit {
@@ -363,10 +381,59 @@ func (p Page) status() string {
 	incomplete := p.Unknown > 0 || slices.ContainsFunc(p.Reports, func(r Report) bool { return len(r.Gaps) > 0 })
 	return term.AssessmentStatus(incomplete, p.Failures > 0, p.Differences > 0)
 }
-func (p Page) document(ctx context.Context, module string) map[string]any {
-	return p.operationDocument(ctx, module, true)
+
+// Only bind the visible page. A source may share pointers between reads,
+// so never mutate its arguments, including on concurrent managed calls.
+func (p Page) bindActions(bound bool) (Page, []*NextAction) {
+	actions := []*NextAction{}
+	bind := func(a *NextAction, suggest bool) *NextAction {
+		if a == nil {
+			return nil
+		}
+		out := *a
+		out.Arguments = make(map[string]string, len(a.Arguments)+1)
+		maps.Copy(out.Arguments, a.Arguments)
+		delete(out.Arguments, "environment")
+		if !bound {
+			out.Arguments["environment"] = p.Environment
+		}
+		if suggest {
+			actions = append(actions, &out)
+		}
+		return &out
+	}
+	p.Items = slices.Clone(p.Items)
+	p.Reports = slices.Clone(p.Reports)
+	for i := range p.Reports {
+		r := &p.Reports[i]
+		r.NextAction = bind(r.NextAction, true)
+		if r.ObservationCoverage != nil {
+			c := *r.ObservationCoverage
+			c.NextAction = bind(c.NextAction, true)
+			r.ObservationCoverage = &c
+			if c.Reference == nil {
+				continue
+			}
+			ref := *c.Reference
+			ref.Checks = slices.Clone(ref.Checks)
+			for j := range ref.Checks {
+				ref.Checks[j].NextAction = bind(ref.Checks[j].NextAction, true)
+			}
+			c.Reference = &ref
+		}
+	}
+	for i := range p.Items {
+		p.Items[i].NextAction = bind(p.Items[i].NextAction, i == 0)
+	}
+	return p, actions
 }
-func (p Page) operationDocument(ctx context.Context, module string, includeEnv bool) map[string]any {
+
+func (p Page) document(ctx context.Context, module string, bound bool) map[string]any {
+	p, suggestions := p.bindActions(bound)
+	actions := p.nextActions(!bound)
+	for _, a := range suggestions {
+		actions = append(actions, object{"operation": a.Operation, "arguments": a.Arguments, "purpose": a.Purpose})
+	}
 	id := module + ".patrol"
 	issues := []map[string]string{}
 	evidence := []string{}
@@ -380,5 +447,5 @@ func (p Page) operationDocument(ctx context.Context, module string, includeEnv b
 			}
 		}
 	}
-	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": p.nextActions(includeEnv)})
+	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": actions})
 }

@@ -10,21 +10,23 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+
+	"github.com/gatework/netops/v2/term"
 )
 
 // ProjectURL is shared by human help and machine-readable help.
 const ProjectURL = "https://github.com/gatework"
 
 const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name) (not (executable .))}}
-  {{.CommandPath}} [命令]{{else}}{{if .Runnable}}
-  {{useLine .UseLine}}{{end}}{{if .HasAvailableSubCommands}}
-  {{.CommandPath}} <子命令>{{end}}{{end}}{{if gt (len .Aliases) 0}}
+  {{helpPath .}} [命令]{{else}}{{if .Runnable}}
+  {{useLine .}}{{end}}{{if .HasAvailableSubCommands}}
+  {{helpPath .}} <子命令>{{end}}{{end}}{{if gt (len .Aliases) 0}}
 
 别名：
   {{.NameAndAliases}}{{end}}{{if .HasExample}}
 
 示例：
-{{.Example}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
+{{helpExample .}}{{end}}{{if .HasAvailableSubCommands}}{{$cmds := .Commands}}{{if eq (len .Groups) 0}}
 
 子命令：{{range $cmds}}{{if (or .IsAvailableCommand (eq .Name "help"))}}
   {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{else}}{{range $group := .Groups}}
@@ -36,14 +38,14 @@ const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name
   {{rpad .Name .NamePadding }} {{.Short}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .HasAvailableLocalFlags}}
 
 操作选项：
-{{cleanFlags .LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableInheritedFlags}}
+{{cleanFlags .LocalFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{$inherited := inheritedFlags .}}{{if $inherited.HasAvailableFlags}}
 
 全局参数：
-{{cleanFlags .InheritedFlags.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableSubCommands}}
+{{cleanFlags $inherited.FlagUsages | trimTrailingWhitespaces}}{{end}}{{if .HasAvailableSubCommands}}
 
-运行 "{{.CommandPath}} <子命令> --help" 查看子命令用法。{{end}}
+运行 "{{helpPath .}} <子命令> --help" 查看子命令用法。{{end}}
 
-命令目录  {{.Root.DisplayName}} commands --json
+命令目录  {{helpPath .Root}} commands --json
 项目主页  ` + ProjectURL + `
 `
 
@@ -77,8 +79,12 @@ func cleanFlags(s string) string {
 }
 
 var usage = template.Must(template.New("usage").Funcs(template.FuncMap{
-	"executable": executable,
-	"cleanFlags": cleanFlags, "useLine": func(s string) string { return strings.ReplaceAll(s, "[flags]", "[参数]") },
+	"executable":              executable,
+	"inheritedFlags":          visibleInheritedFlags,
+	"helpPath":                helpPath,
+	"helpExample":             helpExample,
+	"cleanFlags":              cleanFlags,
+	"useLine":                 func(c *cobra.Command) string { return strings.ReplaceAll(helpUseLine(c), "[flags]", "[参数]") },
 	"trimTrailingWhitespaces": func(s string) string { return strings.TrimRight(s, " \t\r\n") },
 	"rpad":                    func(s string, width int) string { return fmt.Sprintf("%-*s", width, s) },
 }).Parse(usageTemplate))
@@ -131,7 +137,7 @@ func HelpResult(cmd *cobra.Command) map[string]any {
 		Usage string `json:"usage"`
 	}
 	options := []option{}
-	for _, set := range []*pflag.FlagSet{cmd.LocalFlags(), cmd.InheritedFlags()} {
+	for _, set := range []*pflag.FlagSet{cmd.LocalFlags(), visibleInheritedFlags(cmd)} {
 		set.VisitAll(func(f *pflag.Flag) {
 			if !f.Hidden && f.Deprecated == "" {
 				options = append(options, option{f.Name, f.Value.Type(), f.Usage})
@@ -140,8 +146,8 @@ func HelpResult(cmd *cobra.Command) map[string]any {
 	}
 	return map[string]any{
 		"project_url": ProjectURL, "sections": helpSections(cmd),
-		"command": cmd.CommandPath(), "usage": cmd.UseLine(), "description": helpDescription(cmd),
-		"commands": children, "flags": options, "example": cmd.Example,
+		"command": cmd.CommandPath(), "usage": helpUseLine(cmd), "description": helpDescription(cmd),
+		"commands": children, "flags": options, "example": helpExample(cmd),
 	}
 }
 
@@ -160,25 +166,59 @@ func PrintHelp(out io.Writer, cmd *cobra.Command) error {
 			return err
 		}
 	}
-	// A linked launcher changes the shell invocation only. Machine help and
-	// settings continue to use the native domain path.
-	root := cmd.Root()
-	if launcher := root.Annotations["gatework.dev/launcher"]; launcher != "" {
-		key := cobra.CommandDisplayNameAnnotation
-		old, set := root.Annotations[key]
-		example := cmd.Example
-		defer func() {
-			cmd.Example = example
-			if set {
-				root.Annotations[key] = old
-			} else {
-				delete(root.Annotations, key)
-			}
-		}()
-		root.Annotations[key] = launcher + " " + root.Name()
-		cmd.Example = strings.ReplaceAll(example, "  "+root.Name()+" ", "  "+root.DisplayName()+" ")
-	}
 	return usage.Execute(out, cmd)
+}
+
+const helpProgram = "gatework.dev/help-program"
+
+// SetHelpProgram sets the executable and optional suite prefix for copyable
+// help text. Native command paths, result schemas and settings stay unchanged.
+func SetHelpProgram(root *cobra.Command, argv ...string) {
+	if root.Annotations == nil {
+		root.Annotations = make(map[string]string)
+	}
+	root.Annotations[helpProgram] = term.ShellCommand(argv)
+}
+
+func helpLine(cmd *cobra.Command, line string) string {
+	root := cmd.Root()
+	program := root.Annotations[helpProgram]
+	if program == "" {
+		launcher := root.Annotations["gatework.dev/launcher"]
+		if launcher == "" {
+			return line
+		}
+		program = launcher + " " + root.Name()
+	}
+	return program + strings.TrimPrefix(line, root.DisplayName())
+}
+
+func helpPath(cmd *cobra.Command) string {
+	return helpLine(cmd, cmd.CommandPath())
+}
+
+func helpUseLine(cmd *cobra.Command) string {
+	return helpLine(cmd, cmd.UseLine())
+}
+
+func helpExample(cmd *cobra.Command) string {
+	// A suite may also mount the domain's metadata below its own root.
+	domain := cmd
+	for domain.HasParent() && domain.Annotations[helpProgram] == "" {
+		domain = domain.Parent()
+	}
+	path := helpPath(domain)
+	if path == domain.Name() {
+		return cmd.Example
+	}
+	lines := strings.Split(cmd.Example, "\n")
+	for i, line := range lines {
+		body := strings.TrimLeft(line, " \t")
+		if body == domain.Name() || strings.HasPrefix(body, domain.Name()+" ") {
+			lines[i] = line[:len(line)-len(body)] + path + strings.TrimPrefix(body, domain.Name())
+		}
+	}
+	return strings.Join(lines, "\n")
 }
 
 func helpDescription(cmd *cobra.Command) string {
