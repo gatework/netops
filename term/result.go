@@ -67,6 +67,7 @@ type CommandOutput struct {
 	schema      string
 	issue       Issue
 	initCommand string
+	failureRead string
 	wrote       bool
 }
 
@@ -156,6 +157,7 @@ func (o *CommandOutput) Abort() {
 	o.pending = nil
 	o.reported = ""
 	o.issue = Issue{Code: "internal_error"}
+	o.failureRead = ""
 }
 
 // Finish writes the operation outcome. An output failure also fails the command.

@@ -21,7 +21,7 @@ func checkHistoryReferences(ctx context.Context, q querier) error {
 	}
 	unknown := `WITH managed(name) AS (VALUES
 	 ('collections'),('members'),('coverage'),('observations'),('private_outputs'),
-	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),
+	 ('bodies'),('private_members'),('collection_hash'),('locations'),('scoped_locations'),('location_vlans'),
 	 ('findings'),('private_config_cutoff_v2'),('private_config_pending_v3'),('private_config_samples_v2'),('private_config_samples_v1'),('private_config_samples_v3'),('private_outcomes'),('private_evaluations'),('private_evaluation_evidence'),('private_evaluation_headers'),('private_handoffs')` + extensions + `)
 	 SELECT EXISTS(SELECT 1 FROM sqlite_schema s JOIN pragma_foreign_key_list(s.name) fk
 	 WHERE s.type='table' AND lower(fk."table") IN managed
@@ -93,6 +93,8 @@ func hashReplayEvidence(ctx context.Context, q historyReader, h *evidence.Hasher
  FROM private_handoffs WHERE collection_id` + selected + ` ORDER BY collection_id,device_key`},
 		{"location", "", `SELECT json_array(collection_id,device_key,observation_id,subject,kind,location,observed_at)
  FROM locations WHERE collection_id` + selected + ` ORDER BY 1`},
+		{"location_vlan", "location_vlans", `SELECT json_array(collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni,vlan)
+ FROM scoped_locations JOIN location_vlans USING(location_id) WHERE collection_id` + selected + ` ORDER BY 1`},
 		{"scoped_location", "scoped_locations", `SELECT json_array(collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni)
  FROM scoped_locations WHERE collection_id` + selected + ` ORDER BY 1`},
 	}

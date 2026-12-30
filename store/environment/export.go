@@ -213,14 +213,9 @@ func publicCopy(ctx context.Context, src *sql.DB, tmp string) (err error) {
 		for _, table := range []string{"devices", "collections", "members", "coverage", "observations", "locations", "findings", "plans", "attempts"} {
 			projection := "SELECT * FROM v1_" + table
 			if table == "locations" {
-				var scoped bool
-				if e := from.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v2_locations')`).Scan(&scoped); e != nil {
-					return fmt.Errorf("environment: inspect location scope: %w", e)
-				}
-				if scoped {
-					// Row IDs are private to the database. Only publish the explicit view columns.
-					table = "scoped_locations"
-					projection = "SELECT NULL,collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni FROM v2_locations"
+				table, projection, err = locationProjection(ctx, from)
+				if err != nil {
+					return err
 				}
 			}
 			if e := copyRows(ctx, from, to, projection, table); e != nil {
@@ -234,6 +229,23 @@ func publicCopy(ctx context.Context, src *sql.DB, tmp string) (err error) {
 	})
 }
 
+// Private row IDs must never cross the public export boundary.
+func locationProjection(ctx context.Context, from *sql.Tx) (string, string, error) {
+	var scoped, tagged bool
+	if err := from.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v2_locations'),
+ EXISTS(SELECT 1 FROM sqlite_schema WHERE type='view' AND name='v3_locations')`).Scan(&scoped, &tagged); err != nil {
+		return "", "", fmt.Errorf("environment: inspect location scope: %w", err)
+	}
+	if !scoped {
+		return "locations", "SELECT * FROM v1_locations", nil
+	}
+	const columns = "SELECT NULL,collection_id,device_key,observation_id,subject,kind,location,observed_at,region,vrf,vni"
+	if tagged {
+		return "scoped_locations", columns + ",vlan FROM v3_locations", nil
+	}
+	return "scoped_locations", columns + " FROM v2_locations", nil
+}
+
 func copyRows(ctx context.Context, from, to *sql.Tx, query, table string) (err error) {
 	// table is selected by publicCopy's fixed projection list.
 	rows, err := from.QueryContext(ctx, query)
@@ -245,7 +257,11 @@ func copyRows(ctx context.Context, from, to *sql.Tx, query, table string) (err e
 	if err != nil {
 		return fmt.Errorf("environment: columns: %w", err)
 	}
-	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(columns)), ",")
+	width := len(columns)
+	if table == "scoped_locations" && columns[width-1] == "vlan" {
+		width--
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", width), ",")
 	stmt, err := to.PrepareContext(ctx, "INSERT INTO "+table+" VALUES("+placeholders+")") //nolint:gosec // table is a fixed core name or a validated projection identifier
 	if err != nil {
 		return fmt.Errorf("environment: prepare copy: %w", err)
@@ -259,8 +275,14 @@ func copyRows(ctx context.Context, from, to *sql.Tx, query, table string) (err e
 		if err = rows.Scan(ptrs...); err != nil {
 			return fmt.Errorf("environment: view row: %w", err)
 		}
-		if _, err = stmt.ExecContext(ctx, vals...); err != nil {
-			return fmt.Errorf("environment: copy row: %w", err)
+		res, e := stmt.ExecContext(ctx, vals[:width]...)
+		if e != nil {
+			return fmt.Errorf("environment: copy row: %w", e)
+		}
+		if width < len(vals) && vals[width] != nil {
+			if e := saveVLAN(ctx, to, res, vals[width]); e != nil {
+				return e
+			}
 		}
 	}
 	return errors.Join(rows.Err())

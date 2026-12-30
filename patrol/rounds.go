@@ -148,21 +148,34 @@ type scheduleKey struct{}
 func WithFullSchedule(ctx context.Context, module string) context.Context {
 	return context.WithValue(ctx, scheduleKey{}, module)
 }
-func scheduled(ctx context.Context, q Query) (Query, []string) {
+
+type scheduleChoice struct {
+	query Query
+	gaps  []string
+}
+
+type schedulePlan struct {
+	choices []scheduleChoice
+	missing []ReviewSource
+	allGaps []string
+}
+
+// A missing or skipped round only qualifies its own cadence in review. Legacy
+// patrol retains its original single-pair selection and aggregate gap list.
+func scheduledPairs(ctx context.Context, q Query) schedulePlan {
 	if operator.DeviceAuthorization(ctx) != nil && ctx.Value(scheduleKey{}) != q.Module || q.Module == "bam" || !q.Layout.Managed() {
-		return q, nil
+		return schedulePlan{}
 	}
 	l := q.Layout
 	l.App = "netops"
 	paths := l.Paths(q.Environment)
 	if paths.Dir == "" {
-		return q, nil
+		return schedulePlan{}
 	}
 	if err := bootstrap.CheckManagedPath(paths.Dir, paths.Jobs()); err != nil {
-		return q, []string{"invalid_receipt"}
+		return schedulePlan{allGaps: []string{"invalid_receipt"}}
 	}
-	var gaps []string
-	var chosen Query
+	var plan schedulePlan
 	var scope string
 	var project, local bootstrap.SchedulePeriods
 	if q.Profile != nil {
@@ -175,35 +188,51 @@ func scheduled(ctx context.Context, q Query) (Query, []string) {
 		}
 	}
 	for _, class := range classes(q.Module, local, project) {
-		job := q.Module + "." + class
-		entries, err := rounds(ctx, paths.Jobs(), q.Environment, job)
-		if err != nil {
-			gaps = append(gaps, "invalid_receipt")
-			continue
-		}
-		if len(entries) == 0 {
-			continue
-		}
-		if scope != "" && entries[0].Scope != scope {
-			gaps = append(gaps, "scope_changed")
-			continue
-		}
-		if entries[0].State != "completed" || entries[0].Finished.After(q.Now) {
-			gaps = append(gaps, "last_round_incomplete", "incomplete_"+class)
-		}
-		if chosen.Scheduled {
-			continue
-		}
-		pair, missing := selectPair(ctx, q, entries)
-		gaps = append(gaps, missing...)
-		if pair.Scheduled {
-			chosen = pair
+		pair, missing := scheduleClassPair(ctx, q, paths.Jobs(), scope, class, len(plan.choices) == 0 || q.Review)
+		plan.allGaps = append(plan.allGaps, missing...)
+		if pair.After != "" {
+			plan.choices = append(plan.choices, scheduleChoice{pair, missing})
+		} else if q.Review && len(missing) > 0 {
+			plan.missing = append(plan.missing, ReviewSource{
+				Module: q.Module, Source: "schedule", Selection: q.Module + "." + class, Gaps: missing,
+			})
 		}
 	}
-	if chosen.Scheduled {
-		return chosen, gaps
+	return plan
+}
+
+func scheduleClassPair(ctx context.Context, q Query, dir, scope, class string, selectRounds bool) (Query, []string) {
+	job := q.Module + "." + class
+	entries, err := rounds(ctx, dir, q.Environment, job)
+	if err != nil {
+		return Query{}, []string{"invalid_receipt"}
 	}
-	return q, gaps
+	var gaps []string
+	if q.Review {
+		slot, err := LastSkip(ctx, dir, q.Environment, job, evidence.Digest(scope))
+		if err != nil || slot.At.After(q.Now) {
+			gaps = append(gaps, "invalid_skip_receipt")
+		} else if !slot.At.IsZero() && (len(entries) == 0 || slot.At.After(entries[0].At)) {
+			gaps = append(gaps, "skipped_"+class+"_"+slot.Reason)
+		}
+	}
+	if len(entries) == 0 {
+		return Query{}, gaps
+	}
+	if scope != "" && entries[0].Scope != scope {
+		return Query{}, append(gaps, "scope_changed")
+	}
+	if entries[0].State != "completed" || entries[0].Finished.After(q.Now) {
+		gaps = append(gaps, "last_round_incomplete", "incomplete_"+class)
+	}
+	if !selectRounds {
+		return Query{}, gaps
+	}
+	pair, missing := selectPair(ctx, q, entries)
+	if !pair.Scheduled && q.Review {
+		gaps = append(gaps, "no_pair_"+class)
+	}
+	return pair, append(gaps, missing...)
 }
 
 // ScheduleScope identifies a target set independently of ordering or retiming.
@@ -247,36 +276,10 @@ func LastReceipt(ctx context.Context, dir, env, job string, scope evidence.Diges
 }
 
 func selectPair(ctx context.Context, q Query, entries []Round) (Query, []string) {
-	var pair []Round
-	var gaps []string
-	for _, r := range entries {
-		if r.Scope != entries[0].Scope {
-			gaps = append(gaps, "scope_changed")
-			break
-		}
-		if r.State != "completed" || r.Finished.After(q.Now) {
-			continue
-		}
-		id := r.id(q.Module)
-		if id == "" || r.Coverage == "" || r.Finished.Before(r.At) || len(pair) > 0 && (!r.Finished.Before(pair[0].At) || pair[0].id(q.Module) == id) {
-			continue
-		}
-		if len(pair) > 0 && pair[0].Coverage != r.Coverage {
-			gaps = append(gaps, "scope_changed")
-			break
-		}
-		saved := r.Coverage
-		if r.Confirm(ctx, q.Path) != nil || r.State != "completed" || saved != r.Coverage {
-			gaps = append(gaps, "round_unavailable")
-			break
-		}
-		pair = append(pair, r)
-		if len(pair) == 2 {
-			q.AfterRound, q.BeforeRound = pair[0], pair[1]
-			q.After, q.Before = pair[0].id(q.Module), pair[1].id(q.Module)
-			q.Scheduled = true
-			break
-		}
+	s := verifyRounds(ctx, q, entries, 2)
+	if q.Review && len(s.Rounds) == 1 {
+		s.Query.AfterRound = s.Rounds[0]
+		s.Query.After = s.Rounds[0].id(q.Module)
 	}
-	return q, gaps
+	return s.Query, s.Gaps
 }

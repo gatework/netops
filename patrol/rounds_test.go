@@ -1,6 +1,7 @@
 package patrol
 
 import (
+	"context"
 	"net/netip"
 	"os"
 	"slices"
@@ -16,11 +17,11 @@ import (
 	store "github.com/gatework/netops/v2/store/environment"
 )
 
-func TestRegularEvidenceSelection(t *testing.T) {
-	t.Parallel()
+func roundFixture(t *testing.T, module string) (Query, func(id string, delta int) Round) {
+	t.Helper()
 	ctx := t.Context()
 	layout := bootstrap.Env{App: "netops", Environ: map[string]string{"GATEWORK_HOME": t.TempDir()}}
-	c := store.CollectionRef{Environment: "lab", Module: "fabric"}
+	c := store.CollectionRef{Environment: "lab", Module: module}
 	dir := layout.Paths(c.Environment).Jobs()
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
@@ -33,13 +34,14 @@ func TestRegularEvidenceSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { db.Close() })
 	q := Query{Module: c.Module, Environment: c.Environment, Layout: layout, Path: path, Now: time.Now().UTC()}
 	local := &bootstrap.ModuleSchedule{Enabled: true, All: true}
 	q.Profile = &bootstrap.Environment{Name: "lab"}
-	q.Profile.Collect.Modules = map[string]bootstrap.CollectionDefaults{"fabric": {Schedule: local}}
-	scope := string(ScheduleScope("lab", "fabric", local))
-	save := func(id string, delta int, regular bool) {
+	q.Profile.Collect.Modules = map[string]bootstrap.CollectionDefaults{module: {Schedule: local}}
+	scope := string(ScheduleScope("lab", module, local))
+	return q, func(id string, delta int) Round {
+		t.Helper()
 		at := q.Now.Add(-time.Duration(delta) * time.Minute)
 		d := device.Device{ID: "leaf", Mgmt: netip.MustParseAddr("192.0.2.1"), Platform: "nxos"}
 		o := capture.Output{Command: "show member", RecordedAt: at, Raw: "answer"}
@@ -50,27 +52,40 @@ func TestRegularEvidenceSelection(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r := Round{Environment: "lab", Job: "fabric.runtime", Collection: id, Scope: scope, At: at.Add(-time.Second), Finished: at.Add(time.Second), State: "completed"}
-		if err = db.Save(ctx, store.Collection{ID: id, Module: "fabric", Started: r.At, Finished: r.Finished, Devices: []store.Member{m}}); err != nil {
-			t.Fatal(err)
+		r := Round{Environment: "lab", Job: module + ".runtime", Collection: id, Scope: scope, At: at.Add(-time.Second), Finished: at.Add(time.Second), State: "completed"}
+		if module == "swtele" {
+			r.Ledger = "ledger-" + id
 		}
-		if !regular {
-			return
+		if err = db.Save(ctx, store.Collection{ID: id, Module: module, Started: r.At, Finished: r.Finished, Devices: []store.Member{m}}); err != nil {
+			t.Fatal(err)
 		}
 		if err = r.Confirm(ctx, path); err != nil || r.State != "completed" || r.Members != 1 || len(r.Dimensions) != 1 {
 			t.Fatalf("confirmation %+v %v", r, err)
 		}
-		if err = Record(ctx, dir, r); err != nil {
-			t.Fatal(err)
-		}
+		return r
 	}
-	save("one", 10, true)
-	save("two", 5, true)
-	save("manual", 3, false)
+}
+
+func recordRound(t *testing.T, q Query, r Round) {
+	t.Helper()
+	l := q.Layout
+	l.App = "netops"
+	if err := Record(t.Context(), l.Paths(q.Environment).Jobs(), r); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegularEvidenceSelection(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	q, save := roundFixture(t, "fabric")
+	local := q.Profile.Collect.Modules[q.Module].Schedule
+	scope := string(ScheduleScope("lab", q.Module, local))
+	recordRound(t, q, save("one", 10))
+	recordRound(t, q, save("two", 5))
+	save("manual", 3)
 	for _, job := range []string{"fabric.runtime", "fabric.fast"} {
-		if err = Record(ctx, dir, Round{Environment: "lab", Job: job, At: q.Now.Add(-time.Minute), State: "failed", Scope: scope}); err != nil {
-			t.Fatal(err)
-		}
+		recordRound(t, q, Round{Environment: "lab", Job: job, At: q.Now.Add(-time.Minute), State: "failed", Scope: scope})
 	}
 	pair, gaps := scheduled(ctx, q)
 	if !pair.Scheduled || pair.Before != "one" || pair.After != "two" || !slices.Contains(gaps, "last_round_incomplete") || !slices.Contains(gaps, "incomplete_fast") {
@@ -84,5 +99,104 @@ func TestRegularEvidenceSelection(t *testing.T) {
 	local.Select = []string{"site=other"}
 	if p, g := scheduled(ctx, q); p.Scheduled || !slices.Contains(g, "scope_changed") {
 		t.Fatal("compared old scope", g)
+	}
+}
+
+func regularEvidence(t *testing.T) (Query, func(job, id string, minutesAgo int)) {
+	t.Helper()
+	q, save := roundFixture(t, "fabric")
+	return q, func(job, id string, minutesAgo int) {
+		t.Helper()
+		r := save(id, minutesAgo)
+		if job != "" {
+			r.Job = job
+			recordRound(t, q, r)
+		}
+	}
+}
+
+func TestReadReviewRegularCadences(t *testing.T) {
+	t.Parallel()
+	q, save := regularEvidence(t)
+	save("fabric.runtime", "r1", 10)
+	save("fabric.fast", "f1", 8)
+	save("fabric.runtime", "r2", 5)
+	save("fabric.fast", "f2", 4)
+	save("", "manual", 3)
+
+	read := func(_ context.Context, choice Query) (Report, error) {
+		if !choice.Review || !choice.Scheduled || choice.BeforeRound.Job != choice.AfterRound.Job {
+			t.Fatalf("expected regular review pair, got %+v", choice)
+		}
+		item := Item{Identity: "leaf", Rule: "membership", Layer: "runtime", Dimensions: []string{"member"}}
+		switch {
+		case choice.AfterRound.Job == "fabric.runtime" && choice.Before == "r1" && choice.After == "r2":
+			item.Status = "pass"
+		case choice.AfterRound.Job == "fabric.fast" && choice.Before == "f1" && choice.After == "f2":
+			item.Status = "fail"
+		default:
+			t.Fatalf("unexpected regular pair %+v", choice)
+		}
+		return Report{Before: choice.Before, After: choice.After, ObservedAt: choice.AfterRound.At.Add(time.Second),
+			Checked: 1, Comparable: true, Items: []Item{item}}, nil
+	}
+
+	reports, rows, err := readReview(t.Context(), q, read)
+	if err != nil || len(reports) != 2 || len(rows) != 1 || rows[0].Runtime.Status != "fail" || rows[0].After != "f2" {
+		t.Fatal("latest regular observation", reports, rows, err)
+	}
+
+	reports, rows, err = readReview(t.Context(), q, func(ctx context.Context, choice Query) (Report, error) {
+		r, err := read(ctx, choice)
+		r.Items[0].ObservedAt = q.Now.Add(-5 * time.Minute)
+		return r, err
+	})
+	if err != nil || len(rows) != 1 || rows[0].Runtime.Status != "not_verified" || rows[0].Change != "incomparable" ||
+		!slices.Contains(rows[0].Runtime.Gaps, "conflicting_observations") {
+		t.Fatal("contradictory observations", reports, rows, err)
+	}
+
+	scope := ScheduleScope(q.Environment, q.Module, q.Profile.Collect.Modules[q.Module].Schedule)
+	failed := Round{Environment: q.Environment, Job: "fabric.runtime", At: q.Now.Add(-time.Minute), State: "failed", Scope: string(scope)}
+	if err := Record(t.Context(), q.Layout.Paths(q.Environment).Jobs(), failed); err != nil {
+		t.Fatal(err)
+	}
+	reports, rows, err = readReview(t.Context(), q, read)
+	if err != nil || len(reports) != 2 || len(rows) != 1 || rows[0].Runtime.Status != "fail" || rows[0].After != "f2" {
+		t.Fatal("runtime interruption masked fast failure", reports, rows, err)
+	}
+	gaps := make(map[string][]string)
+	for _, report := range reports {
+		gaps[report.Selection] = report.Gaps
+	}
+	if fast, ok := gaps["fabric.fast"]; !ok || len(fast) != 0 || !slices.Contains(gaps["fabric.runtime"], "last_round_incomplete") ||
+		!slices.Contains(gaps["fabric.runtime"], "incomplete_runtime") {
+		t.Fatal("cadence gaps", gaps)
+	}
+}
+
+func TestReviewMissingBatchDoesNotMaskOtherCadence(t *testing.T) {
+	t.Parallel()
+	q, save := regularEvidence(t)
+	save("fabric.fast", "fast1", 8)
+	save("fabric.fast", "fast2", 4)
+	// Only the runtime receipt remains after a historical rotation.
+	scope := ScheduleScope(q.Environment, q.Module, q.Profile.Collect.Modules[q.Module].Schedule)
+	r := Round{Environment: q.Environment, Job: "fabric.runtime", At: q.Now.Add(-time.Hour), Finished: q.Now.Add(-59 * time.Minute),
+		State: "completed", Collection: "removed", Coverage: "missing", Scope: string(scope)}
+	if err := Record(t.Context(), q.Layout.Paths(q.Environment).Jobs(), r); err != nil {
+		t.Fatal(err)
+	}
+	reports, rows, err := readReview(t.Context(), q, func(_ context.Context, choice Query) (Report, error) {
+		return Report{Before: choice.Before, After: choice.After, ObservedAt: choice.AfterRound.At, Checked: 1, Comparable: true,
+			Items: []Item{{Identity: "leaf", Rule: "membership", Layer: "runtime", Status: "fail"}}}, nil
+	})
+	if err != nil || len(rows) != 1 || !rows[0].active() || len(reports) != 2 {
+		t.Fatal("missing runtime batch masked fast failure", reports, rows, err)
+	}
+	for _, report := range reports {
+		if slices.Contains(report.Gaps, "round_unavailable") != (report.Selection == "fabric.runtime") {
+			t.Fatal("wrong source of missing evidence", report)
+		}
 	}
 }

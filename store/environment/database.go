@@ -27,6 +27,9 @@ var schema string
 //go:embed location_schema.sql
 var locationSchema string
 
+//go:embed location_vlan.sql
+var locationVLANSchema string
+
 var validName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`)
 
 // Path resolves the environment database without touching the filesystem.
@@ -185,6 +188,9 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
 		if _, err = tx.ExecContext(ctx, locationSchema); err != nil {
 			return fmt.Errorf("environment: install location scope: %w", err)
 		}
+	}
+	if _, err = tx.ExecContext(ctx, locationVLANSchema); err != nil {
+		return fmt.Errorf("environment: install location VLAN: %w", err)
 	}
 	// Install this additive index on first write to existing private stores.
 	// Read-only archives continue to work without an upgrade.

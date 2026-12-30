@@ -54,6 +54,7 @@ type Location struct {
 	Region string `json:",omitempty"`
 	VRF    string `json:",omitempty"`
 	VNI    uint32 `json:",omitempty"`
+	VLAN   int    `json:",omitempty"`
 }
 
 // Finding records an assessment with its applicability or coverage status.
@@ -337,14 +338,20 @@ func saveOutput(ctx context.Context, tx *sql.Tx, run, key string, pos int, o cap
 
 func saveFacts(ctx context.Context, tx *sql.Tx, c Collection) error {
 	for _, r := range c.Locations {
-		if r.Region == "" && r.VRF == "" && r.VNI == 0 {
+		if r.Region == "" && r.VRF == "" && r.VNI == 0 && r.VLAN == 0 {
 			if err := exec(ctx, tx, "INSERT INTO locations VALUES(?,?,nullif(?,''),?,?,?,?)", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt)); err != nil {
 				return err
 			}
 			continue
 		}
-		if err := exec(ctx, tx, "INSERT INTO scoped_locations VALUES(NULL,?,?,nullif(?,''),?,?,?,?,nullif(?,''),nullif(?,''),nullif(?,0))", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt), r.Region, r.VRF, r.VNI); err != nil {
-			return err
+		res, err := tx.ExecContext(ctx, "INSERT INTO scoped_locations VALUES(NULL,?,?,nullif(?,''),?,?,?,?,nullif(?,''),nullif(?,''),nullif(?,0))", c.ID, r.DeviceKey, r.ObservationID, r.Subject, r.Kind, r.Location, utc(r.ObservedAt), r.Region, r.VRF, r.VNI)
+		if err != nil {
+			return fmt.Errorf("environment: save scoped location: %w", err)
+		}
+		if r.VLAN != 0 {
+			if err := saveVLAN(ctx, tx, res, r.VLAN); err != nil {
+				return err
+			}
 		}
 	}
 	for _, r := range c.Findings {
@@ -353,6 +360,14 @@ func saveFacts(ctx context.Context, tx *sql.Tx, c Collection) error {
 		}
 	}
 	return nil
+}
+
+func saveVLAN(ctx context.Context, tx *sql.Tx, res sql.Result, vlan any) error {
+	id, err := res.LastInsertId()
+	if err != nil {
+		return fmt.Errorf("environment: scoped location id: %w", err)
+	}
+	return exec(ctx, tx, "INSERT INTO location_vlans VALUES(?,?)", id, vlan)
 }
 
 // SaveChange retains an immutable plan identity and each execution's latest observed state.

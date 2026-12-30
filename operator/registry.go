@@ -141,7 +141,7 @@ func (r *Registry) Call(ctx context.Context, id string, args map[string]any, gra
 		return nil, ErrNotFound
 	}
 	allowed, err := grants.Permits(op.Effect)
-	if err != nil || !allowed {
+	if err != nil || !allowed || op.requiresSensitiveRead && !grants["sensitive_read"] {
 		return nil, ErrDenied
 	}
 	if args == nil {

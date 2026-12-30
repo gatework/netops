@@ -84,17 +84,49 @@ func (o Options) valid(module string) bool {
 }
 
 func run(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, assistant bool) (Page, error) {
-	if !opts.valid(module) {
-		return Page{}, operator.ErrArguments
-	}
-	layout, name, profile, path, err := resolve(ctx, module, layout, opts)
+	var page Page
+	var all []Item
+	err := walk(ctx, module, sources, layout, opts, assistant, func(child context.Context, q Query, read Source) error {
+		page.AsOf, page.Environment, page.Scope = q.Now, q.Environment, "authorized"
+		report, err := inspect(child, read, q)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			if module != "netops" || opts.Module != "" {
+				return err
+			}
+			if errors.Is(err, operator.ErrDenied) {
+				return nil
+			}
+			report = Report{Module: q.Module, Source: "unavailable", Gaps: []string{"source_unavailable"}}
+		}
+		all = include(&page, report, opts, all)
+		return nil
+	})
 	if err != nil {
 		return Page{}, err
 	}
+	if len(page.Reports) == 0 {
+		return Page{}, operator.ErrDenied
+	}
+	page.Items = []Item{}
+	return page.paginate(ctx, opts, all)
+}
+
+// walk authorizes each provider before any receipts, coverage or identities are read.
+func walk(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, assistant bool, visit func(context.Context, Query, Source) error) error {
+	if !opts.valid(module) {
+		return operator.ErrArguments
+	}
+	layout, name, profile, path, err := resolve(ctx, module, layout, opts)
+	if err != nil {
+		return err
+	}
 	now := time.Now().UTC()
-	page := Page{AsOf: now, Environment: name, Scope: "authorized", Items: []Item{}}
+	var permitted bool
 	access, _ := ctx.Value(accessKey{}).(Access)
-	var all []Item
+
 	for _, p := range sources {
 		if opts.Module != "" && opts.Module != p.Module {
 			continue
@@ -102,7 +134,7 @@ func run(ctx context.Context, module string, sources []Provider, layout bootstra
 		child := ctx
 		if module == "netops" && assistant {
 			if access == nil {
-				return Page{}, operator.ErrDenied
+				return operator.ErrDenied
 			}
 			var ok bool
 			child, ok = access(ctx, p.Module)
@@ -113,25 +145,15 @@ func run(ctx context.Context, module string, sources []Provider, layout bootstra
 		env := layout
 		env.App = p.Module
 		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Assistant: assistant}
-		report, err := inspect(child, p.Read, q)
-		if ctx.Err() != nil {
-			return Page{}, ctx.Err()
+		permitted = true
+		if err := visit(child, q, p.Read); err != nil {
+			return err
 		}
-		if err != nil {
-			if module != "netops" || opts.Module != "" {
-				return Page{}, err
-			}
-			if errors.Is(err, operator.ErrDenied) {
-				continue
-			}
-			report = Report{Module: p.Module, Source: "unavailable", Gaps: []string{"source_unavailable"}}
-		}
-		all = include(&page, report, opts, all)
 	}
-	if len(page.Reports) == 0 {
-		return Page{}, operator.ErrDenied
+	if !permitted {
+		return operator.ErrDenied
 	}
-	return page.paginate(ctx, opts, all)
+	return nil
 }
 
 func resolve(ctx context.Context, module string, layout bootstrap.Env, opts Options) (bootstrap.Env, string, *bootstrap.Environment, string, error) {
@@ -201,7 +223,7 @@ func assessSeverity(name string) bool { _, err := assess.ParseSeverity(name); re
 
 func inspect(ctx context.Context, read Source, q Query) (Report, error) {
 	var gaps []string
-	if q.After == "" {
+	if q.After == "" && !q.Review {
 		q, gaps = scheduled(ctx, q)
 	}
 	r, err := read(ctx, q)

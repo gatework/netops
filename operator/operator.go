@@ -29,6 +29,7 @@ type Operation struct {
 	managed                         *managedChange
 	managedPermission, managedScope string
 	addressSelection                bool
+	requiresSensitiveRead           bool
 	Usage                           string                                                        `json:"usage,omitempty"`
 	ID                              string                                                        `json:"id"`
 	Description                     string                                                        `json:"description"`

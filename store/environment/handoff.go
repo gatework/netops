@@ -58,29 +58,39 @@ func saveProjection(ctx context.Context, tx *sql.Tx, c Collection, key string, r
 func HandoffKeys(ctx context.Context, path string, ref CollectionRef) ([]string, error) {
 	var keys []string
 	err := Read(ctx, path, func(db *sql.DB) error {
-		rows, err := db.QueryContext(ctx, `SELECT device_key FROM members JOIN collections USING(collection_id)
-            CROSS JOIN metadata WHERE environment=? AND private=1 AND module=? AND collection_id=? ORDER BY device_key`, ref.Environment, ref.Module, ref.ID)
-		if err != nil {
-			return fmt.Errorf("environment: handoff members: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var key string
-			if err := rows.Scan(&key); err != nil {
-				return fmt.Errorf("environment: handoff identity: %w", err)
-			}
-			keys = append(keys, key)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("environment: enumerate handoff: %w", err)
-		}
-		if len(keys) == 0 {
-			return ErrReplayUnavailable
-		}
-		return nil
+		var err error
+		keys, err = HandoffKeysInView(ctx, db, ref)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return keys, nil
+}
+
+// HandoffKeysInView lists the same immutable identities in an existing Read
+// callback, so subsequent member reads share one verified database generation.
+// As with HandoffKeys the caller must intersect with the authorized selection.
+func HandoffKeysInView(ctx context.Context, db *sql.DB, ref CollectionRef) ([]string, error) {
+	var keys []string
+	rows, err := db.QueryContext(ctx, `SELECT device_key FROM members JOIN collections USING(collection_id)
+            CROSS JOIN metadata WHERE environment=? AND private=1 AND module=? AND collection_id=? ORDER BY device_key`, ref.Environment, ref.Module, ref.ID)
+	if err != nil {
+		return nil, fmt.Errorf("environment: handoff members: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key string
+		if err := rows.Scan(&key); err != nil {
+			return nil, fmt.Errorf("environment: handoff identity: %w", err)
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("environment: enumerate handoff: %w", err)
+	}
+	if len(keys) == 0 {
+		return nil, ErrReplayUnavailable
 	}
 	return keys, nil
 }
@@ -91,18 +101,9 @@ func HandoffKeys(ctx context.Context, path string, ref CollectionRef) ([]string,
 func LoadHandoff(ctx context.Context, path string, ref CollectionRef, key string) (Member, error) {
 	var m Member
 	err := Read(ctx, path, func(db *sql.DB) error {
-		var receipt, payload []byte
-		var digest string
-		err := db.QueryRowContext(ctx, `SELECT p.receipt_json,h.payload,h.digest FROM collections
-             JOIN private_members p USING(collection_id)
-             JOIN private_handoffs h USING(collection_id,device_key) CROSS JOIN metadata
-             WHERE environment=? AND private=1 AND module=? AND collection_id=? AND device_key=?`,
-			ref.Environment, ref.Module, ref.ID, key).Scan(&receipt, &payload, &digest)
+		payload, err := ReadProjectionInView(ctx, db, ref, key)
 		if err != nil {
-			return fmt.Errorf("environment: projection: %w", err)
-		}
-		if string(projectionDigest(ref, key, receipt, payload)) != digest {
-			return integrityError("projection_integrity_mismatch")
+			return err
 		}
 		v, err := loadVerifiedMember(ctx, db, ref.ID, key)
 		if err != nil {
@@ -116,4 +117,33 @@ func LoadHandoff(ctx context.Context, path string, ref CollectionRef, key string
 		return Member{}, err
 	}
 	return m, nil
+}
+
+// ReadProjectionInView verifies a private projection against its historical
+// receipt in a Read callback. It does not verify command bodies. Pair it with
+// PinnedMemberInView for command-derived facts. Missing projections, including
+// those in legacy stores, return an error matching sql.ErrNoRows.
+func ReadProjectionInView(ctx context.Context, db *sql.DB, ref CollectionRef, key string) ([]byte, error) {
+	present, err := tablePresent(ctx, db, "private_handoffs")
+	if err != nil {
+		return nil, err
+	}
+	if !present {
+		return nil, sql.ErrNoRows
+	}
+	var receipt, payload []byte
+	var digest string
+	err = db.QueryRowContext(ctx, `SELECT p.receipt_json,h.payload,h.digest FROM collections
+             JOIN private_members p USING(collection_id)
+             JOIN private_handoffs h USING(collection_id,device_key) CROSS JOIN metadata
+             WHERE environment=? AND private=1 AND module=? AND collection_id=? AND device_key=?`,
+		ref.Environment, ref.Module, ref.ID, key).Scan(&receipt, &payload, &digest)
+	if err != nil {
+		return nil, fmt.Errorf("environment: projection: %w", err)
+	}
+	if string(projectionDigest(ref, key, receipt, payload)) != digest {
+		return nil, integrityError("projection_integrity_mismatch")
+	}
+
+	return payload, nil
 }

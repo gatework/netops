@@ -98,3 +98,21 @@ func TestLimitActionOnlyBeforeDelivery(t *testing.T) {
 		}
 	}
 }
+
+func TestReadHintOnlyForOrdinaryFailure(t *testing.T) {
+	t.Parallel()
+	for code, want := range map[string]int{"batch_unavailable": 1, "permission_denied": 0} {
+		var out bytes.Buffer
+		w := term.NewCommandOutput(&out)
+		w.Failure("probe.v1", term.Issue{Code: code})
+		w.SetReadHint("probe list")
+		exit := term.ExitError
+		w.Finish(&exit)
+		var doc struct {
+			Actions []struct{ Command, Effect string } `json:"next_actions"`
+		}
+		if err := json.Unmarshal(out.Bytes(), &doc); err != nil || len(doc.Actions) != want || want == 1 && doc.Actions[0].Effect != "read" {
+			t.Fatalf("%s: %v %s", code, err, &out)
+		}
+	}
+}

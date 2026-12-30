@@ -90,7 +90,7 @@ func TestLocationScopeSurvivesPublicExport(t *testing.T) {
 	m.Projection = nil
 	c := environment.NewCollection("test", time.Now().UTC())
 	c.Devices = []environment.Member{m}
-	c.Locations = []environment.Location{{DeviceKey: m.Receipt.DeviceKey(), ObservationID: environment.ObservationID(c.ID, m.Receipt.DeviceKey(), 0), Subject: "row", Kind: "port", Location: "one", Region: "west", VRF: "blue", VNI: 1001, ObservedAt: c.Started}}
+	c.Locations = []environment.Location{{DeviceKey: m.Receipt.DeviceKey(), ObservationID: environment.ObservationID(c.ID, m.Receipt.DeviceKey(), 0), Subject: "row", Kind: "port", Location: "one", Region: "west", VRF: "blue", VNI: 1001, VLAN: 110, ObservedAt: c.Started}}
 	if err := environment.Publish(ctx, root, "lab", c); err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +103,7 @@ func TestLocationScopeSurvivesPublicExport(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, file := range []string{path, dst} {
+		assertLocationCount(t, file, "SELECT count(*) FROM v3_locations WHERE vlan=110 AND vrf='blue' AND vni=1001", 1)
 		var region, vrf string
 		var vni uint32
 		err := environment.Read(ctx, file, func(db *sql.DB) error {
@@ -135,7 +136,9 @@ func TestUnscopedArchiveRemainsReadable(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := writer.Write(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `DROP VIEW v2_locations;
+		_, err := tx.ExecContext(ctx, `DROP VIEW v3_locations;
+ DROP TABLE location_vlans;
+ DROP VIEW v2_locations;
 			DROP VIEW v1_locations;
 			DROP TABLE scoped_locations;
 			CREATE VIEW v1_locations AS SELECT collection_id,device_key,observation_id,subject,kind,location,observed_at FROM locations;`)
@@ -203,10 +206,10 @@ func TestMixedVersionLocationWriters(t *testing.T) {
 	red := environment.Location{
 		DeviceKey: key, ObservationID: environment.ObservationID(c.ID, key, 0),
 		Subject: "192.0.2.3", Kind: "port", Location: "Eth1/1", ObservedAt: c.Started,
-		Region: "west", VRF: "red", VNI: 1001,
+		Region: "west", VRF: "red", VNI: 1001, VLAN: 10,
 	}
 	blue := red
-	blue.VRF, blue.VNI = "blue", 1002
+	blue.VRF, blue.VNI, blue.VLAN = "blue", 1002, 20
 	unlinked := red
 	unlinked.ObservationID, unlinked.Subject = "", "no-observation"
 	c.Locations = []environment.Location{red, blue, unlinked}
@@ -229,6 +232,8 @@ func TestMixedVersionLocationWriters(t *testing.T) {
 	}
 	for _, file := range []string{path, dst} {
 		assertLocationCount(t, file, "SELECT count(*) FROM v1_locations", 4)
+		assertLocationCount(t, file, "SELECT count(*) FROM v3_locations WHERE (vlan=10 AND vrf='red') OR (vlan=20 AND vrf='blue')", 3)
+		assertLocationCount(t, file, "SELECT count(*) FROM v3_locations WHERE vlan IS NULL AND subject='legacy'", 1)
 		assertLocationCount(t, file, "SELECT count(*) FROM v2_locations WHERE subject='legacy' AND region IS NULL AND vrf IS NULL AND vni IS NULL", 1)
 		assertLocationCount(t, file, "SELECT count(DISTINCT vrf) FROM v2_locations WHERE subject='192.0.2.3' AND region='west'", 2)
 		assertLocationCount(t, file, "SELECT count(*) FROM pragma_table_info('v2_locations') WHERE name='location_id'", 0)
@@ -244,6 +249,7 @@ func TestMixedVersionLocationWriters(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertLocationCount(t, path, "SELECT count(*) FROM scoped_locations", 1)
+	assertLocationCount(t, path, "SELECT count(*) FROM location_vlans", 1)
 	assertLocationCount(t, path, "SELECT count(*) FROM v2_locations", 2)
 	if err := writer.Write(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, "DELETE FROM locations; DELETE FROM coverage; DELETE FROM private_members; DELETE FROM members")
@@ -264,4 +270,49 @@ func assertLocationCount(t *testing.T, file, query string, want int) {
 	if err != nil || got != want {
 		t.Fatalf("%s in %s: got %d, want %d, err=%v", query, file, got, want, err)
 	}
+}
+
+func TestV2LocationArchiveDoesNotAcquireVLANOnRead(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	root := t.TempDir()
+	m := handoffMember(t)
+	m.Projection = nil
+	c := environment.NewCollection("swtele", time.Now().UTC())
+	c.Devices = []environment.Member{m}
+	c.Locations = []environment.Location{{DeviceKey: m.Receipt.DeviceKey(), Subject: "192.0.2.11", Kind: "arp_binding", Location: "02:00:00:00:00:01", VRF: "blue", ObservedAt: c.Started}}
+	if err := environment.Publish(ctx, root, "lab", c); err != nil {
+		t.Fatal(err)
+	}
+	path, err := environment.Path(root, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := environment.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Write(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, "DROP VIEW v3_locations; DROP TABLE location_vlans")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	dst := root + "/snapshot.sqlite"
+	if err := environment.Export(ctx, path, dst, false); err != nil {
+		t.Fatal(err)
+	}
+	assertLocationCount(t, path, "SELECT count(*) FROM sqlite_schema WHERE name='v3_locations'", 0)
+	assertLocationCount(t, dst, "SELECT count(*) FROM v3_locations WHERE vrf='blue' AND vlan IS NULL", 1)
+	db, err = environment.OpenWriter(ctx, path, "lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	assertLocationCount(t, path, "SELECT count(*) FROM v3_locations WHERE vrf='blue' AND vlan IS NULL", 1)
 }
