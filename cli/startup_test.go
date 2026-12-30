@@ -131,3 +131,25 @@ func TestProcessOptionsRecognizesCobraVersion(t *testing.T) {
 		}
 	}
 }
+
+func TestExcludedOptionPrecedesStartup(t *testing.T) {
+	t.Parallel()
+	commands := func() *cobra.Command {
+		root := startupCommands()
+		root.PersistentFlags().Bool("live", false, "")
+		group, _, err := root.Find([]string{"settings"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ExcludeInheritedFlags(group, "live")
+		return root
+	}
+	opts, err := processOptions(commands, []string{"--live", "settings", "doctor"})
+	if !errors.Is(err, ErrUsage) || opts.Command != "settings.doctor" || opts.Acquisition {
+		t.Fatalf("invalid live request selected startup: %+v %v", opts, err)
+	}
+	opts, err = processOptions(commands, []string{"settings", "doctor", "--help", "--live"})
+	if err != nil || opts.Command != "help" {
+		t.Fatalf("rejected a help request: %+v %v", opts, err)
+	}
+}

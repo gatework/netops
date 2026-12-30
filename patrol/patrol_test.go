@@ -62,7 +62,7 @@ func TestAuthorizedScopeAndUnverifiedPair(t *testing.T) {
 		t.Fatal(p, err)
 	}
 	var b strings.Builder
-	if err := p.render(&b, Options{}); err != nil || strings.Contains(b.String(), "fabric") || !strings.Contains(b.String(), "证据缺口 1 个模块") {
+	if err := p.render(&b, Options{}, launcher{"netops", []string{"netops"}}); err != nil || strings.Contains(b.String(), "fabric") || !strings.Contains(b.String(), "证据缺口 1 个模块") {
 		t.Fatal(b.String(), err)
 	}
 }
@@ -143,7 +143,7 @@ func TestFollowUpPinsScheduledBatchesAndHonorsBinding(t *testing.T) {
 		Items:       []Item{{Module: "baseline", DeviceKey: "device", Rule: "clock.timezone", PatrolRef: "pinned", Next: "baseline.findings"}},
 	}
 	var text strings.Builder
-	p.renderFollowUp(&text, Options{})
+	p.renderNextAction(&text, Options{Environment: p.Environment}, launcher{"netops", []string{"netops"}})
 	for _, part := range []string{"--before", "earlier", "--after", "later"} {
 		if !strings.Contains(text.String(), part) {
 			t.Error(text.String())
@@ -178,7 +178,7 @@ func TestFollowUpIncludesNonFirstPinnedObject(t *testing.T) {
 	}
 	for _, detail := range []bool{false, true} {
 		var b strings.Builder
-		if err := p.render(&b, Options{Detail: detail}); err != nil {
+		if err := p.render(&b, Options{Detail: detail}, launcher{"netops", []string{"netops"}}); err != nil {
 			t.Fatal(err)
 		}
 		text := b.String()

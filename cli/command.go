@@ -88,6 +88,9 @@ func configureCommand(cmd *cobra.Command, run *Invocation) {
 }
 
 func validateFlags(cmd *cobra.Command) error {
+	if err := validateInheritedFlags(cmd); err != nil {
+		return err
+	}
 	if err := cmd.ValidateFlagGroups(); err != nil {
 		return fmt.Errorf("%w: %w", ErrUsage, err)
 	}

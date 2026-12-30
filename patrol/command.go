@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"slices"
 	"strings"
 
@@ -52,16 +53,26 @@ func Command(module string, read Source, env ...bootstrap.Env) *cobra.Command {
 	if len(env) > 0 {
 		layout = env[0]
 	}
-	return command(module, []Provider{{module, read}}, layout)
+	return ModuleCommand(module, read, layout, module)
+}
+
+// ModuleCommand preserves the actual executable and optional suite subcommand
+// as separate shell words in replay suggestions.
+func ModuleCommand(module string, read Source, layout bootstrap.Env, prefix ...string) *cobra.Command {
+	return command(module, []Provider{{module, read}}, layout, prefix...)
 }
 
 // Overview is the interactive aggregate route.
-func Overview(sources []Provider) *cobra.Command { return command("netops", sources, bootstrap.Env{}) }
+func Overview(sources []Provider) *cobra.Command {
+	return command("netops", sources, bootstrap.Env{}, os.Args[0])
+}
 
-func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Command {
+var wirelessTopics = []string{"ap", "redundancy"}
+
+func command(module string, sources []Provider, layout bootstrap.Env, prefix ...string) *cobra.Command {
 	var o Options
 	c := &cobra.Command{Use: "patrol", Short: description(module), Args: cobra.NoArgs,
-		Long:    description(module) + "。优先看证据中断，再看确认异常与变化。只读本地记录，不连接设备、不核销。\n自动比较同范围常规巡检，缺少两轮依据时显示最近观测及缺口。固定复查须同时给出 --before 和 --after。",
+		Long:    description(module) + "。先看数据范围和时间，再看规则命中、待核实项和变化。只读本地记录，不连接设备、不核销。\n自动比较同范围常规巡检，缺少两轮依据时显示最近观测及缺口。固定复查须同时给出 --before 和 --after。",
 		Example: "  " + module + " patrol\n  " + module + " patrol --changes --json\n  " + module + " patrol --failures-only --detail"}
 	f := c.Flags()
 	if module == "netops" {
@@ -72,6 +83,7 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 		}
 		_ = c.RegisterFlagCompletionFunc("module", cobra.FixedCompletions(choices, cobra.ShellCompDirectiveNoFileComp))
 	}
+	addWirelessFlags(c, module, &o)
 	if module == "fabric" || module == "netops" {
 		f.StringVar(&o.Region, "fabric", "", "限定 Fabric 区域，总览需同时指定 --module fabric")
 	}
@@ -84,16 +96,17 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 	cli.SetChoices(f.Lookup("change"), changeTypes...)
 	c.MarkFlagsMutuallyExclusive("changes", "change")
 	addExamples(c, module)
-	f.BoolVar(&o.FailuresOnly, "failures-only", false, "仅显示确认异常")
-	addPageFlags(c, &o)
+	f.BoolVar(&o.FailuresOnly, "failures-only", false, "只列命中异常规则的对象，含影响待核实项")
+	f.BoolVar(&o.Detail, "detail", false, "附上来源和证据引用，默认每页 50 项")
+	addPageFlags(c, module, &o)
 	c.MarkFlagsMutuallyExclusive("issues", "failures-only")
 	c.MarkFlagsRequiredTogether("before", "after")
 	cli.SetCommandScope(c, "offline_read", "environment")
 	cli.SetResultSchema(c, module+".patrol.v1")
 	c.RunE = func(cmd *cobra.Command, _ []string) error {
-		o.Environment, _ = cmd.Flags().GetString("environment")
-		if o.Detail && !f.Changed("limit") {
-			o.Limit = 50
+		jsonOutput := resolveOutput(cmd, module, &o)
+		if !o.validFocus(module) {
+			return fmt.Errorf("%w: --focus 可选 ap 或 redundancy，总览需同时指定 --module wireless", cli.ErrUsage)
 		}
 		if o.Limit < 1 || o.Limit > 100 || !o.valid(module) || o.Module != "" && !slices.ContainsFunc(sources, func(p Provider) bool { return p.Module == o.Module }) {
 			return fmt.Errorf("%w: 请核对模块、范围、批次和分页参数", cli.ErrUsage)
@@ -105,12 +118,10 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 		if err != nil {
 			return err
 		}
-		machine, _ := cmd.Flags().GetBool("json")
-		format, _ := cmd.Flags().GetString("format")
-		if machine || format == "json" {
-			err = term.WriteOutcome(cmd.OutOrStdout(), p.document(cmd.Context(), module))
+		if jsonOutput {
+			err = term.WriteOutcome(cmd.OutOrStdout(), p.document(cmd.Context(), module, false))
 		} else {
-			err = p.render(cmd.OutOrStdout(), o)
+			err = p.render(cmd.OutOrStdout(), o, launcher{module, prefix})
 		}
 		if err != nil {
 			return err
@@ -123,13 +134,52 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 	return c
 }
 
-func addPageFlags(c *cobra.Command, o *Options) {
+func addPageFlags(c *cobra.Command, module string, o *Options) {
 	f := c.Flags()
-	f.BoolVar(&o.Detail, "detail", false, "附上来源和证据引用，默认每页 50 项")
 	f.BoolVar(&o.Detail, "details", false, "同 --detail")
 	_ = f.MarkHidden("details")
-	f.IntVar(&o.Limit, "limit", 10, "每页 1 到 100 项")
+	limitHint := "每页 1 到 100 项，默认 10 项"
+	if module == "wireless" || module == "netops" {
+		limitHint += "，无线简版默认 3 项"
+	}
+	f.IntVar(&o.Limit, "limit", 0, limitHint)
 	f.StringVar(&o.Cursor, "cursor", "", "同范围上一页的续读标识")
+}
+
+func addWirelessFlags(c *cobra.Command, module string, o *Options) {
+	f := c.Flags()
+	if module == "wireless" || module == "netops" {
+		f.StringVar(&o.Focus, "focus", "", "ap 查看 AP 与射频，redundancy 查看主备。总览需指定 --module wireless")
+		cli.SetChoices(f.Lookup("focus"), wirelessTopics...)
+		_ = c.RegisterFlagCompletionFunc("focus", cobra.FixedCompletions(wirelessTopics, cobra.ShellCompDirectiveNoFileComp))
+		prefix := "  wireless patrol"
+		if module == "netops" {
+			prefix = "  netops patrol --module wireless"
+		}
+		c.Example += "\n" + prefix + " --focus ap\n" + prefix + " --focus redundancy"
+	}
+}
+
+func resolveOutput(cmd *cobra.Command, module string, o *Options) bool {
+	f := cmd.Flags()
+	o.Environment, _ = f.GetString("environment")
+	if verbose, _ := f.GetBool("verbose"); verbose && (module == "wireless" || o.Module == "wireless") {
+		o.Detail = true
+	}
+	machine, _ := f.GetBool("json")
+	format, _ := f.GetString("format")
+	jsonOutput := machine || format == "json"
+	if !f.Changed("limit") {
+		switch {
+		case o.Detail:
+			o.Limit = 50
+		case !jsonOutput && (module == "wireless" || o.Module == "wireless"):
+			o.Limit = 3
+		default:
+			o.Limit = 10
+		}
+	}
+	return jsonOutput
 }
 
 func addExamples(c *cobra.Command, module string) {
@@ -202,6 +252,8 @@ func gapLabels() map[string]string {
 		"policy_changed":                  "策略已改变",
 		"latest_incomplete":               "最新采集不完整",
 		"partial_inventory":               "清单覆盖不完整",
+		"observation_unavailable":         "没有可核验的本地观测",
+		"assessment_source_changed":       "前后评估来源不同",
 		"assessment_unavailable":          "缺少可核验的评估",
 		"incomplete_assessment":           "评估不完整",
 		"before_assessment_unavailable":   "前批评估缺失",
@@ -270,18 +322,28 @@ func (p Page) renderGaps(b *strings.Builder, reasons map[string]string) int {
 	}
 	return gapped
 }
-func (p Page) render(w io.Writer, o Options) error {
+
+var itemLabels = map[string]string{"critical": "严重", "high": "高", "medium": "中", "low": "低", "info": "信息", "new": "新增", "persistent": "持续", "worse": "恶化", "improved": "改善", "resolved": "复核通过", "unchanged": "未变化", "incomparable": "变化待核", "fail": "规则命中", "unknown": "待核", "difference": "差异", "pass": "通过"}
+
+func (p Page) render(w io.Writer, o Options, launch launcher) error {
 	var b strings.Builder
+	p, _ = p.bindActions(false)
+	o.Environment = p.Environment
+	if !o.Detail && len(p.Reports) == 1 && p.Reports[0].Module == "wireless" {
+		p.renderDuty(&b, o, launch)
+		_, err := io.WriteString(w, b.String())
+		return err
+	}
 	fmt.Fprintf(&b, "日常巡检 · %s · 仅当前授权范围\n", p.Environment)
 	reasons := gapLabels()
 	gapped := p.renderGaps(&b, reasons)
-	fmt.Fprintf(&b, "证据缺口 %d 个模块 · 确认异常 %d · 差异 %d · 待核对象 %d · 已证变化 %d · 筛选命中 %d\n", gapped, p.Failures, p.Differences, p.Unknown, p.Changes, p.Matched)
+	fmt.Fprintf(&b, "证据缺口 %d 个模块 · 规则异常 %d（其中影响待核实 %d）· 差异 %d · 证据不足 %d · 已证变化 %d · 筛选命中 %d\n", gapped, p.Failures, p.NeedsVerification, p.Differences, p.Unknown, p.Changes, p.Matched)
 	for _, r := range p.Reports {
 		fmt.Fprintf(&b, "%-10s 检查 %d 项", r.Module, r.Checked)
 		if !r.ObservedAt.IsZero() {
 			fmt.Fprintf(&b, "  观测 %s", r.ObservedAt.UTC().Format("2006-01-02 15:04Z"))
 		}
-		if r.Selection != "" {
+		if r.Selection != "" && (o.Detail || r.Module != "wireless") {
 			fmt.Fprintf(&b, "  %s", term.SingleLine(r.Selection))
 		}
 		if len(r.CheckCounts) > 0 {
@@ -303,23 +365,32 @@ func (p Page) render(w io.Writer, o Options) error {
 			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(source), term.SingleLine(ids))
 		}
 		b.WriteByte('\n')
+		renderCoverage(&b, r)
+		renderBreakdown(&b, r, o)
 	}
-	p.renderItems(&b, o, reasons)
+	if p.Matched == 0 && (o.Changes || len(o.Change) > 0) && slices.ContainsFunc(p.Reports, func(r Report) bool { return !r.Comparable }) {
+		b.WriteString("缺少可比证据，不能判断新增或恢复。\n")
+	} else if p.Matched == 0 && o.filtered() {
+		b.WriteString("当前筛选没有命中。统计与缺口仍覆盖完整授权范围。\n")
+	}
+	p.renderItems(&b, o, reasons, launch)
 	if len(p.Items) == 0 && gapped > 0 {
 		b.WriteString("下一步  先核对巡检范围和本地采集记录，证据不足时不能判定正常。\n")
 	}
-	p.renderFollowUp(&b, o)
+	p.renderNextAction(&b, o, launch)
+	p.renderSchedule(&b, launch)
 	if p.NextCursor != "" {
-		fmt.Fprintf(&b, "保留原查询参数续读  --cursor %s\n", p.NextCursor)
+		o.Cursor = p.NextCursor
+		fmt.Fprintf(&b, "下一页  %s\n", o.command(launch.forModule(launch.module)))
 	}
 	_, err := io.WriteString(w, b.String())
 	return err
 }
 
-func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]string) {
-	labels := map[string]string{"critical": "严重", "high": "高", "medium": "中", "low": "低", "info": "信息", "new": "新增", "persistent": "持续", "worse": "恶化", "improved": "改善", "resolved": "复核通过", "unchanged": "未变化", "incomparable": "变化待核", "fail": "异常", "unknown": "待核", "difference": "差异", "pass": "通过"}
+func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]string, launch launcher) {
 	for index, item := range p.Items {
-		fmt.Fprintf(b, "[%d]  %s  %s  %s  %s  %s  %s  %s  %s", index+1, labels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), term.SingleLine(item.Rule), labels[item.Status], labels[item.Change], term.SingleLine(item.Summary))
+		fmt.Fprintf(b, "[%d]  %s  %s  %s  %s  %s  %s  %s  %s", index+1, itemLabels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), term.SingleLine(item.Rule), itemLabels[item.Status], itemLabels[item.Change], term.SingleLine(item.Summary))
+		renderAssessment(b, item.Assessment, o.Detail)
 		if o.Detail && item.CheckStatus != "" {
 			if reason := reasons[item.Reason]; reason != "" {
 				fmt.Fprintf(b, "  %s", reason)
@@ -332,11 +403,13 @@ func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]stri
 			fmt.Fprintf(b, "  证据 %s", term.SingleLine(strings.Join(item.Evidence, ",")))
 		}
 		b.WriteByte('\n')
+		if o.Detail {
+			launch.show(b, item.Module, item.NextAction)
+		}
 	}
 }
 
-func (p Page) renderFollowUp(b *strings.Builder, o Options) {
-	// Pin the actual visible object, including when it is not the first item.
+func (p Page) renderNextAction(b *strings.Builder, o Options, launch launcher) {
 	for index, item := range p.Items {
 		if _, ok := p.inspection(item); ok {
 			p.renderInspection(b, item, index+1)
@@ -345,37 +418,33 @@ func (p Page) renderFollowUp(b *strings.Builder, o Options) {
 			}
 		}
 	}
+	for _, r := range p.Reports {
+		launch.show(b, r.Module, r.NextAction)
+		if r.ObservationCoverage != nil {
+			launch.show(b, r.Module, r.ObservationCoverage.NextAction)
+		}
+		if r.ObservationCoverage != nil && r.ObservationCoverage.Reference != nil {
+			for _, g := range r.ObservationCoverage.Reference.Checks {
+				launch.show(b, r.Module, g.NextAction)
+			}
+		}
+	}
+	if len(p.Items) > 0 && !o.Detail && launch.show(b, p.Items[0].Module, p.Items[0].NextAction) {
+		return
+	}
 	if len(p.Items) > 0 && !o.Detail {
 		i := p.Items[0]
-		args := []string{i.Module, "patrol", "--environment", p.Environment, "--detail"}
-		if i.Module == "fabric" && i.Region != "" {
-			args = append(args, "--fabric", i.Region)
-		}
+		o.Detail, o.Module, o.Cursor, o.Limit = true, "", "", 0
 		if r, ok := p.sourceReport(i.Module); ok && r.Before != "" && r.After != "" {
-			args = append(args, "--before", r.Before, "--after", r.After)
-		} else if o.Before != "" {
-			args = append(args, "--before", o.Before, "--after", o.After)
-		} else if i.Module == "baseline" || i.PatrolRef != "" {
-			// A single unpaired batch cannot be pinned using the pair-only flags.
+			o.Before, o.After = r.Before, r.After
+		} else if o.Before == "" && (i.Module == "baseline" || i.PatrolRef != "") {
 			return
 		}
-		if o.FailuresOnly {
-			args = append(args, "--failures-only")
-		} else if o.Issues {
-			args = append(args, "--issues")
+		if i.Module == "fabric" && i.Region != "" {
+			o.Region = i.Region
 		}
-		if o.Rule != "" {
-			args = append(args, "--rule", o.Rule)
-		}
-		if len(o.Change) > 0 {
-			args = append(args, "--change", strings.Join(o.Change, ","))
-		}
-		if o.Changes {
-			args = append(args, "--changes")
-		}
-		fmt.Fprintf(b, "查看模块详情  %s\n", term.ShellCommand(args))
+		fmt.Fprintf(b, "下一步  %s\n", o.command(launch.forModule(i.Module)))
 	}
-
 }
 
 // Bind replaces a discovered handoff with its typed, read-only provider.
@@ -429,12 +498,15 @@ func operation(module string, sources []Provider, bound string) operator.Operati
 	if module == "netops" {
 		props["module"] = object{"type": "string", "pattern": "^[a-z]+$"}
 	}
+	if module == "netops" || module == "wireless" {
+		props["focus"] = object{"type": "string", "enum": slices.Clone(wirelessTopics), "description": "聚焦 AP 或主备关系，总览须指定 module=wireless"}
+	}
 	if module == "netops" || module == "fabric" {
 		props["region"] = token
 	}
 	schema := object{"type": "object", "properties": props, "additionalProperties": false}
 	validate := operator.InputValidator(schema)
-	op := operator.Operation{ID: id, Effect: "read", Description: description(module) + "。无参数可查，before 与 after 成对固定同类证据。", Usage: module + " patrol", Route: []string{module, "patrol"}, InputSchema: schema, OutputSchema: operator.ResultSchemaFor[Page]()}
+	op := operator.Operation{ID: id, Effect: "read", Description: description(module) + "。无参数可查，before 与 after 成对固定同类证据。规则命中不证明业务中断。按 next_action 在相同授权下复核。", Usage: module + " patrol", Route: []string{module, "patrol"}, InputSchema: schema, OutputSchema: operator.ResultSchemaFor[Page]()}
 	op.Invoke = func(ctx context.Context, args object) (object, error) {
 		if args == nil {
 			args = object{}
@@ -454,7 +526,8 @@ func operation(module string, sources []Provider, bound string) operator.Operati
 		if err != nil {
 			return nil, err
 		}
-		return p.operationDocument(ctx, module, bound == ""), nil
+		caller, _ := operator.CallerFrom(ctx)
+		return p.document(ctx, module, bound != "" || caller.Managed), nil
 	}
 	return op.WithResultVersions(1)
 }
