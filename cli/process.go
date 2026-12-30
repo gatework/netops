@@ -71,6 +71,11 @@ func RunAppProcessArgs(app string, args []string, commands func() *cobra.Command
 			return startupFailure(ctx, args, commands, bind, err)
 		}
 	}
+	if opts.Command == "collect" {
+		var finish func()
+		ctx, finish = publicationPipe(ctx, app)
+		defer finish()
+	}
 	log, closeLog, err := opts.LoggerContext(ctx, os.Stderr, app, os.Getenv("GATEWORK_LOG_LEVEL"))
 	if err != nil {
 		return startupFailure(ctx, args, commands, bind, err)

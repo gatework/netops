@@ -1,0 +1,349 @@
+package patrol
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/cli"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/term"
+)
+
+type outcome string
+
+func (e outcome) Error() string        { return string(e) }
+func (e outcome) ExitStatus() int      { return term.ExitStatus(string(e)) }
+func (e outcome) ResultStatus() string { return string(e) }
+
+// ExitCode recognizes an already rendered result for native CLI runners.
+func ExitCode(err error) (int, bool) {
+	if status, ok := errors.AsType[outcome](err); ok {
+		return status.ExitStatus(), true
+	}
+	return 0, false
+}
+
+type object = map[string]any
+
+func description(module string) string {
+	return map[string]string{
+		"netops":   "日常巡检总览，离线汇总授权域的证据中断、重大变化和优先处理项",
+		"fabric":   "离线巡检 Fabric 邻接、网关和风险变化，按区域追查异常",
+		"baseline": "离线巡检合规偏差、整改变化和检查覆盖",
+		"swtele":   "离线巡检交换机、端口劣化和资源风险变化",
+		"wireless": "离线巡检控制器、AP、无线服务和射频风险变化",
+		"bam":      "离线巡检关注域名的 DNS 记录、视图与查询证据",
+		"firemon":  "离线巡检防火墙配置健康、HA 覆盖和关键访问流",
+	}[module]
+}
+
+// Command is the standalone route, also embedded under netops.
+func Command(module string, read Source, env ...bootstrap.Env) *cobra.Command {
+	var layout bootstrap.Env
+	if len(env) > 0 {
+		layout = env[0]
+	}
+	return command(module, []Provider{{module, read}}, layout)
+}
+
+// Overview is the interactive aggregate route.
+func Overview(sources []Provider) *cobra.Command { return command("netops", sources, bootstrap.Env{}) }
+
+func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Command {
+	var o Options
+	c := &cobra.Command{Use: "patrol", Short: description(module), Args: cobra.NoArgs,
+		Long:    description(module) + "。优先看证据中断，再看确认异常与变化。只读本地记录，不连接设备、不核销。\n自动比较同范围常规巡检，缺少两轮依据时显示最近观测及缺口。固定复查须同时给出 --before 和 --after。",
+		Example: "  " + module + " patrol\n  " + module + " patrol --changes --json\n  " + module + " patrol --failures-only --detail"}
+	f := c.Flags()
+	if module == "netops" {
+		f.StringVar(&o.Module, "module", "", "限定业务模块，固定两批时必须指定")
+		var choices []string
+		for _, p := range sources {
+			choices = append(choices, p.Module)
+		}
+		_ = c.RegisterFlagCompletionFunc("module", cobra.FixedCompletions(choices, cobra.ShellCompDirectiveNoFileComp))
+	}
+	if module == "fabric" || module == "netops" {
+		f.StringVar(&o.Region, "fabric", "", "限定 Fabric 区域，总览需同时指定 --module fabric")
+	}
+	f.StringVar(&o.Before, "before", "", "较早的采集、台账或快照 ID")
+	f.StringVar(&o.After, "after", "", "较晚的同类 ID")
+	f.BoolVar(&o.Issues, "issues", false, "显示异常、差异和缺证")
+	f.BoolVar(&o.Changes, "changes", false, "仅新增、恶化、改善、复核通过，排除持续与待核")
+	f.StringSliceVar(&o.Change, "change", nil, "限定变化类型，可用逗号分隔。持续异常用 persistent，新增和恶化用 new,worse")
+	f.StringVar(&o.Rule, "rule", "", "按 --detail 输出的规则 ID 精确筛选")
+	cli.SetChoices(f.Lookup("change"), changeTypes...)
+	c.MarkFlagsMutuallyExclusive("changes", "change")
+	addExamples(c, module)
+	f.BoolVar(&o.FailuresOnly, "failures-only", false, "仅显示确认异常")
+	f.BoolVar(&o.Detail, "detail", false, "附上来源和证据引用，默认每页 50 项")
+	f.IntVar(&o.Limit, "limit", 10, "每页 1 到 100 项")
+	f.StringVar(&o.Cursor, "cursor", "", "同范围上一页的续读标识")
+	c.MarkFlagsMutuallyExclusive("issues", "failures-only")
+	c.MarkFlagsRequiredTogether("before", "after")
+	cli.SetCommandScope(c, "offline_read", "environment")
+	cli.SetResultSchema(c, module+".patrol.v1")
+	c.RunE = func(cmd *cobra.Command, _ []string) error {
+		o.Environment, _ = cmd.Flags().GetString("environment")
+		if o.Detail && !f.Changed("limit") {
+			o.Limit = 50
+		}
+		if o.Limit < 1 || o.Limit > 100 || !o.valid(module) || o.Module != "" && !slices.ContainsFunc(sources, func(p Provider) bool { return p.Module == o.Module }) {
+			return fmt.Errorf("%w: 请核对模块、范围、批次和分页参数", cli.ErrUsage)
+		}
+		p, err := run(cmd.Context(), module, sources, layout, o, false)
+		if errors.Is(err, operator.ErrArguments) {
+			return fmt.Errorf("%w: 批次、范围或续读标识无效，请重新查询首页", cli.ErrUsage)
+		}
+		if err != nil {
+			return err
+		}
+		machine, _ := cmd.Flags().GetBool("json")
+		format, _ := cmd.Flags().GetString("format")
+		if machine || format == "json" {
+			err = term.WriteOutcome(cmd.OutOrStdout(), p.document(cmd.Context(), module))
+		} else {
+			err = p.render(cmd.OutOrStdout(), o)
+		}
+		if err != nil {
+			return err
+		}
+		if status := p.status(); status != "ok" {
+			return outcome(status)
+		}
+		return nil
+	}
+	return c
+}
+
+func addExamples(c *cobra.Command, module string) {
+	if module == "bam" {
+		c.Long += "\n关注清单偏移用 --failures-only。普通 DNS 查询只展示最近观测，需固定两份快照才能比较。"
+	}
+	if module == "baseline" {
+		c.Example += "\n  baseline patrol --change persistent --failures-only"
+	}
+	if module == "netops" {
+		c.Example += "\n  netops patrol --change new,worse,resolved --json\n  netops patrol --module fabric --fabric west --issues"
+	}
+}
+
+func (p Page) renderGaps(b *strings.Builder) int {
+	reasons := map[string]string{"regular_pair_unverified": "没有两份可核验的常规巡检回执，变化待核",
+		"source_unavailable":              "无法核验来源",
+		"comparison_unavailable":          "缺少可比数据",
+		"no_observations":                 "缺少观测",
+		"last_round_incomplete":           "最近一次巡检未完成",
+		"invalid_receipt":                 "巡检回执不可核验",
+		"scope_changed":                   "巡检范围已改变",
+		"latest_attempt_unknown":          "上次尝试状态未知",
+		"targets_not_configured":          "未设关注清单",
+		"dns_not_observed":                "尚无本地 DNS 观测",
+		"bam_settings_missing":            "BAM 设置缺失",
+		"snapshot_unavailable":            "快照不可用",
+		"query_history_incomplete":        "同查询历史不足",
+		"import_time_only":                "仅知导入时间",
+		"observation_unverified":          "观测时钟未核实",
+		"configuration_stale":             "配置已过期",
+		"firewall_coverage_incomplete":    "防火墙证据覆盖不全",
+		"prior_snapshot_unavailable":      "前批快照不可用",
+		"firewall_scope_or_clock_changed": "防火墙范围或时钟不可比",
+		"round_unavailable":               "回执对应的证据已不可用",
+		"collection_unavailable":          "缺少可核验的采集批次",
+		"policy_unavailable":              "评估策略不可用",
+		"assessment_basis_changed":        "前后评估来源不同",
+		"member_unassessed":               "部分设备无法评估",
+		"object_incomparable":             "有对象未评估或不可比",
+		"collection_incomplete":           "采集不完整",
+		"incomplete_collection":           "采集不完整",
+		"stale_evidence":                  "观测已过期",
+		"ledger_unavailable":              "缺少可核验的台账",
+		"invalid_evidence_time":           "证据时钟异常",
+		"not_newer":                       "观测时间没有推进",
+		"policy_changed":                  "策略已改变",
+		"latest_incomplete":               "最新采集不完整",
+		"partial_inventory":               "清单覆盖不完整",
+		"assessment_unavailable":          "缺少可核验的评估",
+		"incomplete_assessment":           "评估不完整",
+		"before_assessment_unavailable":   "前批评估缺失",
+		"complete_region_required":        "区域证据覆盖不完整",
+		"incomplete_fast":                 "快速指标轮次未完整更新",
+		"incomplete_runtime":              "运行态轮次未完整更新",
+		"incomplete_running_config":       "配置轮次未完整更新",
+		"inventory_unavailable":           "本地清单不可用",
+		"identity_key_unavailable":        "未设置身份密钥，无法跨进程引用证据",
+		"risk_evidence_incomplete":        "部分风险缺少可比证据",
+		"network_evidence_incomplete":     "部分邻接或网关缺证",
+		"previous_collection_unavailable": "上批采集不可用",
+		"previous_collection_incomplete":  "上批采集不完整",
+		"batch_not_newer":                 "批次顺序未推进",
+		"device_scope_changed":            "设备范围已变化",
+		"runtime_clock_skew":              "运行时钟偏差",
+		"dimension_missing":               "缺少采集维度",
+	}
+	gapped := 0
+	for _, r := range p.Reports {
+		if len(r.Gaps) > 0 {
+			gapped++
+			var gaps []string
+			for _, v := range r.Gaps[:min(len(r.Gaps), 5)] {
+				if label := reasons[v]; label != "" {
+					v = label
+				}
+				gaps = append(gaps, term.SingleLine(v))
+			}
+			fmt.Fprintf(b, "待核  %-9s %s", r.Module, strings.Join(gaps, "，"))
+			if len(r.Gaps) > 5 {
+				fmt.Fprintf(b, " 等 %d 项", len(r.Gaps))
+			}
+			b.WriteByte('\n')
+		}
+	}
+	return gapped
+}
+func (p Page) render(w io.Writer, o Options) error {
+	var b strings.Builder
+	fmt.Fprintf(&b, "日常巡检 · %s · 仅当前授权范围\n", p.Environment)
+	gapped := p.renderGaps(&b)
+	fmt.Fprintf(&b, "证据缺口 %d 个模块 · 确认异常 %d · 差异 %d · 待核对象 %d · 已证变化 %d · 筛选命中 %d\n", gapped, p.Failures, p.Differences, p.Unknown, p.Changes, p.Matched)
+	for _, r := range p.Reports {
+		fmt.Fprintf(&b, "%-10s 检查 %d 项", r.Module, r.Checked)
+		if !r.ObservedAt.IsZero() {
+			fmt.Fprintf(&b, "  观测 %s", r.ObservedAt.UTC().Format("2006-01-02 15:04Z"))
+		}
+		if r.Selection != "" {
+			fmt.Fprintf(&b, "  %s", term.SingleLine(r.Selection))
+		}
+		if o.Detail || r.After != "" {
+			ids := r.After
+			if r.Before != "" {
+				ids = r.Before + " → " + ids
+			}
+			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(r.Source), term.SingleLine(ids))
+		}
+		b.WriteByte('\n')
+	}
+	labels := map[string]string{"critical": "严重", "high": "高", "medium": "中", "low": "低", "info": "信息", "new": "新增", "persistent": "持续", "worse": "恶化", "improved": "改善", "resolved": "复核通过", "unchanged": "未变化", "incomparable": "变化待核", "fail": "异常", "unknown": "待核", "difference": "差异", "pass": "通过"}
+	for _, item := range p.Items {
+		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s", labels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), labels[item.Status], labels[item.Change], term.SingleLine(item.Summary))
+		if item.Impact > 0 {
+			fmt.Fprintf(&b, "  涉及 %d %s", item.Impact, term.SingleLine(item.Unit))
+		}
+		if o.Detail {
+			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(item.Rule), term.SingleLine(strings.Join(item.Evidence, ",")))
+		}
+		b.WriteByte('\n')
+	}
+	if len(p.Items) == 0 && gapped > 0 {
+		b.WriteString("下一步  先核对巡检范围和本地采集记录，证据不足时不能判定正常。\n")
+	}
+	p.renderFollowUp(&b, o)
+	if p.NextCursor != "" {
+		fmt.Fprintf(&b, "保留原查询参数续读  --cursor %s\n", p.NextCursor)
+	}
+	_, err := io.WriteString(w, b.String())
+	return err
+}
+
+func (p Page) renderFollowUp(b *strings.Builder, o Options) {
+	if len(p.Items) > 0 && !o.Detail {
+		i := p.Items[0]
+		args := []string{i.Module, "patrol", "--environment", p.Environment, "--detail"}
+		if i.Module == "fabric" && i.Region != "" {
+			args = append(args, "--fabric", i.Region)
+		}
+		if o.Before != "" {
+			args = append(args, "--before", o.Before, "--after", o.After)
+		}
+		if o.FailuresOnly {
+			args = append(args, "--failures-only")
+		} else if o.Issues {
+			args = append(args, "--issues")
+		}
+		if o.Rule != "" {
+			args = append(args, "--rule", o.Rule)
+		}
+		if len(o.Change) > 0 {
+			args = append(args, "--change", strings.Join(o.Change, ","))
+		}
+		if o.Changes {
+			args = append(args, "--changes")
+		}
+		fmt.Fprintf(b, "下一步  %s\n", term.ShellCommand(args))
+	}
+
+}
+
+// Bind replaces a discovered handoff with its typed, read-only provider.
+func Bind(ops []operator.Operation, module string, read Source, bound ...string) []operator.Operation {
+	env := ""
+	if len(bound) > 0 {
+		env = bound[0]
+	}
+	item := operation(module, []Provider{{module, read}}, env)
+	for i := range ops {
+		if ops[i].ID == item.ID {
+			ops[i] = item
+			return ops
+		}
+	}
+	return append(ops, item)
+}
+
+// OverviewOperation uses host-projected sources only.
+func OverviewOperation(sources []Provider) operator.Operation {
+	return operation("netops", sources, "")
+}
+
+func operation(module string, sources []Provider, bound string) operator.Operation {
+	id := module + ".patrol"
+	token := object{"type": "string", "minLength": 1, "maxLength": 160}
+	props := object{"before": token, "after": token, "limit": object{"type": "integer", "minimum": 1, "maximum": 100}, "cursor": token}
+	props["change"] = object{"type": "array", "minItems": 1, "maxItems": len(changeTypes), "items": object{"type": "string", "enum": slices.Clone(changeTypes)}}
+	props["rule"] = token
+	for _, k := range []string{"issues", "changes", "failures_only", "detail"} {
+		props[k] = object{"type": "boolean"}
+	}
+	if bound == "" {
+		props["environment"] = object{"type": "string", "pattern": bootstrap.EnvironmentNamePattern}
+	}
+	if module == "netops" {
+		props["module"] = object{"type": "string", "pattern": "^[a-z]+$"}
+	}
+	if module == "netops" || module == "fabric" {
+		props["region"] = token
+	}
+	schema := object{"type": "object", "properties": props, "additionalProperties": false}
+	validate := operator.InputValidator(schema)
+	op := operator.Operation{ID: id, Effect: "read", Description: description(module) + "。无参数可查，before 与 after 成对固定同类证据。", Usage: module + " patrol", Route: []string{module, "patrol"}, InputSchema: schema, OutputSchema: operator.ResultSchemaFor[Page]()}
+	op.Invoke = func(ctx context.Context, args object) (object, error) {
+		if args == nil {
+			args = object{}
+		}
+		if err := validate(args); err != nil {
+			return nil, err
+		}
+		var o Options
+		b, err := json.Marshal(args)
+		if err != nil || json.Unmarshal(b, &o) != nil {
+			return nil, operator.ErrArguments
+		}
+		if bound != "" {
+			o.Environment = bound
+		}
+		p, err := run(ctx, module, sources, bootstrap.Env{}, o, true)
+		if err != nil {
+			return nil, err
+		}
+		return p.document(ctx, module), nil
+	}
+	return op.WithResultVersions(1)
+}

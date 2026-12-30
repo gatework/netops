@@ -43,7 +43,7 @@ const usageTemplate = `用法：{{if and .HasAvailableSubCommands (eq .Use .Name
 
 运行 "{{.CommandPath}} <子命令> --help" 查看子命令用法。{{end}}
 
-命令目录  {{.Root.Name}} commands --json
+命令目录  {{.Root.DisplayName}} commands --json
 项目主页  ` + ProjectURL + `
 `
 
@@ -159,6 +159,24 @@ func PrintHelp(out io.Writer, cmd *cobra.Command) error {
 		if _, err := fmt.Fprintln(out, desc+"\n"); err != nil {
 			return err
 		}
+	}
+	// A linked launcher changes the shell invocation only. Machine help and
+	// settings continue to use the native domain path.
+	root := cmd.Root()
+	if launcher := root.Annotations["gatework.dev/launcher"]; launcher != "" {
+		key := cobra.CommandDisplayNameAnnotation
+		old, set := root.Annotations[key]
+		example := cmd.Example
+		defer func() {
+			cmd.Example = example
+			if set {
+				root.Annotations[key] = old
+			} else {
+				delete(root.Annotations, key)
+			}
+		}()
+		root.Annotations[key] = launcher + " " + root.Name()
+		cmd.Example = strings.ReplaceAll(example, "  "+root.Name()+" ", "  "+root.DisplayName()+" ")
 	}
 	return usage.Execute(out, cmd)
 }

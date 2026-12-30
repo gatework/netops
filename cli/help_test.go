@@ -80,3 +80,22 @@ func TestJSONHelpFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestLauncherHelpPreservesMachinePath(t *testing.T) {
+	t.Parallel()
+	root := &cobra.Command{Use: "fabric", Annotations: map[string]string{"gatework.dev/launcher": "netops"}}
+	c := &cobra.Command{Use: "locate IP", Example: "  fabric locate 192.0.2.10", Run: func(*cobra.Command, []string) {}}
+	root.AddCommand(c)
+	var out bytes.Buffer
+	if err := cli.PrintHelp(&out, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, s := range []string{"netops fabric locate IP", "netops fabric locate 192.0.2.10", "netops fabric commands --json"} {
+		if !strings.Contains(out.String(), s) {
+			t.Fatalf("missing %q: %s", s, out.String())
+		}
+	}
+	if cli.HelpResult(c)["command"] != "fabric locate" || c.Example != "  fabric locate 192.0.2.10" {
+		t.Fatal(cli.HelpResult(c))
+	}
+}

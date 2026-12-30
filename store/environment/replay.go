@@ -167,10 +167,12 @@ func (h *memberHeader) columns() []any {
 	return []any{&h.device, &h.receipt, &h.prompt, &h.digest, &h.source, &h.failure, &h.coverage}
 }
 
+const headerQuery = "SELECT " + headerColumns + " FROM private_members p JOIN members m USING(collection_id,device_key) WHERE collection_id=? AND device_key=?"
+
 func readMemberHeader(ctx context.Context, db historyReader, id, key string) (Member, error) {
 	var h memberHeader
-	const query = "SELECT " + headerColumns + " FROM private_members p JOIN members m USING(collection_id,device_key) WHERE collection_id=? AND device_key=?"
-	if err := db.QueryRowContext(ctx, query, id, key).Scan(h.columns()...); err != nil {
+
+	if err := db.QueryRowContext(ctx, headerQuery, id, key).Scan(h.columns()...); err != nil {
 		return Member{}, fmt.Errorf("environment: replay member: %w", err)
 	}
 	return h.verify(id, key)
@@ -226,6 +228,11 @@ func (s *memberSelection) resolve(r cache.Receipt) ([]evidence.Dimension, []stri
 	return s.dims, s.commands, nil
 }
 
+const outputQuery = `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body
+ FROM observations o LEFT JOIN private_outputs p USING(observation_id)
+ LEFT JOIN bodies b ON b.digest=p.digest AND (?=0 OR p.command IN (SELECT value FROM json_each(?)))
+ WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`
+
 func loadMemberFor(ctx context.Context, db historyReader, id, key string, selection *memberSelection) (VerifiedMember, error) {
 	m, err := readMemberHeader(ctx, db, id, key)
 	if err != nil {
@@ -246,13 +253,16 @@ func loadMemberFor(ctx context.Context, db historyReader, id, key string, select
 	if err != nil {
 		return v, err
 	}
-	rows, err := db.QueryContext(ctx, `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body
- FROM observations o LEFT JOIN private_outputs p USING(observation_id)
- LEFT JOIN bodies b ON b.digest=p.digest AND (?=0 OR p.command IN (SELECT value FROM json_each(?)))
- WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`, scoped, string(names), id, key)
+	rows, err := db.QueryContext(ctx, outputQuery, scoped, string(names), id, key)
 	if err != nil {
 		return v, fmt.Errorf("environment: replay commands: %w", err)
 	}
+	return verifyOutputs(rows, id, key, m, selection, dims, commands)
+}
+
+func verifyOutputs(rows *sql.Rows, id, key string, m Member, selection *memberSelection, dims []evidence.Dimension, commands []string) (VerifiedMember, error) {
+	var v VerifiedMember
+	scoped := len(commands) > 0 || len(dims) > 0
 	defer rows.Close()
 	var raw []cache.CommandReceipt
 	var positions []int
