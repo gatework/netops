@@ -64,7 +64,7 @@ func ListBatches(ctx context.Context, path string, ref CollectionRef, limit int)
 	if limit < 1 || limit > 101 {
 		return nil, errors.New("environment: invalid batch limit")
 	}
-	return listBatches(ctx, path, ref, limit, nil)
+	return listBatches(ctx, path, ref, limit, nil, nil)
 }
 
 // DescribeBatch returns a single pinned run with authenticated member headers,
@@ -82,7 +82,7 @@ func DescribeBatch(ctx context.Context, path string, ref CollectionRef) (BatchSu
 		if err := db.QueryRowContext(ctx, "SELECT started_at,finished_at FROM collections WHERE module=? AND collection_id=?", ref.Module, ref.ID).Scan(&b.Started, &b.Finished); err != nil {
 			return fmt.Errorf("environment: describe batch: %w", err)
 		}
-		return countMembers(ctx, db, page, nil)
+		return countMembers(ctx, db, page, nil, nil)
 	})
 	if err != nil {
 		return BatchSummary{}, err
@@ -200,7 +200,7 @@ func ListScopedBatches(ctx context.Context, path string, ref CollectionRef, limi
 	if allow == nil || limit < 1 || limit > 101 {
 		return nil, ErrReplayUnavailable
 	}
-	return listBatches(ctx, path, ref, limit, allow)
+	return listBatches(ctx, path, ref, limit, allow, nil)
 }
 
 func checkBatchCursor(ctx context.Context, db *sql.DB, ref CollectionRef, allow func(device.Device) bool) error {
@@ -211,7 +211,7 @@ func checkBatchCursor(ctx context.Context, db *sql.DB, ref CollectionRef, allow 
 		return nil
 	}
 	cursor := []BatchSummary{{ID: ref.ID}}
-	if err := countMembers(ctx, db, cursor, allow); err != nil {
+	if err := countMembers(ctx, db, cursor, allow, nil); err != nil {
 		return err
 	}
 	if cursor[0].Members == 0 {
@@ -220,7 +220,26 @@ func checkBatchCursor(ctx context.Context, db *sql.DB, ref CollectionRef, allow 
 	return nil
 }
 
-func listBatches(ctx context.Context, path string, ref CollectionRef, limit int, allow func(device.Device) bool) ([]BatchSummary, error) {
+// ListScopedRosters returns only authorized member keys for comparing the
+// coverage of successive acquisitions without loading command bodies.
+// The roster and its summary are derived from the same verified headers.
+func ListScopedRosters(ctx context.Context, path string, ref CollectionRef, limit int, allow func(device.Device) bool) ([]BatchSummary, map[string][]string, error) {
+	if allow == nil || limit < 1 || limit > 101 {
+		return nil, nil, ErrReplayUnavailable
+	}
+	keys := map[string][]string{}
+	page, err := listBatches(ctx, path, ref, limit, allow, keys)
+	if err != nil {
+		return nil, nil, err
+	}
+	out := make(map[string][]string, len(page))
+	for _, b := range page {
+		out[b.ID] = keys[b.ID]
+	}
+	return page, out, nil
+}
+
+func listBatches(ctx context.Context, path string, ref CollectionRef, limit int, allow func(device.Device) bool, keys map[string][]string) ([]BatchSummary, error) {
 	out := make([]BatchSummary, 0, limit)
 	err := Read(ctx, path, func(db *sql.DB) error {
 		if err := checkBatchCursor(ctx, db, ref, allow); err != nil {
@@ -232,7 +251,7 @@ func listBatches(ctx context.Context, path string, ref CollectionRef, limit int,
 			if err != nil || len(page) == 0 {
 				return err
 			}
-			if err := countMembers(ctx, db, page, allow); err != nil {
+			if err := countMembers(ctx, db, page, allow, keys); err != nil {
 				return err
 			}
 			for _, row := range page {
@@ -280,7 +299,7 @@ func batchPage(ctx context.Context, db *sql.DB, ref CollectionRef, limit int) ([
 	return page, rows.Err()
 }
 
-func countMembers(ctx context.Context, db *sql.DB, page []BatchSummary, allow func(device.Device) bool) error {
+func countMembers(ctx context.Context, db *sql.DB, page []BatchSummary, allow func(device.Device) bool, keys map[string][]string) error {
 	ids := make([]string, len(page))
 	for i := range page {
 		ids[i] = page[i].ID
@@ -311,6 +330,9 @@ func countMembers(ctx context.Context, db *sql.DB, page []BatchSummary, allow fu
 		}
 		if allow != nil && !allow(d) {
 			continue
+		}
+		if keys != nil {
+			keys[b.ID] = append(keys[b.ID], key)
 		}
 		b.Members++
 		if code != "" {
