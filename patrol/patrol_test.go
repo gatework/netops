@@ -134,3 +134,79 @@ func TestPatrolChangeAndRule(t *testing.T) {
 		t.Error("conflicting change filters accepted")
 	}
 }
+
+func TestFollowUpPinsScheduledBatchesAndHonorsBinding(t *testing.T) {
+	t.Parallel()
+	p := Page{
+		Environment: "lab",
+		Reports:     []Report{{Module: "baseline", Before: "earlier", After: "later"}},
+		Items:       []Item{{Module: "baseline", DeviceKey: "device", Rule: "clock.timezone", PatrolRef: "pinned", Next: "baseline.findings"}},
+	}
+	var text strings.Builder
+	p.renderFollowUp(&text, Options{})
+	for _, part := range []string{"--before", "earlier", "--after", "later"} {
+		if !strings.Contains(text.String(), part) {
+			t.Error(text.String())
+		}
+	}
+	for _, env := range []bool{false, true} {
+		actions := p.nextActions(env)
+		if len(actions) != 1 {
+			t.Fatal(actions)
+		}
+		args, ok := actions[0]["arguments"].(object)
+		if !ok || (args["environment"] == "lab") != env || args["collection_id"] != "later" || args["patrol_ref"] != "pinned" {
+			t.Error(actions)
+		}
+	}
+	p.Items[0].Next = "baseline.change.plan"
+	if len(p.nextActions(true)) != 0 {
+		t.Error("unexpected action")
+	}
+}
+
+func TestFollowUpIncludesNonFirstPinnedObject(t *testing.T) {
+	t.Parallel()
+	p := Page{
+		Environment: "lab",
+		Reports:     []Report{{Module: "baseline", After: "batch", Source: "current_policy_replay", CheckCounts: map[string]int{"disabled": 1}}},
+		Items: []Item{
+			{Module: "baseline", Rule: "snmp.default_community", Reason: "masked_policy", Status: "fail", CheckStatus: "fail"},
+			{Module: "baseline", Rule: "ntp.servers", Status: "fail", DeviceKey: "second", PatrolRef: "pinned-2", Next: "baseline.findings"},
+			{Module: "baseline", Rule: "logging.hosts", Status: "fail", DeviceKey: "third", PatrolRef: "pinned-3", Next: "baseline.findings"},
+		},
+	}
+	for _, detail := range []bool{false, true} {
+		var b strings.Builder
+		if err := p.render(&b, Options{Detail: detail}); err != nil {
+			t.Fatal(err)
+		}
+		text := b.String()
+		for _, part := range []string{"策略停用 1", "按当前策略重算", "核对原对象 [2]", "--collection-id", "batch", "pinned-2", "ntp.servers"} {
+			if !strings.Contains(text, part) {
+				t.Errorf("missing %q in %s", part, text)
+			}
+		}
+		if strings.Contains(text, "pinned-3") != detail || strings.Contains(text, "baseline patrol") {
+			t.Error(text)
+		}
+	}
+}
+
+func TestPatrolDetailsHiddenAlias(t *testing.T) {
+	t.Parallel()
+	cmd := Command("baseline", nil)
+	if !cmd.Flags().Lookup("details").Hidden {
+		t.Fatal("alias must be hidden")
+	}
+	if err := cmd.ParseFlags([]string{"--details"}); err != nil {
+		t.Fatal(err)
+	}
+	if enabled, err := cmd.Flags().GetBool("detail"); !enabled || err != nil {
+		t.Fatal(enabled, err)
+	}
+	props := operation("baseline", nil, "").InputSchema["properties"].(object)
+	if props["details"] != nil || props["detail"] == nil {
+		t.Fatal("alias changed API")
+	}
+}

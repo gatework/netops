@@ -4,12 +4,15 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+
+	"github.com/gatework/netops/v2/device"
 )
 
 // PinnedBatch amortizes scope and statement preparation over a fleet. It is
 // valid only in the Read callback which opened it. Every member retains the
 // full header, command order, body and witness checks of PinnedMemberInView.
 type PinnedBatch struct {
+	db              *sql.DB
 	id              string
 	header, outputs *sql.Stmt
 }
@@ -32,7 +35,7 @@ func OpenPinnedBatch(ctx context.Context, db *sql.DB, ref CollectionRef) (*Pinne
 		defer header.Close()
 		return nil, err
 	}
-	return &PinnedBatch{ref.ID, header, outputs}, nil
+	return &PinnedBatch{db: db, id: ref.ID, header: header, outputs: outputs}, nil
 }
 
 // Member validates one member in the original physical order.
@@ -61,3 +64,36 @@ func (b *PinnedBatch) Member(ctx context.Context, key string) (VerifiedMember, e
 
 // Close releases the two prepared statements.
 func (b *PinnedBatch) Close() error { return errors.Join(b.outputs.Close(), b.header.Close()) }
+
+// Devices verifies the immutable membership without retaining command bodies.
+// Consumers must still use Member to authenticate each individual capture.
+func (b *PinnedBatch) Devices(ctx context.Context) ([]device.Device, error) {
+	if b == nil || b.db == nil || b.id == "" {
+		return nil, ErrReplayUnavailable
+	}
+	const query = `SELECT m.device_key,` + headerColumns + `
+ FROM members m LEFT JOIN private_members p USING(collection_id,device_key)
+ WHERE m.collection_id=? ORDER BY m.device_key`
+	rows, err := b.db.QueryContext(ctx, query, b.id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []device.Device{}
+	for rows.Next() {
+		var h memberHeader
+		var key string
+		if err := rows.Scan(append([]any{&key}, h.columns()...)...); err != nil {
+			return nil, err
+		}
+		m, err := h.verify(b.id, key)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m.Device)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}

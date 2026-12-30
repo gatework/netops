@@ -198,6 +198,12 @@ func initialize(ctx context.Context, db *sql.DB, name string, adopt bool) error 
  module,coalesce(nullif(finished_at,''),started_at) DESC,collection_id DESC)`); err != nil {
 		return fmt.Errorf("environment: index collection history: %w", err)
 	}
+	// Existing stores may contain duplicates, including rows with a NULL
+	// observation_id. Leave them intact and index the idempotency lookup.
+	if _, err = tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS findings_lookup ON findings(
+ collection_id,device_key,rule,observation_id,severity,status)`); err != nil {
+		return fmt.Errorf("environment: index findings: %w", err)
+	}
 	if err = installConfigIndex(ctx, tx, app == 0); err != nil {
 		return fmt.Errorf("environment: migrate configuration history: %w", err)
 	}

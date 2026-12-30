@@ -44,17 +44,19 @@ type Round struct {
 
 // Report covers the requested scope. Checked counts inspected objects, not findings.
 type Report struct {
-	Coverage   map[string]int `json:"-"` // Optional domain coverage counters, review only.
-	Module     string         `json:"module"`
-	Before     string         `json:"before,omitempty"`
-	After      string         `json:"after,omitempty"`
-	Source     string         `json:"source"`
-	Selection  string         `json:"selection,omitempty"`
-	ObservedAt time.Time      `json:"observed_at,omitzero"`
-	Checked    int            `json:"checked"`
-	Comparable bool           `json:"comparable"`
-	Gaps       []string       `json:"gaps"`
-	Items      []Item         `json:"items"`
+	Coverage map[string]int `json:"-"` // Optional domain coverage counters, review only.
+	// CheckCounts records all original decisions, even when the page only shows changes.
+	CheckCounts map[string]int `json:"check_counts,omitempty"`
+	Module      string         `json:"module"`
+	Before      string         `json:"before,omitempty"`
+	After       string         `json:"after,omitempty"`
+	Source      string         `json:"source"`
+	Selection   string         `json:"selection,omitempty"`
+	ObservedAt  time.Time      `json:"observed_at,omitzero"`
+	Checked     int            `json:"checked"`
+	Comparable  bool           `json:"comparable"`
+	Gaps        []string       `json:"gaps"`
+	Items       []Item         `json:"items"`
 }
 
 // Item is a projected, terminal-safe issue. No raw captures, command text or credentials.
@@ -71,16 +73,21 @@ type Item struct {
 	Verify       []string      `json:"-"` // Human verification instructions only.
 	Dimensions   []string      `json:"-"` // Required dimensions for regular rounds.
 
-	Module   string   `json:"module"`
-	Region   string   `json:"region,omitempty"`
-	Subject  string   `json:"subject"`
-	Rule     string   `json:"rule"`
-	Severity string   `json:"severity"` // critical, high, medium, low, info
-	Status   string   `json:"status"`   // fail, unknown, difference, pass
-	Change   string   `json:"change"`   // new, persistent, worse, improved, resolved, incomparable, unchanged
-	Summary  string   `json:"summary"`
-	Impact   int      `json:"impact,omitempty"`
-	Unit     string   `json:"unit,omitempty"`
-	Evidence []string `json:"evidence,omitempty"`
-	Next     string   `json:"next,omitempty"` // read-only operation ID for authorized follow-up
+	CheckStatus string   `json:"check_status,omitempty"`
+	Reason      string   `json:"reason_code,omitempty"`
+	DeviceKey   string   `json:"device_key,omitempty"`
+	ObjectKey   string   `json:"object_key,omitempty"`
+	PatrolRef   string   `json:"patrol_ref,omitempty"`
+	Module      string   `json:"module"`
+	Region      string   `json:"region,omitempty"`
+	Subject     string   `json:"subject"`
+	Rule        string   `json:"rule"`
+	Severity    string   `json:"severity"` // critical, high, medium, low, info
+	Status      string   `json:"status"`   // fail, unknown, difference, pass
+	Change      string   `json:"change"`   // new, persistent, worse, improved, resolved, incomparable, unchanged
+	Summary     string   `json:"summary"`
+	Impact      int      `json:"impact,omitempty"`
+	Unit        string   `json:"unit,omitempty"`
+	Evidence    []string `json:"evidence,omitempty"`
+	Next        string   `json:"next,omitempty"` // read-only operation ID for authorized follow-up
 }

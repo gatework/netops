@@ -129,3 +129,39 @@ func TestDependentArgumentIssue(t *testing.T) {
 		t.Fatal(err, issue)
 	}
 }
+
+func TestDependentFieldDiagnostics(t *testing.T) {
+	t.Parallel()
+	type obj = map[string]any
+	schema := obj{"type": "object", "additionalProperties": false,
+		"properties":        obj{"name": obj{"type": "string"}, "ref": obj{"type": "string"}, "offset": obj{"type": "integer"}, "revision": obj{"type": "string"}},
+		"dependentRequired": obj{"name": []string{"ref"}},
+		"if":                obj{"required": []string{"offset"}, "properties": obj{"offset": obj{"minimum": 1}}},
+		"then":              obj{"required": []string{"revision"}}}
+	check := operator.InputValidator(schema)
+	for _, tc := range []struct {
+		name  string
+		args  obj
+		field string
+	}{
+		{"pair", obj{"name": "private-value"}, "ref"},
+		{"continuation", obj{"offset": 1}, "revision"},
+		{"initial", obj{"offset": 0}, ""},
+		{"valid", obj{"offset": 3, "revision": "r", "name": "n", "ref": "ok"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := check(tc.args)
+			if tc.field == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			issue := operator.ErrorIssue(err)
+			if issue.Code != "invalid_arguments" || issue.Field != tc.field || issue.Reason != "required" {
+				t.Fatalf("diagnostic %+v", issue)
+			}
+		})
+	}
+}

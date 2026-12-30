@@ -80,6 +80,11 @@ func invalidArguments(schema, args map[string]any) error {
 			return argumentIssue(key, "invalid_value")
 		}
 	}
+	// The compiled schema already rejected the request. Explain a missing
+	// companion without reflecting any user-provided field names or values.
+	if field := missingCompanion(schema, fields, args); field != "" {
+		return argumentIssue(field, "required")
+	}
 	// Only name declared inputs. A dependent schema can narrow another
 	// property (for example, a table selector) without changing its type.
 	dependent, _ := schema["dependentSchemas"].(map[string]any)
@@ -100,6 +105,40 @@ func invalidArguments(schema, args map[string]any) error {
 		}
 	}
 	return argumentIssue("", "constraint")
+}
+
+func missingCompanion(schema, fields, args map[string]any) string {
+	missing := func(required any) string {
+		names, _ := required.([]string)
+		for _, name := range names {
+			if _, declared := fields[name]; !declared {
+				continue
+			}
+			if _, ok := args[name]; !ok {
+				return name
+			}
+		}
+		return ""
+	}
+	deps, _ := schema["dependentRequired"].(map[string]any)
+	for _, key := range slices.Sorted(maps.Keys(deps)) {
+		if _, found := args[key]; found {
+			if name := missing(deps[key]); name != "" {
+				return name
+			}
+		}
+	}
+	if condition, ok := schema["if"].(map[string]any); ok {
+		test := map[string]any{"type": "object", "allOf": []any{condition}}
+		if defs, ok := schema["$defs"]; ok {
+			test["$defs"] = defs
+		}
+		if check, err := resolve(test); err == nil && wireValid(check, args) {
+			then, _ := schema["then"].(map[string]any)
+			return missing(then["required"])
+		}
+	}
+	return ""
 }
 
 // WithSelectorRoute binds a provider's environment, device and dimension selectors to

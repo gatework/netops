@@ -162,7 +162,7 @@ func (p ReviewPage) render(w io.Writer, module string, o reviewOptions) error {
 	for _, r := range p.Reports {
 		coverage.Reports = append(coverage.Reports, Report{Module: r.Module, Gaps: r.Gaps})
 	}
-	coverage.renderGaps(&b)
+	coverage.renderGaps(&b, gapLabels())
 	for _, src := range p.Reports {
 		if src.RequestedSubjectKey != "" {
 			fmt.Fprintf(&b, "  %s 未核验对象 %s\n", src.Module, src.RequestedSubjectKey)

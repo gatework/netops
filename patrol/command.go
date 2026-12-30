@@ -80,14 +80,12 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 	f.BoolVar(&o.Issues, "issues", false, "显示异常、差异和缺证")
 	f.BoolVar(&o.Changes, "changes", false, "仅新增、恶化、改善、复核通过，排除持续与待核")
 	f.StringSliceVar(&o.Change, "change", nil, "限定变化类型，可用逗号分隔。持续异常用 persistent，新增和恶化用 new,worse")
-	f.StringVar(&o.Rule, "rule", "", "按 --detail 输出的规则 ID 精确筛选")
+	f.StringVar(&o.Rule, "rule", "", "按巡检行中的规则 ID 精确筛选")
 	cli.SetChoices(f.Lookup("change"), changeTypes...)
 	c.MarkFlagsMutuallyExclusive("changes", "change")
 	addExamples(c, module)
 	f.BoolVar(&o.FailuresOnly, "failures-only", false, "仅显示确认异常")
-	f.BoolVar(&o.Detail, "detail", false, "附上来源和证据引用，默认每页 50 项")
-	f.IntVar(&o.Limit, "limit", 10, "每页 1 到 100 项")
-	f.StringVar(&o.Cursor, "cursor", "", "同范围上一页的续读标识")
+	addPageFlags(c, &o)
 	c.MarkFlagsMutuallyExclusive("issues", "failures-only")
 	c.MarkFlagsRequiredTogether("before", "after")
 	cli.SetCommandScope(c, "offline_read", "environment")
@@ -125,6 +123,15 @@ func command(module string, sources []Provider, layout bootstrap.Env) *cobra.Com
 	return c
 }
 
+func addPageFlags(c *cobra.Command, o *Options) {
+	f := c.Flags()
+	f.BoolVar(&o.Detail, "detail", false, "附上来源和证据引用，默认每页 50 项")
+	f.BoolVar(&o.Detail, "details", false, "同 --detail")
+	_ = f.MarkHidden("details")
+	f.IntVar(&o.Limit, "limit", 10, "每页 1 到 100 项")
+	f.StringVar(&o.Cursor, "cursor", "", "同范围上一页的续读标识")
+}
+
 func addExamples(c *cobra.Command, module string) {
 	if module == "bam" {
 		c.Long += "\n关注清单偏移用 --failures-only。普通 DNS 查询只展示最近观测，需固定两份快照才能比较。"
@@ -139,6 +146,15 @@ func addExamples(c *cobra.Command, module string) {
 
 func gapLabels() map[string]string {
 	labels := map[string]string{
+		"masked_policy":                   "标准参数已遮蔽，不能比较历史变化",
+		"missing_policy":                  "缺少可核对的策略依据",
+		"missing_freshness":               "缺少有效的观测时间或时效要求",
+		"future_evidence":                 "观测时间晚于巡检时间",
+		"missing_observation":             "缺少观测引用",
+		"no_applicable_checks":            "没有可用于判定合规的检查项",
+		"object_unobserved":               "缺少前后两次的同对象观测",
+		"duplicate_outcome":               "同一对象存在重复判定",
+		"not_assessed":                    "未完成评估",
 		"regular_pair_unverified":         "没有两份可核验的常规巡检回执，变化待核",
 		"source_unavailable":              "无法核验来源",
 		"comparison_unavailable":          "缺少可比数据",
@@ -233,8 +249,7 @@ func addReviewLabels(labels map[string]string) {
 	}
 }
 
-func (p Page) renderGaps(b *strings.Builder) int {
-	reasons := gapLabels()
+func (p Page) renderGaps(b *strings.Builder, reasons map[string]string) int {
 	gapped := 0
 	for _, r := range p.Reports {
 		if len(r.Gaps) > 0 {
@@ -258,7 +273,8 @@ func (p Page) renderGaps(b *strings.Builder) int {
 func (p Page) render(w io.Writer, o Options) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "日常巡检 · %s · 仅当前授权范围\n", p.Environment)
-	gapped := p.renderGaps(&b)
+	reasons := gapLabels()
+	gapped := p.renderGaps(&b, reasons)
 	fmt.Fprintf(&b, "证据缺口 %d 个模块 · 确认异常 %d · 差异 %d · 待核对象 %d · 已证变化 %d · 筛选命中 %d\n", gapped, p.Failures, p.Differences, p.Unknown, p.Changes, p.Matched)
 	for _, r := range p.Reports {
 		fmt.Fprintf(&b, "%-10s 检查 %d 项", r.Module, r.Checked)
@@ -268,26 +284,27 @@ func (p Page) render(w io.Writer, o Options) error {
 		if r.Selection != "" {
 			fmt.Fprintf(&b, "  %s", term.SingleLine(r.Selection))
 		}
+		if len(r.CheckCounts) > 0 {
+			fmt.Fprintf(&b, "  已豁免 %d  策略停用 %d  不适用 %d  不支持 %d", r.CheckCounts["waived"],
+				r.CheckCounts["disabled"], r.CheckCounts["not_applicable"], r.CheckCounts["unsupported"])
+		}
 		if o.Detail || r.After != "" {
 			ids := r.After
 			if r.Before != "" {
 				ids = r.Before + " → " + ids
 			}
-			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(r.Source), term.SingleLine(ids))
+			source := r.Source
+			switch source {
+			case "frozen_evaluation":
+				source = "原评估"
+			case "current_policy_replay":
+				source = "按当前策略重算"
+			}
+			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(source), term.SingleLine(ids))
 		}
 		b.WriteByte('\n')
 	}
-	labels := map[string]string{"critical": "严重", "high": "高", "medium": "中", "low": "低", "info": "信息", "new": "新增", "persistent": "持续", "worse": "恶化", "improved": "改善", "resolved": "复核通过", "unchanged": "未变化", "incomparable": "变化待核", "fail": "异常", "unknown": "待核", "difference": "差异", "pass": "通过"}
-	for _, item := range p.Items {
-		fmt.Fprintf(&b, "%s  %s  %s  %s  %s  %s  %s", labels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), labels[item.Status], labels[item.Change], term.SingleLine(item.Summary))
-		if item.Impact > 0 {
-			fmt.Fprintf(&b, "  涉及 %d %s", item.Impact, term.SingleLine(item.Unit))
-		}
-		if o.Detail {
-			fmt.Fprintf(&b, "  %s  %s", term.SingleLine(item.Rule), term.SingleLine(strings.Join(item.Evidence, ",")))
-		}
-		b.WriteByte('\n')
-	}
+	p.renderItems(&b, o, reasons)
 	if len(p.Items) == 0 && gapped > 0 {
 		b.WriteString("下一步  先核对巡检范围和本地采集记录，证据不足时不能判定正常。\n")
 	}
@@ -299,15 +316,48 @@ func (p Page) render(w io.Writer, o Options) error {
 	return err
 }
 
+func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]string) {
+	labels := map[string]string{"critical": "严重", "high": "高", "medium": "中", "low": "低", "info": "信息", "new": "新增", "persistent": "持续", "worse": "恶化", "improved": "改善", "resolved": "复核通过", "unchanged": "未变化", "incomparable": "变化待核", "fail": "异常", "unknown": "待核", "difference": "差异", "pass": "通过"}
+	for index, item := range p.Items {
+		fmt.Fprintf(b, "[%d]  %s  %s  %s  %s  %s  %s  %s  %s", index+1, labels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), term.SingleLine(item.Rule), labels[item.Status], labels[item.Change], term.SingleLine(item.Summary))
+		if o.Detail && item.CheckStatus != "" {
+			if reason := reasons[item.Reason]; reason != "" {
+				fmt.Fprintf(b, "  %s", reason)
+			}
+		}
+		if item.Impact > 0 {
+			fmt.Fprintf(b, "  涉及 %d %s", item.Impact, term.SingleLine(item.Unit))
+		}
+		if o.Detail && len(item.Evidence) > 0 {
+			fmt.Fprintf(b, "  证据 %s", term.SingleLine(strings.Join(item.Evidence, ",")))
+		}
+		b.WriteByte('\n')
+	}
+}
+
 func (p Page) renderFollowUp(b *strings.Builder, o Options) {
+	// Pin the actual visible object, including when it is not the first item.
+	for index, item := range p.Items {
+		if _, ok := p.inspection(item); ok {
+			p.renderInspection(b, item, index+1)
+			if !o.Detail {
+				break
+			}
+		}
+	}
 	if len(p.Items) > 0 && !o.Detail {
 		i := p.Items[0]
 		args := []string{i.Module, "patrol", "--environment", p.Environment, "--detail"}
 		if i.Module == "fabric" && i.Region != "" {
 			args = append(args, "--fabric", i.Region)
 		}
-		if o.Before != "" {
+		if r, ok := p.sourceReport(i.Module); ok && r.Before != "" && r.After != "" {
+			args = append(args, "--before", r.Before, "--after", r.After)
+		} else if o.Before != "" {
 			args = append(args, "--before", o.Before, "--after", o.After)
+		} else if i.Module == "baseline" || i.PatrolRef != "" {
+			// A single unpaired batch cannot be pinned using the pair-only flags.
+			return
 		}
 		if o.FailuresOnly {
 			args = append(args, "--failures-only")
@@ -323,7 +373,7 @@ func (p Page) renderFollowUp(b *strings.Builder, o Options) {
 		if o.Changes {
 			args = append(args, "--changes")
 		}
-		fmt.Fprintf(b, "下一步  %s\n", term.ShellCommand(args))
+		fmt.Fprintf(b, "查看模块详情  %s\n", term.ShellCommand(args))
 	}
 
 }
@@ -404,7 +454,7 @@ func operation(module string, sources []Provider, bound string) operator.Operati
 		if err != nil {
 			return nil, err
 		}
-		return p.document(ctx, module), nil
+		return p.operationDocument(ctx, module, bound == ""), nil
 	}
 	return op.WithResultVersions(1)
 }
