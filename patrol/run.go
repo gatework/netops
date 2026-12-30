@@ -1,0 +1,367 @@
+package patrol
+
+import (
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/gatework/netops/v2/assess"
+	"github.com/gatework/netops/v2/bootstrap"
+	"github.com/gatework/netops/v2/operator"
+	"github.com/gatework/netops/v2/store/environment"
+	"github.com/gatework/netops/v2/term"
+)
+
+// Provider binds a domain's offline reader. The aggregate never calls a CLI runner.
+type Provider struct {
+	Module string
+	Read   Source
+}
+
+// Options selects an inspection. Pagination is over the filtered, ranked scope.
+type Options struct {
+	Environment  string   `json:"environment,omitempty"`
+	Module       string   `json:"module,omitempty"`
+	Region       string   `json:"region,omitempty"`
+	Before       string   `json:"before,omitempty"`
+	After        string   `json:"after,omitempty"`
+	Issues       bool     `json:"issues,omitempty"`
+	Change       []string `json:"change,omitempty"`
+	Rule         string   `json:"rule,omitempty"`
+	Changes      bool     `json:"changes,omitempty"`
+	FailuresOnly bool     `json:"failures_only,omitempty"`
+	Detail       bool     `json:"detail,omitempty"`
+	Limit        int      `json:"limit,omitempty"`
+	Cursor       string   `json:"cursor,omitempty"`
+}
+
+// Page separates authorized coverage from the visible slice of prioritized findings.
+type Page struct {
+	Environment string    `json:"environment"`
+	Scope       string    `json:"scope"`
+	AsOf        time.Time `json:"as_of"`
+	Reports     []Report  `json:"reports"`
+	Total       int       `json:"total"`
+	Matched     int       `json:"matched"`
+	Failures    int       `json:"failures"`
+	Changes     int       `json:"changes"`
+	Unknown     int       `json:"unknown"`
+	Differences int       `json:"differences"`
+	Items       []Item    `json:"items"`
+	NextCursor  string    `json:"next_cursor,omitempty"`
+}
+
+type accessKey struct{}
+
+// Access projects a source using the exact same policy as its direct operation.
+type Access func(context.Context, string) (context.Context, bool)
+
+// WithAccess binds a per-request, fail-closed projection to aggregate reads.
+func WithAccess(ctx context.Context, a Access) context.Context {
+	return context.WithValue(ctx, accessKey{}, a)
+}
+
+func (o Options) valid(module string) bool {
+	if o.Changes && len(o.Change) > 0 || len(o.Change) > len(changeTypes) {
+		return false
+	}
+	for _, state := range o.Change {
+		if !slices.Contains(changeTypes, state) {
+			return false
+		}
+	}
+	return o.Limit >= 0 && o.Limit <= 100 && !(o.Issues && o.FailuresOnly) &&
+		(o.Before == "") == (o.After == "") && (o.Before == "" || o.Before != o.After && (module != "netops" || o.Module != "")) &&
+		(o.Region == "" || module == "fabric" || module == "netops" && o.Module == "fabric")
+}
+
+func run(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, assistant bool) (Page, error) {
+	if !opts.valid(module) {
+		return Page{}, operator.ErrArguments
+	}
+	layout, name, profile, path, err := resolve(ctx, module, layout, opts)
+	if err != nil {
+		return Page{}, err
+	}
+	now := time.Now().UTC()
+	page := Page{AsOf: now, Environment: name, Scope: "authorized", Items: []Item{}}
+	access, _ := ctx.Value(accessKey{}).(Access)
+	var all []Item
+	for _, p := range sources {
+		if opts.Module != "" && opts.Module != p.Module {
+			continue
+		}
+		child := ctx
+		if module == "netops" && assistant {
+			if access == nil {
+				return Page{}, operator.ErrDenied
+			}
+			var ok bool
+			child, ok = access(ctx, p.Module)
+			if !ok {
+				continue
+			}
+		}
+		env := layout
+		env.App = p.Module
+		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Assistant: assistant}
+		report, err := inspect(child, p.Read, q)
+		if ctx.Err() != nil {
+			return Page{}, ctx.Err()
+		}
+		if err != nil {
+			if module != "netops" || opts.Module != "" {
+				return Page{}, err
+			}
+			if errors.Is(err, operator.ErrDenied) {
+				continue
+			}
+			report = Report{Module: p.Module, Source: "unavailable", Gaps: []string{"source_unavailable"}}
+		}
+		all = include(&page, report, opts, all)
+	}
+	if len(page.Reports) == 0 {
+		return Page{}, operator.ErrDenied
+	}
+	return page.paginate(ctx, opts, all)
+}
+
+func resolve(ctx context.Context, module string, layout bootstrap.Env, opts Options) (bootstrap.Env, string, *bootstrap.Environment, string, error) {
+	if layout.Environ == nil && layout.Home == "" {
+		layout.Environ = bootstrap.Environ(os.Environ())
+		layout.Home, _ = os.UserHomeDir()
+	}
+	layout.App = module
+	name, source, profile, err := layout.ApplicationEnvironment(ctx, opts.Environment)
+	if err != nil {
+		return layout, "", nil, "", err
+	}
+	if !layout.Managed() && profile == nil {
+		configured := name
+		if source == "default" {
+			configured = ""
+		}
+		profile, err = layout.ReadEnvironment(ctx, opts.Environment, configured)
+		if err != nil {
+			return layout, "", nil, "", err
+		}
+	}
+	path, err := environment.Path(layout.DatabaseTarget(name), name)
+	if err != nil {
+		return layout, "", nil, "", err
+	}
+
+	return layout, name, profile, path, nil
+}
+
+func include(page *Page, report Report, opts Options, all []Item) []Item {
+	for _, item := range report.Items {
+		item.Module = report.Module
+		if !assessSeverity(item.Severity) {
+			item.Severity = "info"
+		}
+		switch item.Status {
+		case "fail":
+			page.Failures++
+		case "difference":
+			page.Differences++
+		case "pass":
+		default:
+			item.Status = "unknown"
+			item.Change = "incomparable"
+			page.Unknown++
+		}
+		changed := isChange(item.Change)
+		if changed {
+			page.Changes++
+		}
+		page.Total++
+		if !opts.matches(item) {
+			continue
+		}
+		all = append(all, item)
+	}
+	report.Items = []Item{}
+	if report.Gaps == nil {
+		report.Gaps = []string{}
+	}
+	page.Reports = append(page.Reports, report)
+	return all
+}
+
+func assessSeverity(name string) bool { _, err := assess.ParseSeverity(name); return err == nil }
+
+func inspect(ctx context.Context, read Source, q Query) (Report, error) {
+	var gaps []string
+	if q.After == "" {
+		q, gaps = scheduled(ctx, q)
+	}
+	r, err := read(ctx, q)
+	if err != nil {
+		return Report{}, err
+	}
+	r.Module = q.Module
+	if r.Source == "" {
+		r.Source = "observation"
+	}
+	if q.After != "" {
+		if r.After != "" && r.After != q.After || r.Before != "" && r.Before != q.Before {
+			return Report{}, operator.ErrArguments
+		}
+		r.Selection = "pinned"
+		if q.Scheduled {
+			r.Selection = q.AfterRound.Job
+		}
+		if r.After == "" || r.Before == "" {
+			r.Comparable = false
+		}
+	} else {
+		r.Comparable = false
+		gaps = append(gaps, "regular_pair_unverified")
+	}
+	if !r.Comparable {
+		for i := range r.Items {
+			r.Items[i].Change = "incomparable"
+		}
+		if len(gaps)+len(r.Gaps) == 0 {
+			gaps = append(gaps, "comparison_unavailable")
+		}
+	}
+	if r.Checked == 0 && len(r.Items) == 0 && len(r.Gaps) == 0 {
+		gaps = append(gaps, "no_observations")
+	}
+	r.Gaps = append(r.Gaps, gaps...)
+	slices.SortFunc(r.Gaps, func(a, b string) int {
+		if a == b {
+			return 0
+		}
+		if a == "last_round_incomplete" {
+			return -1
+		}
+		if b == "last_round_incomplete" {
+			return 1
+		}
+		return cmp.Compare(a, b)
+	})
+	r.Gaps = slices.Compact(r.Gaps)
+	return r, nil
+}
+
+var changeTypes = []string{"new", "worse", "persistent", "resolved", "improved", "unchanged", "incomparable"}
+
+func (o Options) matches(i Item) bool {
+	if len(o.Change) > 0 && !slices.Contains(o.Change, i.Change) || o.Rule != "" && i.Rule != o.Rule {
+		return false
+	}
+	return (!o.Changes || isChange(i.Change)) && (!o.FailuresOnly || i.Status == "fail") && (!o.Issues || i.Status != "pass")
+}
+
+func isChange(v string) bool {
+	switch v {
+	case "new", "worse", "improved", "resolved":
+		return true
+	}
+	return false
+}
+func priority(v Item) int {
+	switch v.Status {
+	case "fail":
+		return 0
+	case "difference":
+		return 1
+	case "unknown":
+		return 2
+	}
+	return 3
+}
+func rank(a, b Item) int {
+	sa, _ := assess.ParseSeverity(a.Severity)
+	sb, _ := assess.ParseSeverity(b.Severity)
+	urgent := func(i Item) int {
+		if i.Change == "new" || i.Change == "worse" {
+			return 0
+		}
+		return 1
+	}
+	return cmp.Or(cmp.Compare(priority(a), priority(b)), cmp.Compare(sb, sa), cmp.Compare(b.Impact, a.Impact), cmp.Compare(urgent(a), urgent(b)),
+		cmp.Compare(a.Module, b.Module), cmp.Compare(a.Region, b.Region), cmp.Compare(a.Subject, b.Subject), cmp.Compare(a.Rule, b.Rule), cmp.Compare(a.Summary, b.Summary))
+}
+
+func (p Page) paginate(ctx context.Context, o Options, items []Item) (Page, error) {
+	slices.SortStableFunc(items, rank)
+	p.Matched = len(items)
+	limit := o.Limit
+	if limit == 0 {
+		limit = 10
+		if o.Detail {
+			limit = 50
+		}
+	}
+	start := 0
+	cursor := o.Cursor
+	o.Cursor = ""
+	// No private data is encoded in the cursor. Reproject before checking it. A
+	// changed policy, scope, selected pair, ranking or evidence invalidates it.
+	if cursor != "" || len(items) > limit {
+		c, _ := operator.CallerFrom(ctx)
+		h := sha256.New()
+		enc := json.NewEncoder(h)
+		if err := enc.Encode([]any{"patrol.v1", p.Environment, c.Actor, c.TokenID, c.PolicyDigest, o, p.Reports, items}); err != nil {
+			return Page{}, err
+		}
+		key := fmt.Sprintf("%x", h.Sum(nil))
+		if cursor != "" {
+			off, sig, ok := strings.Cut(cursor, ".")
+			n, err := strconv.Atoi(off)
+			if !ok || err != nil || n <= 0 || n >= len(items) || sig != pageKey(key, n) {
+				return Page{}, operator.ErrArguments
+			}
+			start = n
+		}
+		if end := min(len(items), start+limit); end < len(items) {
+			p.NextCursor = fmt.Sprintf("%d.%s", end, pageKey(key, end))
+		}
+	}
+	p.Items = append(p.Items, items[start:min(len(items), start+limit)]...)
+	return p, nil
+}
+func pageKey(key string, n int) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key+"/"+strconv.Itoa(n))))
+}
+
+func (p Page) status() string {
+	if p.Unknown > 0 || slices.ContainsFunc(p.Reports, func(r Report) bool { return len(r.Gaps) > 0 }) {
+		return "partial"
+	}
+	if p.Failures > 0 {
+		return "findings"
+	}
+	if p.Differences > 0 {
+		return "needs_review"
+	}
+	return "ok"
+}
+func (p Page) document(ctx context.Context, module string) map[string]any {
+	id := module + ".patrol"
+	issues := []map[string]string{}
+	evidence := []string{}
+	for _, r := range p.Reports {
+		for _, code := range r.Gaps {
+			issues = append(issues, map[string]string{"module": r.Module, "code": code})
+		}
+		for _, ref := range []string{r.Before, r.After} {
+			if ref != "" {
+				evidence = append(evidence, ref)
+			}
+		}
+	}
+	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": []any{}})
+}

@@ -17,6 +17,7 @@ import (
 // Capacity describes physical file sizes separately from logical body usage.
 // Module counts include shared bytes, so they are not additive.
 type Capacity struct {
+	held              map[string]heldUsage
 	MeasuredAt        string           `json:"measured_at,omitempty"`
 	Generation        evidence.Digest  `json:"generation,omitempty"`
 	DatabaseBytes     int64            `json:"database_bytes"`
@@ -147,6 +148,9 @@ func capacity(ctx context.Context, db *sql.DB, path, name string, limit int, ids
 		return nil, err
 	}
 	if err = c.modules(ctx, db); err != nil {
+		return nil, err
+	}
+	if err = c.measureHolds(ctx, db); err != nil {
 		return nil, err
 	}
 	c.DeduplicatedBytes -= c.BodyBytes

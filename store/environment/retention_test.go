@@ -96,6 +96,15 @@ func TestHistoryRotation(t *testing.T) {
 	if err := db.SetHolds(ctx, []env.Hold{otherHold}, true); err != nil {
 		t.Fatal(err)
 	}
+	preview, err := env.PreviewHistory(ctx, path, "lab", policy, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"", "plan", "report"} {
+		if runs, logical := preview.Capacity.HeldUsage(kind); runs != 1 || logical != 6 {
+			t.Fatalf("usage %q: %d, %d", kind, runs, logical)
+		}
+	}
 	check(env.Hold{}, 0, holds[0], true)
 	check(env.Hold{}, 1, otherHold, false)
 	check(env.Hold{Owner: "r"}, 0, otherHold, false)

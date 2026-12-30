@@ -93,52 +93,64 @@ func EvaluatedOutcomes(ctx context.Context, path string, ref CollectionRef, id s
 	}
 	var out []assess.Observation
 	err := Read(ctx, path, func(db *sql.DB) error {
-		var ok bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata,collections WHERE private=1 AND environment=? AND module=? AND collection_id=?)
-`, ref.Environment, ref.Module, ref.ID).Scan(&ok); err != nil {
-			return fmt.Errorf("environment: assessment source: %w", err)
-		}
-		if !ok {
-			return ErrReplayUnavailable
-		}
-		source, args, err := evaluationSource(ctx, db, ref.ID, id)
-		if err != nil {
-			return err
-		}
-		query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at,supporting_at,proofs FROM ` + source
-		if keys != nil {
-			raw, err := json.Marshal(keys)
-			if err != nil {
-				return fmt.Errorf("environment: assessment identities: %w", err)
-			}
-			query += " AND device_key IN (SELECT value FROM json_each(?))"
-			args = append(args, string(raw))
-		}
-		rows, err := db.QueryContext(ctx, query+" ORDER BY device_key,rule,subject", args...)
-		if err != nil {
-			return fmt.Errorf("environment: outcomes: %w", err)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			o, err := readObservation(rows)
-			if err != nil {
-				return err
-			}
-			out = append(out, o)
-		}
-		if err := rows.Err(); err != nil {
-			return fmt.Errorf("environment: outcomes: %w", err)
-		}
-		if len(out) == 0 {
-			if err := checkEmptyEvaluation(ctx, db, ref.ID, id, keys); err != nil {
-				return err
-			}
-			out = []assess.Observation{}
-		}
-		return nil
+		var err error
+		out, err = EvaluatedOutcomesInView(ctx, db, ref, id, keys)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return out, nil
+}
+
+// EvaluatedOutcomesInView replays one exact evaluation in a Read callback.
+// Callers can join two evaluations and their history in a single generation.
+func EvaluatedOutcomesInView(ctx context.Context, db *sql.DB, ref CollectionRef, id string, keys []string) ([]assess.Observation, error) {
+	if keys != nil && len(keys) == 0 {
+		return nil, ErrReplayUnavailable
+	}
+	var out []assess.Observation
+	var ok bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM metadata,collections WHERE private=1 AND environment=? AND module=? AND collection_id=?)
+`, ref.Environment, ref.Module, ref.ID).Scan(&ok); err != nil {
+		return nil, fmt.Errorf("environment: assessment source: %w", err)
+	}
+	if !ok {
+		return nil, ErrReplayUnavailable
+	}
+	source, args, err := evaluationSource(ctx, db, ref.ID, id)
+	if err != nil {
+		return nil, err
+	}
+	query := `SELECT device_key,rule,subject,policy,status,severity,coalesce(observation_id,''),observed_at,supporting_at,proofs FROM ` + source
+	if keys != nil {
+		raw, err := json.Marshal(keys)
+		if err != nil {
+			return nil, fmt.Errorf("environment: assessment identities: %w", err)
+		}
+		query += " AND device_key IN (SELECT value FROM json_each(?))"
+		args = append(args, string(raw))
+	}
+	rows, err := db.QueryContext(ctx, query+" ORDER BY device_key,rule,subject", args...)
+	if err != nil {
+		return nil, fmt.Errorf("environment: outcomes: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		o, err := readObservation(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("environment: outcomes: %w", err)
+	}
+	if len(out) == 0 {
+		if err := checkEmptyEvaluation(ctx, db, ref.ID, id, keys); err != nil {
+			return nil, err
+		}
+		out = []assess.Observation{}
 	}
 	return out, nil
 }

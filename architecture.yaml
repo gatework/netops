@@ -4,6 +4,7 @@
 # through the ops ports, which a transport module (net-connector) implements;
 # netops never imports a transport.
 declared:
+  - ./patrol
   - ./admission
   - ./operator
   - ./operator/replay
