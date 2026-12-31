@@ -228,10 +228,12 @@ func (s *memberSelection) resolve(r cache.Receipt) ([]evidence.Dimension, []stri
 	return s.dims, s.commands, nil
 }
 
-const outputQuery = `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,b.body
- FROM observations o LEFT JOIN private_outputs p USING(observation_id)
- LEFT JOIN bodies b ON b.digest=p.digest AND (?=0 OR p.command IN (SELECT value FROM json_each(?)))
- WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`
+const (
+	outputColumns = `SELECT o.observation_id,o.status,o.sequence,o.command_sha256,o.observed_at,o.body_sha256,o.bytes,p.command,p.prompt,p.prompt_before,p.prompt_after,p.duration_ns,p.failure,`
+	outputTables  = ` FROM observations o LEFT JOIN private_outputs p USING(observation_id) LEFT JOIN bodies b ON b.digest=p.digest`
+	outputMember  = ` WHERE o.collection_id=? AND o.device_key=? ORDER BY o.sequence`
+	outputQuery   = outputColumns + "b.body" + outputTables + ` AND (?=0 OR p.command IN (SELECT value FROM json_each(?)))` + outputMember
+)
 
 func loadMemberFor(ctx context.Context, db historyReader, id, key string, selection *memberSelection) (VerifiedMember, error) {
 	m, err := readMemberHeader(ctx, db, id, key)
@@ -264,7 +266,13 @@ func verifyOutputs(rows *sql.Rows, id, key string, m Member, selection *memberSe
 	var v VerifiedMember
 	scoped := len(commands) > 0 || len(dims) > 0
 	defer rows.Close()
-	var raw []cache.CommandReceipt
+	// Dimensions can share physical commands or include unavailable ones.
+	// Use only a bounded capacity hint, never a source of truth for row count.
+	count := 0
+	for _, d := range m.Receipt.Dimensions {
+		count = min(64, count+len(d.Commands))
+	}
+	raw := make([]cache.CommandReceipt, 0, count)
 	var positions []int
 	for rows.Next() {
 		var cmd cache.CommandReceipt
@@ -273,7 +281,11 @@ func verifyOutputs(rows *sql.Rows, id, key string, m Member, selection *memberSe
 			return v, err
 		}
 		if !scoped || slices.Contains(commands, o.Command) {
-			positions = append(positions, len(raw))
+			if scoped {
+				positions = append(positions, len(raw))
+			} else if len(raw) == 0 {
+				m.Capture.Outputs = slices.Grow(m.Capture.Outputs, count)
+			}
 			m.Capture.Outputs = append(m.Capture.Outputs, o)
 		}
 		raw = append(raw, cmd)
@@ -290,16 +302,23 @@ func verifyOutputs(rows *sql.Rows, id, key string, m Member, selection *memberSe
 			return v, ErrUnattestedCommand
 		}
 	}
-	proofs := make([]cache.CommandReceipt, len(positions))
-	if selection != nil {
-		selection.ids = make([]string, len(positions))
+	proofs := aligned.Proofs
+	if scoped {
+		proofs = make([]cache.CommandReceipt, len(positions))
 	}
-	for i, pos := range positions {
+	if selection != nil {
+		selection.ids = make([]string, len(proofs))
+	}
+	for i := range proofs {
+		pos := i
+		if scoped {
+			pos = positions[i]
+			proofs[i] = aligned.Proofs[pos]
+		}
 		if selection != nil {
 			selection.ids[i] = ObservationID(id, key, pos)
 		}
-		proof := aligned.Proofs[pos]
-		proofs[i] = proof
+		proof := proofs[i]
 		m.Capture.Outputs[i].CollectionID = proof.CollectionID
 		m.Capture.Outputs[i].Identity = proof.Identity
 	}
@@ -354,8 +373,7 @@ func loadOutput(rows *sql.Rows, id, key string, pos int, scoped bool, commands [
 	var o capture.Output
 	var n, size int
 	var observation, status, cmdDigest, digest, at string
-	var before, after *string
-	var body *string
+	var before, after, body sql.NullString
 	if err := rows.Scan(&observation, &status, &n, &cmdDigest, &at, &digest, &size, &o.Command, &o.Prompt, &before, &after, &o.Duration, &o.Failure, &body); err != nil {
 		return o, fmt.Errorf("environment: read command: %w", err)
 	}
@@ -363,20 +381,20 @@ func loadOutput(rows *sql.Rows, id, key string, pos int, scoped bool, commands [
 	if !o.OK() {
 		expected = "failed"
 	}
-	if observation != ObservationID(id, key, pos) || status != expected || n != pos || string(evidence.DigestString(o.Command)) != cmdDigest || (before == nil) != (after == nil) {
+	if observation != ObservationID(id, key, pos) || status != expected || n != pos || string(evidence.DigestString(o.Command)) != cmdDigest || before.Valid != after.Valid {
 		return o, integrityError("observation_integrity_mismatch")
 	}
 	if !scoped || slices.Contains(commands, o.Command) {
-		if body == nil {
+		if !body.Valid {
 			return o, integrityError("observation_body_missing")
 		}
-		o.Raw = *body
+		o.Raw = body.String
 		if size != len(o.Raw) || string(o.Digest()) != digest {
 			return o, integrityError("observation_integrity_mismatch")
 		}
 	}
-	if before != nil {
-		o.RecordedPrompts = &capture.Prompts{Before: *before, After: *after}
+	if before.Valid {
+		o.RecordedPrompts = &capture.Prompts{Before: before.String, After: after.String}
 	}
 	if at != "" {
 		var err error

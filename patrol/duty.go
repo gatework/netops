@@ -37,7 +37,11 @@ func (p Page) renderDuty(b *strings.Builder, o Options, l launcher) {
 	}
 	renderCoverage(b, r)
 	if r.ObservationCoverage == nil && len(r.Gaps) > 0 {
+		b.WriteString("证据缺口  ")
 		p.renderGaps(b, gapLabels())
+		if !r.Comparable && (o.Changes || len(o.Change) > 0) {
+			b.WriteString("缺少可比证据，不能判断新增或恢复。\n")
+		}
 	}
 	if action := p.priorityRead(r, o); action != nil {
 		b.WriteString("下一步  ")
@@ -46,6 +50,8 @@ func (p Page) renderDuty(b *strings.Builder, o Options, l launcher) {
 		d := o
 		d.Detail, d.Cursor = true, ""
 		fmt.Fprintf(b, "下一步  %s\n", d.command(l.forModule(l.module)))
+	} else if len(r.Gaps) > 0 {
+		b.WriteString("下一步  核对当前环境的控制器清单与本地采集记录，再复核无线覆盖范围。\n")
 	}
 	if p.NextCursor != "" {
 		o.Cursor = p.NextCursor

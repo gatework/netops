@@ -2,6 +2,16 @@
 
 `patrol.ReviewCommand` 和 `patrol.ReviewOperation` 复用领域只读来源。来源先执行原授权和范围校验，再按稳定对象、规则、区域和实采时钟投影。配置、运行、业务结果分别判定。未提供完整的同目标端到端证据时，业务保留 `not_verified`。内部身份和核验字段不进入旧版巡检输出。
 
+### 巡检到交接
+
+省略范围时按默认值读取。明确给出的环境、模块、区域、工单、对象、规则、固定批次与游标不得为空。固定批次成对提供，缺少一轮时保留最近可核验观测和缺口。
+
+在 `patrol` 和 `review` 的 JSON 中，用 `result.handoffs` 关联可见行和复核动作。每条的 `item_index` 指向本页 `result.items`，`action_index` 指向外层 `next_actions`，均从零开始。模式 `fixed` 表示原两批，`latest` 表示另查同一对象的近期观测。没有映射的行不能凭位置猜测动作。巡检每页最多给出十个固定复核动作，保留领域的 `next_action` 和原生证据下钻。
+
+`netops review --case dns` 只查该工单的授权来源。工单与 `--module`、`--fabric`、`--before`、`--after` 互斥。只复核指定对象时可重复使用 `--pin '模块=前批,后批,对象标识[,basis]'`，最多六个。对象标识为原复核动作中的 64 位小写十六进制 `subject_key`。MCP 使用数组 `pins`。不要手工构造标识或跨身份传递。
+
+BAM 和 Firemon 的固定复核动作会在可核验时携带 `basis`。原观测和判定条件均匹配时标记 `matched_conditions`。若条件不符，保留 `review_basis_changed` 缺口并停止，不能自动去掉依据重试。旧请求和主动按当前条件重评的结果显示 `current_conditions`。判定依据仅用于一致性核对，不能授权读取，也不能让过期证据恢复有效。
+
 网络运维工具的厂商无关内核：设备清单、配置解析、批量采集与缓存、配置备份与比对、合规检查、受控变更（规划、审批、分波下发、健康门禁、回滚）。
 
 `fabric`（数据中心）与 `wireless`（无线控制器）等工具在其上实现领域模型、厂商语法和规则目录。设备交互由 [net-connector](https://github.com/gatework/net-connector) 实现 `ops` 端口，netops 本身不依赖它。

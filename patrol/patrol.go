@@ -11,6 +11,8 @@ import (
 // Query is resolved once per invocation. Before/After are immutable module-native IDs.
 // For an unverified latest observation they are empty and the source must not infer a change.
 type Query struct {
+	basis                                             string
+	decisionAt                                        time.Time
 	SubjectKey                                        string // Optional scope of a single review, never an authorization grant.
 	Review                                            bool   // Include domain evidence for the read-only review projection.
 	Environment, Module, Before, After, Region, Focus string
@@ -45,6 +47,7 @@ type Round struct {
 
 // Report covers the requested scope. Checked counts inspected objects, not findings.
 type Report struct {
+	newer               []Round        // Confirmed later receipts in other cadences, outside this comparison.
 	Breakdown           []Count        `json:"breakdown,omitempty"`
 	ObservationCoverage *Coverage      `json:"coverage,omitempty"`
 	NextAction          *NextAction    `json:"next_action,omitempty"`
@@ -82,6 +85,13 @@ type History struct {
 
 // Item is a projected, terminal-safe issue. No raw captures, command text or credentials.
 type Item struct {
+	basis string
+	// DecisionInputs represents normalized criteria outside the archived observations.
+	// It may contain private facts, so it never enters the wire projection directly.
+	DecisionInputs   string      `json:"-"`
+	EvaluatedAt      time.Time   `json:"-"` // The actual evaluation instant for scheduled rules.
+	DecisionMode     string      `json:"decision_mode,omitempty"`
+	reviewKey        string      // Scoped only after a unique identity and an actual pair have been verified.
 	HistoryDeviceKey string      `json:"-"`
 	HistoryObjectKey string      `json:"-"`
 	Topics           []string    `json:"-"`

@@ -15,7 +15,6 @@ import (
 
 	"github.com/gatework/netops/v2/bootstrap"
 	"github.com/gatework/netops/v2/evidence"
-	"github.com/gatework/netops/v2/operator"
 	"github.com/gatework/netops/v2/store/disk"
 	"github.com/gatework/netops/v2/store/environment"
 )
@@ -163,7 +162,7 @@ type schedulePlan struct {
 // A missing or skipped round only qualifies its own cadence in review. Legacy
 // patrol retains its original single-pair selection and aggregate gap list.
 func scheduledPairs(ctx context.Context, q Query) schedulePlan {
-	if operator.DeviceAuthorization(ctx) != nil && ctx.Value(scheduleKey{}) != q.Module || q.Module == "bam" || !q.Layout.Managed() {
+	if !scheduleAllowed(ctx, q.Module) || q.Module == "bam" || !q.Layout.Managed() {
 		return schedulePlan{}
 	}
 	l := q.Layout
@@ -176,18 +175,8 @@ func scheduledPairs(ctx context.Context, q Query) schedulePlan {
 		return schedulePlan{allGaps: []string{"invalid_receipt"}}
 	}
 	var plan schedulePlan
-	var scope string
-	var project, local bootstrap.SchedulePeriods
-	if q.Profile != nil {
-		project = q.Profile.Schedule().SchedulePeriods
-		if m := q.Profile.Collect.Modules[q.Module].Schedule; m != nil {
-			local = m.SchedulePeriods
-			if m.All || len(m.Select) > 0 {
-				scope = string(ScheduleScope(q.Environment, q.Module, m))
-			}
-		}
-	}
-	for _, class := range classes(q.Module, local, project) {
+	scope, cadences := q.scheduleClasses()
+	for _, class := range cadences {
 		pair, missing := scheduleClassPair(ctx, q, paths.Jobs(), scope, class, len(plan.choices) == 0 || q.Review)
 		plan.allGaps = append(plan.allGaps, missing...)
 		if pair.After != "" {
@@ -246,6 +235,21 @@ func ScheduleScope(environment, module string, local *bootstrap.ModuleSchedule) 
 	return evidence.NewHasher("schedule-scope-v1").
 		String("environment", environment).String("module", module).
 		Bool("all", local.All).Set("select", clauses).Sum()
+}
+
+func (q Query) scheduleClasses() (string, []string) {
+	var scope string
+	var project, local bootstrap.SchedulePeriods
+	if q.Profile != nil {
+		project = q.Profile.Schedule().SchedulePeriods
+		if m := q.Profile.Collect.Modules[q.Module].Schedule; m != nil {
+			local = m.SchedulePeriods
+			if m.All || len(m.Select) > 0 {
+				scope = string(ScheduleScope(q.Environment, q.Module, m))
+			}
+		}
+	}
+	return scope, classes(q.Module, local, project)
 }
 
 func classes(module string, local, project bootstrap.SchedulePeriods) []string {

@@ -93,13 +93,46 @@ func ReadSQLite(ctx context.Context, path string, query func(*sql.DB) error) err
 	return readErr
 }
 
+// modernc's read-only VFS seeks before each page read. Keep that cursor
+// on a per-open SectionReader so page reads use ReadAt without an OS seek.
+// The underlying FS still enforces os.Root path rules. No pages are cached.
+type pageFS struct{ fs.FS }
+
+func (p pageFS) Stat(name string) (fs.FileInfo, error) { return fs.Stat(p.FS, name) }
+
+func (p pageFS) Open(name string) (fs.File, error) {
+	file, err := p.FS.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return nil, errors.Join(err, file.Close())
+	}
+	at, ok := file.(io.ReaderAt)
+	if !ok || !info.Mode().IsRegular() {
+		return nil, errors.Join(fs.ErrInvalid, file.Close())
+	}
+	// A growing WAL invalidates the generation in ReadSQLite. Never extend
+	// this handle's view to include later appends.
+	return &pageFile{File: file, cursor: io.NewSectionReader(at, 0, info.Size())}, nil
+}
+
+type pageFile struct {
+	fs.File
+	cursor *io.SectionReader
+}
+
+func (f *pageFile) Read(p []byte) (int, error)                { return f.cursor.Read(p) }
+func (f *pageFile) Seek(off int64, whence int) (int64, error) { return f.cursor.Seek(off, whence) }
+
 func readView(ctx context.Context, path string, noWAL bool, query func(*sql.DB) error) (err error) {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
 		return fmt.Errorf("sqlite: open data directory: %w", err)
 	}
 	defer func() { err = errors.Join(err, root.Close()) }()
-	name, view, err := vfs.New(root.FS())
+	name, view, err := vfs.New(pageFS{root.FS()})
 	if err != nil {
 		return fmt.Errorf("sqlite: register read-only view: %w", err)
 	}

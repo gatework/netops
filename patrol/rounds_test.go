@@ -87,17 +87,17 @@ func TestRegularEvidenceSelection(t *testing.T) {
 	for _, job := range []string{"fabric.runtime", "fabric.fast"} {
 		recordRound(t, q, Round{Environment: "lab", Job: job, At: q.Now.Add(-time.Minute), State: "failed", Scope: scope})
 	}
-	pair, gaps := scheduled(ctx, q)
+	pair, gaps, _ := scheduled(ctx, q, true)
 	if !pair.Scheduled || pair.Before != "one" || pair.After != "two" || !slices.Contains(gaps, "last_round_incomplete") || !slices.Contains(gaps, "incomplete_fast") {
 		t.Fatal(pair.Before, pair.After, gaps)
 	}
 	restricted := operator.Operation{}.WithDeviceAuthorization(ctx, func(string, device.Device) bool { return false })
-	if p, g := scheduled(restricted, q); p.Scheduled || len(g) > 0 {
+	if p, g, _ := scheduled(restricted, q, true); p.Scheduled || len(g) > 0 {
 		t.Fatal("revealed restricted receipts", g)
 	}
 	local.All = false
 	local.Select = []string{"site=other"}
-	if p, g := scheduled(ctx, q); p.Scheduled || !slices.Contains(g, "scope_changed") {
+	if p, g, _ := scheduled(ctx, q, true); p.Scheduled || !slices.Contains(g, "scope_changed") {
 		t.Fatal("compared old scope", g)
 	}
 }
@@ -145,6 +145,10 @@ func TestReadReviewRegularCadences(t *testing.T) {
 	if err != nil || len(reports) != 2 || len(rows) != 1 || rows[0].Runtime.Status != "fail" || rows[0].After != "f2" {
 		t.Fatal("latest regular observation", reports, rows, err)
 	}
+	actions := (ReviewPage{Items: rows}).actions("fabric", reviewOptions{}, false)
+	if len(actions) != 1 || actions[0]["arguments"].(object)["after"] != "f2" {
+		t.Fatal("same object in independent cadences lost its selected pair", actions)
+	}
 
 	reports, rows, err = readReview(t.Context(), q, func(ctx context.Context, choice Query) (Report, error) {
 		r, err := read(ctx, choice)
@@ -154,6 +158,10 @@ func TestReadReviewRegularCadences(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Runtime.Status != "not_verified" || rows[0].Change != "incomparable" ||
 		!slices.Contains(rows[0].Runtime.Gaps, "conflicting_observations") {
 		t.Fatal("contradictory observations", reports, rows, err)
+	}
+	if rows[0].Historical != "unknown" || rows[0].Before != "" || rows[0].After != "" || rows[0].canReplay ||
+		len(reports) != 2 || reports[0].After == "" || reports[1].After == "" || reports[1].Comparable {
+		t.Fatal("conflicting observations must keep both sources without picking a handoff", reports, rows)
 	}
 
 	scope := ScheduleScope(q.Environment, q.Module, q.Profile.Collect.Modules[q.Module].Schedule)
@@ -197,6 +205,61 @@ func TestReviewMissingBatchDoesNotMaskOtherCadence(t *testing.T) {
 	for _, report := range reports {
 		if slices.Contains(report.Gaps, "round_unavailable") != (report.Selection == "fabric.runtime") {
 			t.Fatal("wrong source of missing evidence", report)
+		}
+	}
+}
+
+func TestReviewNewerCadenceNeedsObjectEvidence(t *testing.T) {
+	t.Parallel()
+	q, save := regularEvidence(t)
+	save("fabric.runtime", "r1", 10)
+	save("fabric.runtime", "r2", 8)
+	save("fabric.fast", "f1", 6)
+	save("fabric.fast", "f2", 4)
+	for _, status := range []string{"pass", "fail"} {
+		read := func(_ context.Context, c Query) (Report, error) {
+			r := Report{Checked: 1, Comparable: true, Before: c.Before, After: c.After, ObservedAt: c.AfterRound.At.Add(time.Second)}
+			if c.After == "r2" {
+				r.Items = []Item{{Identity: "leaf", Rule: "membership", Layer: "runtime", Status: status, Dimensions: []string{"member"}}}
+			}
+			return r, nil
+		}
+		_, items, err := readReview(t.Context(), q, read)
+		if err != nil || len(items) != 1 {
+			t.Fatal("historical observation lost", items, err)
+		}
+		v := items[0]
+		if v.Historical != status || v.Runtime.Status != "not_verified" || !slices.Contains(v.Runtime.Gaps, "newer_round_unmatched") || v.After != "r2" || v.active() || v.Change != "incomparable" {
+			t.Fatal("unmatched later round changed history or implied current state", v)
+		}
+	}
+}
+
+func TestReviewUnrelatedCadenceKeepsVerdict(t *testing.T) {
+	t.Parallel()
+	at := time.Now().UTC()
+	q := Query{Module: "fabric", AfterRound: Round{Scope: "a", Job: "fabric.runtime", Finished: at, Collection: "runtime"}}
+	next := Round{Scope: "a", Job: "fabric.fast", At: at.Add(time.Minute), Collection: "fast", Dimensions: []string{"interface"}}
+	for _, kind := range []string{"different_scope", "different_dimension", "overlap", "same_batch", "unknown_dimensions"} {
+		r := next
+		i := Item{Layer: "runtime", Dimensions: []string{"interface"}}
+		switch kind {
+		case "different_scope":
+			r.Scope = "b"
+		case "different_dimension":
+			i.Dimensions = []string{"interface", "config"}
+		case "overlap":
+			r.At = at
+		case "same_batch":
+			r.Collection = "runtime"
+		case "unknown_dimensions":
+			i.Dimensions = nil
+		}
+		plan := schedulePlan{choices: []scheduleChoice{{query: Query{AfterRound: r}}}}
+		v := ReviewItem{Runtime: Verdict{Status: "fail"}}
+		plan.qualifyCurrent(q, i, &v)
+		if !v.active() {
+			t.Error("unrelated evidence obscured failure", kind)
 		}
 	}
 }

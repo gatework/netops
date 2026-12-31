@@ -53,11 +53,11 @@ func TestAuthorizedScopeAndUnverifiedPair(t *testing.T) {
 		}},
 		{Module: "fabric", Read: func(context.Context, Query) (Report, error) { t.Fatal("denied source was read"); return Report{}, nil }},
 	}
-	if _, err := run(t.Context(), "netops", providers, l, Options{}, true); !errors.Is(err, operator.ErrDenied) {
+	if _, err := run(t.Context(), "netops", providers, l, Options{}, runMode{assistant: true, handoff: true}); !errors.Is(err, operator.ErrDenied) {
 		t.Fatal(err)
 	}
 	ctx := WithAccess(t.Context(), func(c context.Context, m string) (context.Context, bool) { return c, m == "swtele" })
-	p, err := run(ctx, "netops", providers, l, Options{Changes: true}, true)
+	p, err := run(ctx, "netops", providers, l, Options{Changes: true}, runMode{assistant: true, handoff: true})
 	if err != nil || len(p.Reports) != 1 || p.Reports[0].Comparable || p.status() != "partial" || p.Changes != 0 || p.Matched != 0 || p.Failures != 1 {
 		t.Fatal(p, err)
 	}
@@ -90,13 +90,13 @@ func TestBoundedReceiptsAndInterruptions(t *testing.T) {
 	if err != nil || len(rows) != 32 || rows[0].State != "failed" || rows[1].At.Equal(r.At) {
 		t.Fatal(len(rows), err)
 	}
-	if _, g := scheduled(ctx, q); !slices.Contains(g, "last_round_incomplete") {
+	if _, g, _ := scheduled(ctx, q, true); !slices.Contains(g, "last_round_incomplete") {
 		t.Fatal(g)
 	}
 	if err := os.WriteFile(roundPath(dir, r.Job), []byte("{}"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, g := scheduled(ctx, q); !slices.Contains(g, "invalid_receipt") {
+	if _, g, _ := scheduled(ctx, q, true); !slices.Contains(g, "invalid_receipt") {
 		t.Fatal(g)
 	}
 }
@@ -205,7 +205,7 @@ func TestPatrolDetailsHiddenAlias(t *testing.T) {
 	if enabled, err := cmd.Flags().GetBool("detail"); !enabled || err != nil {
 		t.Fatal(enabled, err)
 	}
-	props := operation("baseline", nil, "").InputSchema["properties"].(object)
+	props := operation("baseline", nil, "", false).InputSchema["properties"].(object)
 	if props["details"] != nil || props["detail"] == nil {
 		t.Fatal("alias changed API")
 	}

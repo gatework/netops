@@ -26,11 +26,22 @@ func OpenPinnedBatch(ctx context.Context, db *sql.DB, ref CollectionRef) (*Pinne
 	if err := privateScope(ctx, db, ref); err != nil {
 		return nil, err
 	}
+	// The driver copies blobs into []byte and Scan copies them again for
+	// string fields. SQLite casts a blob byte-for-byte only in a UTF-8 DB.
+	// Keep the blob path for other encodings. Both verify length and digest.
+	var encoding string
+	if err := db.QueryRowContext(ctx, "PRAGMA encoding").Scan(&encoding); err != nil {
+		return nil, err
+	}
+	body := "b.body"
+	if encoding == "UTF-8" {
+		body = "CAST(b.body AS TEXT)"
+	}
 	header, err := db.PrepareContext(ctx, headerQuery)
 	if err != nil {
 		return nil, err
 	}
-	outputs, err := db.PrepareContext(ctx, outputQuery)
+	outputs, err := db.PrepareContext(ctx, outputColumns+body+outputTables+outputMember)
 	if err != nil {
 		defer header.Close()
 		return nil, err
@@ -55,7 +66,7 @@ func (b *PinnedBatch) Member(ctx context.Context, key string) (VerifiedMember, e
 	if err != nil {
 		return VerifiedMember{}, err
 	}
-	rows, err := b.outputs.QueryContext(ctx, false, "null", b.id, key)
+	rows, err := b.outputs.QueryContext(ctx, b.id, key)
 	if err != nil {
 		return VerifiedMember{}, err
 	}
