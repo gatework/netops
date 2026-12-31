@@ -289,8 +289,8 @@ func saveMember(ctx context.Context, tx *sql.Tx, c Collection, m *Member, proofs
 // provenance claims that cannot be inferred from the raw command bytes.
 func memberDigest(run, key string, device, receipt []byte, prompt string) evidence.Digest {
 	return evidence.NewHasher("environment-member-v2").
-		String("run", run).String("key", key).String("device", string(device)).
-		String("receipt", string(receipt)).String("prompt", prompt).Sum()
+		String("run", run).String("key", key).Bytes("device", device).
+		Bytes("receipt", receipt).String("prompt", prompt).Sum()
 }
 
 func saveDevice(ctx context.Context, tx *sql.Tx, key string, d device.Device, at time.Time) error {

@@ -35,6 +35,23 @@ func ExitCode(err error) (int, bool) {
 
 type object = map[string]any
 
+// An explicitly empty selector must never turn a fixed query into a default one.
+func checkSelectors(cmd *cobra.Command) error {
+	f := cmd.Flags()
+	for _, name := range []string{"environment", "module", "case", "focus", "fabric", "before", "after", "rule", "cursor", "subject-key", "basis"} {
+		if flag := f.Lookup(name); flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
+			return fmt.Errorf("%w: --%s 不能为空，请提供有效值或省略此参数", cli.ErrUsage, name)
+		}
+	}
+	if f.Changed("change") {
+		values, _ := f.GetStringSlice("change")
+		if len(values) == 0 {
+			return fmt.Errorf("%w: --change 不能为空", cli.ErrUsage)
+		}
+	}
+	return nil
+}
+
 func description(module string) string {
 	return map[string]string{
 		"netops":   "日常巡检总览，离线汇总授权域的证据中断、重大变化和优先处理项",
@@ -72,7 +89,7 @@ var wirelessTopics = []string{"ap", "redundancy"}
 func command(module string, sources []Provider, layout bootstrap.Env, prefix ...string) *cobra.Command {
 	var o Options
 	c := &cobra.Command{Use: "patrol", Short: description(module), Args: cobra.NoArgs,
-		Long:    description(module) + "。先看数据范围和时间，再看规则命中、待核实项和变化。只读本地记录，不连接设备、不核销。\n自动比较同范围常规巡检，缺少两轮依据时显示最近观测及缺口。固定复查须同时给出 --before 和 --after。",
+		Long:    description(module) + "。优先看证据中断，再看确认异常与变化。只读本地记录，不连接设备、不核销。\n自动比较同范围常规巡检，缺少两轮依据时显示最近观测及缺口。固定复查须同时给出 --before 和 --after。\n异常和有证据的待核项可用 review 固定原两批复核。--json 每页最多列出 10 条固定复核，另有更新时可单独核对首个对象的最新观测。",
 		Example: "  " + module + " patrol\n  " + module + " patrol --changes --json\n  " + module + " patrol --failures-only --detail"}
 	f := c.Flags()
 	if module == "netops" {
@@ -104,6 +121,9 @@ func command(module string, sources []Provider, layout bootstrap.Env, prefix ...
 	cli.SetCommandScope(c, "offline_read", "environment")
 	cli.SetResultSchema(c, module+".patrol.v1")
 	c.RunE = func(cmd *cobra.Command, _ []string) error {
+		if err := checkSelectors(cmd); err != nil {
+			return err
+		}
 		jsonOutput := resolveOutput(cmd, module, &o)
 		if !o.validFocus(module) {
 			return fmt.Errorf("%w: --focus 可选 ap 或 redundancy，总览需同时指定 --module wireless", cli.ErrUsage)
@@ -111,7 +131,7 @@ func command(module string, sources []Provider, layout bootstrap.Env, prefix ...
 		if o.Limit < 1 || o.Limit > 100 || !o.valid(module) || o.Module != "" && !slices.ContainsFunc(sources, func(p Provider) bool { return p.Module == o.Module }) {
 			return fmt.Errorf("%w: 请核对模块、范围、批次和分页参数", cli.ErrUsage)
 		}
-		p, err := run(cmd.Context(), module, sources, layout, o, false)
+		p, err := run(cmd.Context(), module, sources, layout, o, runMode{handoff: true})
 		if errors.Is(err, operator.ErrArguments) {
 			return fmt.Errorf("%w: 批次、范围或续读标识无效，请重新查询首页", cli.ErrUsage)
 		}
@@ -218,9 +238,7 @@ func gapLabels() map[string]string {
 		"policy_scope_ambiguous":          "策略身份或范围不唯一",
 		"rule_semantics_changed":          "同一规则的判断条件已改变",
 		"conflicting_observations":        "同一时刻的观测互相矛盾",
-		"pinned_object_unavailable":       "原对象不可核验，未切换至最新观测",
-		"before_not_verified":             "未核验前批",
-		"after_not_verified":              "未核验后批",
+		"newer_round_unmatched":           "较新批次覆盖相关维度，未能核对同一对象，请复核新旧批次",
 		"invalid_skip_receipt":            "跳过记录不可核验",
 		"no_pair_fast":                    "快速指标缺少可比的两轮",
 		"no_pair_runtime":                 "运行态缺少可比的两轮",
@@ -278,6 +296,11 @@ func gapLabels() map[string]string {
 
 func addReviewLabels(labels map[string]string) {
 	maps.Copy(labels, map[string]string{
+		"review_basis_changed":         "判定依据或作用范围已变化，无法复盘。核对关注清单、证据和原始判定时刻后另行重评",
+		"ambiguous_object":             "同一批次存在多个匹配对象，停止复核",
+		"pinned_object_unavailable":    "原对象不可核验，未切换至最新观测",
+		"before_not_verified":          "未核验前批",
+		"after_not_verified":           "未核验后批",
 		"no_matching_observation":      "缺少同一对象的观测",
 		"end_to_end_evidence_required": "缺少同目标的有效端到端结果",
 		"missing_reference":            "缺少可追溯的引用",
@@ -331,6 +354,7 @@ func (p Page) render(w io.Writer, o Options, launch launcher) error {
 	o.Environment = p.Environment
 	if !o.Detail && len(p.Reports) == 1 && p.Reports[0].Module == "wireless" {
 		p.renderDuty(&b, o, launch)
+		p.renderFollowUp(&b, launch)
 		_, err := io.WriteString(w, b.String())
 		return err
 	}
@@ -379,6 +403,7 @@ func (p Page) render(w io.Writer, o Options, launch launcher) error {
 	}
 	p.renderNextAction(&b, o, launch)
 	p.renderSchedule(&b, launch)
+	p.renderFollowUp(&b, launch)
 	if p.NextCursor != "" {
 		o.Cursor = p.NextCursor
 		fmt.Fprintf(&b, "下一页  %s\n", o.command(launch.forModule(launch.module)))
@@ -391,6 +416,9 @@ func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]stri
 	for index, item := range p.Items {
 		fmt.Fprintf(b, "[%d]  %s  %s  %s  %s  %s  %s  %s  %s", index+1, itemLabels[item.Severity], item.Module, term.SingleLine(item.Region), term.SingleLine(item.Subject), term.SingleLine(item.Rule), itemLabels[item.Status], itemLabels[item.Change], term.SingleLine(item.Summary))
 		renderAssessment(b, item.Assessment, o.Detail)
+		if item.DecisionMode == "current_conditions" {
+			b.WriteString("  按当前条件重评")
+		}
 		if o.Detail && item.CheckStatus != "" {
 			if reason := reasons[item.Reason]; reason != "" {
 				fmt.Fprintf(b, "  %s", reason)
@@ -434,6 +462,9 @@ func (p Page) renderNextAction(b *strings.Builder, o Options, launch launcher) {
 	}
 	if len(p.Items) > 0 && !o.Detail {
 		i := p.Items[0]
+		if i.reviewKey != "" {
+			return
+		}
 		o.Detail, o.Module, o.Cursor, o.Limit = true, "", "", 0
 		if r, ok := p.sourceReport(i.Module); ok && r.Before != "" && r.After != "" {
 			o.Before, o.After = r.Before, r.After
@@ -444,6 +475,25 @@ func (p Page) renderNextAction(b *strings.Builder, o Options, launch launcher) {
 			o.Region = i.Region
 		}
 		fmt.Fprintf(b, "下一步  %s\n", o.command(launch.forModule(i.Module)))
+	}
+}
+
+func (p Page) renderFollowUp(b *strings.Builder, launch launcher) {
+	module := launch.module
+	for _, r := range p.Reports {
+		for _, round := range r.newer {
+			fmt.Fprintf(b, "提示  %s 有更新回执（%s），本次比较范围未变，需另核同一对象的当前状态。\n", term.SingleLine(round.Job), round.Finished.UTC().Format("2006-01-02 15:04Z"))
+		}
+	}
+	if fixed, latest, links := p.reviewLinks(module, false); len(fixed) > 0 {
+		fmt.Fprintf(b, "下一步  固定原两批复核 [%d]  %s\n", links[0].ItemIndex+1, reviewArgs(launch.forModule(module), fixed[0]))
+		if latest != nil {
+			fmt.Fprintf(b, "核对同一对象的最新观测  %s\n", reviewArgs(launch.forModule(module), latest))
+		}
+		if len(fixed) > 1 {
+			b.WriteString("更多对象请用 --json 查看 next_actions，每页最多 10 条固定复核。\n")
+		}
+		return
 	}
 }
 
@@ -464,7 +514,7 @@ func bindProviders(ops []operator.Operation, module string, read Source, review 
 		env = bound[0]
 	}
 	sources := []Provider{{module, read}}
-	items := []operator.Operation{operation(module, sources, env)}
+	items := []operator.Operation{operation(module, sources, env, review)}
 	if review {
 		items = append(items, reviewOperation(module, sources, nil, env))
 	}
@@ -480,10 +530,10 @@ func bindProviders(ops []operator.Operation, module string, read Source, review 
 
 // OverviewOperation uses host-projected sources only.
 func OverviewOperation(sources []Provider) operator.Operation {
-	return operation("netops", sources, "")
+	return operation("netops", sources, "", true)
 }
 
-func operation(module string, sources []Provider, bound string) operator.Operation {
+func operation(module string, sources []Provider, bound string, review bool) operator.Operation {
 	id := module + ".patrol"
 	token := object{"type": "string", "minLength": 1, "maxLength": 160}
 	props := object{"before": token, "after": token, "limit": object{"type": "integer", "minimum": 1, "maximum": 100}, "cursor": token}
@@ -519,15 +569,20 @@ func operation(module string, sources []Provider, bound string) operator.Operati
 		if err != nil || json.Unmarshal(b, &o) != nil {
 			return nil, operator.ErrArguments
 		}
-		if bound != "" {
-			o.Environment = bound
-		}
-		p, err := run(ctx, module, sources, bootstrap.Env{}, o, true)
+		env, managed, err := invocationEnvironment(ctx, bound, o.Environment)
 		if err != nil {
 			return nil, err
 		}
-		caller, _ := operator.CallerFrom(ctx)
-		return p.document(ctx, module, bound != "" || caller.Managed), nil
+		o.Environment = env
+		p, err := run(ctx, module, sources, bootstrap.Env{}, o, runMode{assistant: true, handoff: review})
+		if err != nil {
+			return nil, err
+		}
+		doc := p.document(ctx, module, managed)
+		if actions, ok := doc["next_actions"].([]object); !review && ok && len(actions) == 0 {
+			doc["next_actions"] = []any{}
+		}
+		return doc, nil
 	}
 	return op.WithResultVersions(1)
 }

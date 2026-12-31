@@ -27,7 +27,7 @@ func TestSelectRoundsUsesRuntimeHistory(t *testing.T) {
 	if s, err := SelectRounds(ctx, q, 5); err != nil || len(s.Rounds) != 0 || !slices.Contains(s.Gaps, "regular_pair_unverified") {
 		t.Fatalf("used a non-runtime pair %+v %v", s, err)
 	}
-	if p, _ := scheduled(ctx, q); !p.Scheduled || p.After != "ledger-fastnew" {
+	if p, _, _ := scheduled(ctx, q, true); !p.Scheduled || p.After != "ledger-fastnew" {
 		t.Fatalf("legacy patrol lost its fast fallback %+v", p)
 	}
 	recordRound(t, q, save("a", 8))

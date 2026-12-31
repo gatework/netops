@@ -25,7 +25,7 @@ func TestFocusBindsScopeAndCursor(t *testing.T) {
 		}}, nil
 	}}
 	o := Options{Module: "wireless", Focus: "ap", Limit: 1}
-	p, err := run(t.Context(), "netops", []Provider{source}, layout, o, false)
+	p, err := run(t.Context(), "netops", []Provider{source}, layout, o, runMode{})
 	if err != nil || p.Failures != 3 || p.NeedsVerification != 1 || p.Matched != 2 || len(p.Items) != 1 || p.NextCursor == "" {
 		t.Fatal(p, err)
 	}
@@ -38,7 +38,7 @@ func TestFocusBindsScopeAndCursor(t *testing.T) {
 		t.Fatal(b.String(), err)
 	}
 	o.Cursor = p.NextCursor
-	second, err := run(t.Context(), "netops", []Provider{source}, layout, o, false)
+	second, err := run(t.Context(), "netops", []Provider{source}, layout, o, runMode{})
 	if err != nil || second.NextCursor != "" || len(second.Items) != 1 || second.Items[0].Subject == p.Items[0].Subject {
 		t.Fatal(second, err)
 	}
@@ -93,5 +93,24 @@ func TestDutyHeadAndDrillDown(t *testing.T) {
 	p.Items, p.Matched = nil, 0
 	if got := text(Options{Changes: true}); !strings.Contains(got, "不能判断新增或恢复") || strings.Contains(got, "没有命中") {
 		t.Fatal(got)
+	}
+}
+
+func TestDutyUnavailableInventory(t *testing.T) {
+	t.Parallel()
+	p := Page{Environment: "lab", Reports: []Report{{Module: "wireless", Gaps: []string{"inventory_unavailable", "regular_pair_unverified"}}}}
+	for _, o := range []Options{{}, {Changes: true}} {
+		var b strings.Builder
+		if err := p.render(&b, o, launcher{"wireless", []string{"wireless"}}); err != nil {
+			t.Fatal(err)
+		}
+		for _, text := range []string{"不能判断健康", "证据缺口", "本地清单不可用", "下一步", "控制器清单"} {
+			if !strings.Contains(b.String(), text) {
+				t.Fatal(b.String())
+			}
+		}
+		if strings.Contains(b.String(), "不能判断新增或恢复") != o.Changes || strings.Contains(b.String(), "没有命中") {
+			t.Fatal(b.String())
+		}
 	}
 }

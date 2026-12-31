@@ -33,6 +33,16 @@ func (h *Hasher) String(key, value string) *Hasher {
 	return h
 }
 
+// Bytes has the same framing as String and does not retain the input.
+func (h *Hasher) Bytes(key string, value []byte) *Hasher {
+	var n [binary.MaxVarintLen64]byte
+	_, _ = h.h.Write(n[:binary.PutUvarint(n[:], uint64(len(key)))])
+	_, _ = h.h.Write([]byte(key))
+	_, _ = h.h.Write(n[:binary.PutUvarint(n[:], uint64(len(value)))])
+	_, _ = h.h.Write(value)
+	return h
+}
+
 // Int adds an integer field.
 func (h *Hasher) Int(key string, value int64) *Hasher {
 	h.write(key, strconv.FormatInt(value, 10))
@@ -66,9 +76,5 @@ func (h *Hasher) Set(key string, values []string) *Hasher {
 func (h *Hasher) Sum() Digest { return Digest(hex.EncodeToString(h.h.Sum(nil))) }
 
 func (h *Hasher) write(key, value string) {
-	var n [binary.MaxVarintLen64]byte
-	for _, s := range [2]string{key, value} {
-		_, _ = h.h.Write(n[:binary.PutUvarint(n[:], uint64(len(s)))])
-		_, _ = h.h.Write([]byte(s))
-	}
+	h.Bytes(key, []byte(value))
 }

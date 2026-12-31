@@ -47,6 +47,8 @@ type Options struct {
 
 // Page separates authorized coverage from the visible slice of prioritized findings.
 type Page struct {
+	Handoffs          []Handoff `json:"handoffs,omitempty"`
+	implicit          bool      // No standalone default profile exists to name explicitly.
 	Environment       string    `json:"environment"`
 	Scope             string    `json:"scope"`
 	AsOf              time.Time `json:"as_of"`
@@ -76,6 +78,11 @@ func (o Options) validFocus(module string) bool {
 	return o.Focus == "" || slices.Contains(wirelessTopics, o.Focus) && (module == "wireless" || module == "netops" && o.Module == "wireless")
 }
 func (o Options) valid(module string) bool {
+	for _, token := range []string{o.Module, o.Region, o.Before, o.After, o.Rule, o.Cursor, o.Environment} {
+		if token != "" && strings.TrimSpace(token) == "" {
+			return false
+		}
+	}
 	if !o.validFocus(module) {
 		return false
 	}
@@ -92,12 +99,19 @@ func (o Options) valid(module string) bool {
 		(o.Region == "" || module == "fabric" || module == "netops" && o.Module == "fabric")
 }
 
-func run(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, assistant bool) (Page, error) {
+// Only providers that opt into review can offer handoffs. Legacy Bind
+// must not read extra receipts or suggest an operation it never registered.
+type runMode struct {
+	assistant, handoff bool
+}
+
+func run(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, mode runMode) (Page, error) {
 	var page Page
 	var all []Item
-	err := walk(ctx, module, sources, layout, opts, assistant, func(child context.Context, q Query, read Source) error {
+	err := walk(ctx, module, sources, layout, opts, mode.assistant, func(child context.Context, q Query, read Source) error {
 		page.AsOf, page.Environment, page.Scope = q.Now, q.Environment, "authorized"
-		report, err := inspect(child, read, q)
+		page.implicit = q.implicitDefault()
+		report, err := inspect(child, read, q, mode.handoff)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
@@ -233,10 +247,11 @@ func include(page *Page, report Report, opts Options, all []Item) []Item {
 
 func assessSeverity(name string) bool { _, err := assess.ParseSeverity(name); return err == nil }
 
-func inspect(ctx context.Context, read Source, q Query) (Report, error) {
+func inspect(ctx context.Context, read Source, q Query, handoff bool) (Report, error) {
 	var gaps []string
+	var newer []Round
 	if q.After == "" && !q.Review {
-		q, gaps = scheduled(ctx, q)
+		q, gaps, newer = scheduled(ctx, q, handoff)
 	}
 	r, err := read(ctx, q)
 	if err != nil {
@@ -261,6 +276,12 @@ func inspect(ctx context.Context, read Source, q Query) (Report, error) {
 		r.Comparable = false
 		gaps = append(gaps, "regular_pair_unverified")
 	}
+	prepare := handoff && q.Before != "" && q.After != ""
+	// A source may reuse its snapshot. Keep per-request changes and caller
+	// keys out of the provider's backing arrays.
+	if !r.Comparable || prepare {
+		r.Items = slices.Clone(r.Items)
+	}
 	if !r.Comparable {
 		for i := range r.Items {
 			r.Items[i].Change = "incomparable"
@@ -272,21 +293,27 @@ func inspect(ctx context.Context, read Source, q Query) (Report, error) {
 	if r.Checked == 0 && len(r.Items) == 0 && len(r.Gaps) == 0 {
 		gaps = append(gaps, "no_observations")
 	}
-	r.Gaps = append(r.Gaps, gaps...)
-	slices.SortFunc(r.Gaps, func(a, b string) int {
-		if a == b {
-			return 0
-		}
-		if a == "last_round_incomplete" {
-			return -1
-		}
-		if b == "last_round_incomplete" {
-			return 1
-		}
-		return cmp.Compare(a, b)
-	})
+	r.Gaps = append(slices.Clone(r.Gaps), gaps...)
+	slices.SortFunc(r.Gaps, rankGap)
 	r.Gaps = slices.Compact(r.Gaps)
+	if prepare {
+		r.newer = newer
+		r.prepareReview(ctx, q)
+	}
 	return r, nil
+}
+
+func rankGap(a, b string) int {
+	if a == b {
+		return 0
+	}
+	if a == "last_round_incomplete" {
+		return -1
+	}
+	if b == "last_round_incomplete" {
+		return 1
+	}
+	return cmp.Compare(a, b)
 }
 
 var changeTypes = []string{"new", "worse", "persistent", "resolved", "improved", "unchanged", "incomparable"}
@@ -430,7 +457,12 @@ func (p Page) bindActions(bound bool) (Page, []*NextAction) {
 
 func (p Page) document(ctx context.Context, module string, bound bool) map[string]any {
 	p, suggestions := p.bindActions(bound)
-	actions := p.nextActions(!bound)
+	actions, latest, links := p.reviewLinks(module, bound)
+	p.Handoffs = links
+	if latest != nil {
+		actions = append(actions, latest)
+	}
+	actions = append(actions, p.nextActions(!bound)...)
 	for _, a := range suggestions {
 		actions = append(actions, object{"operation": a.Operation, "arguments": a.Arguments, "purpose": a.Purpose})
 	}
@@ -440,6 +472,9 @@ func (p Page) document(ctx context.Context, module string, bound bool) map[strin
 	for _, r := range p.Reports {
 		for _, code := range r.Gaps {
 			issues = append(issues, map[string]string{"module": r.Module, "code": code})
+		}
+		for _, round := range r.newer {
+			issues = append(issues, map[string]string{"module": r.Module, "code": "newer_cadence_available", "selection": round.Job, "finished_at": round.Finished.UTC().Format(time.RFC3339Nano), "message": "其他周期有更新回执，本次比较范围未变。复核同一对象后再判断当前状态。"})
 		}
 		for _, ref := range []string{r.Before, r.After} {
 			if ref != "" {

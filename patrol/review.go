@@ -28,6 +28,7 @@ type ReviewCase struct {
 
 type reviewOptions struct {
 	Options
+	Basis      string   `json:"basis,omitempty"`
 	Pins       []string `json:"pins,omitempty"`
 	SubjectKey string   `json:"subject_key,omitempty"`
 	Case       string   `json:"case,omitempty"`
@@ -51,6 +52,10 @@ type Verification struct {
 
 // ReviewItem separates a historical finding from three independent current verdicts.
 type ReviewItem struct {
+	DecisionMode  string    `json:"decision_mode,omitempty"`
+	EvaluatedAt   time.Time `json:"evaluated_at,omitzero"`
+	Basis         string    `json:"basis,omitempty"`
+	canReplay     bool      // Verified in the complete source before merging or slicing.
 	Module        string    `json:"module"`
 	Region        string    `json:"region,omitempty"`
 	Subject       string    `json:"subject"`
@@ -91,6 +96,8 @@ type ReviewSource struct {
 
 // ReviewPage lists authorized results only, without implying fleet-wide health.
 type ReviewPage struct {
+	Handoffs        []Handoff      `json:"handoffs,omitempty"`
+	implicit        bool           // Keep the implicit standalone default on its original resolution path.
 	Environment     string         `json:"environment"`
 	Scope           string         `json:"scope"`
 	Case            string         `json:"case,omitempty"`
@@ -143,13 +150,17 @@ func (q Query) MatchesReview(ctx context.Context, i Item) bool {
 	return !q.Review || q.SubjectKey == "" || subjectKey(ctx, q, i) == q.SubjectKey
 }
 
+func (i Item) keyIdentity(displayOnly bool) string {
+	if i.Identity == "" || displayOnly {
+		return i.Subject
+	}
+	return i.Identity
+}
+
 func subjectKey(ctx context.Context, q Query, i Item) string {
 	// In assistant projections never expose a digest of an unredacted raw label.
-	identity := i.Identity
 	caller, _ := operator.CallerFrom(ctx)
-	if identity == "" || q.Assistant && len(caller.Key) == 0 {
-		identity = i.Subject
-	}
+	identity := i.keyIdentity(q.Assistant && len(caller.Key) == 0)
 	data, _ := json.Marshal([]string{"review.v1", q.Environment, q.Module, i.Region, i.Rule, identity})
 	if q.Assistant && len(caller.Key) > 0 {
 		h := hmac.New(sha256.New, caller.Key)
@@ -192,7 +203,8 @@ func project(ctx context.Context, q Query, r Report, i Item) ReviewItem {
 	}
 	for _, g := range r.Gaps {
 		switch g {
-		case "last_round_incomplete", "scope_changed", "round_unavailable", "invalid_receipt", "latest_incomplete", "observation_unverified", "configuration_stale", "import_time_only":
+		case "last_round_incomplete", "scope_changed", "round_unavailable", "invalid_receipt", "invalid_skip_receipt",
+			"latest_incomplete", "observation_unverified", "configuration_stale", "import_time_only":
 			v.Gaps = append(v.Gaps, g)
 		case "stale_evidence", "invalid_evidence_time":
 			if i.ObservedAt.IsZero() {
@@ -231,6 +243,32 @@ func covers(q Query, i Item) bool {
 		}
 	}
 	return true
+}
+
+// A provider can omit a healthy object from its issue list. If another
+// cadence subsequently covered the same dimensions, absence proves neither
+// persistence nor recovery. Keep the old observation for replay, but require
+// a newer object-level result before presenting a current verdict.
+func (plan schedulePlan) qualifyCurrent(q Query, item Item, v *ReviewItem) {
+	if q.AfterRound.Job == "" || len(item.Dimensions) == 0 {
+		return
+	}
+	for _, other := range plan.choices {
+		newer := other.query.AfterRound
+		if newer.Job == q.AfterRound.Job || newer.Scope != q.AfterRound.Scope ||
+			!newer.follows(q.Module, q.AfterRound) || q.Before != "" && !newer.follows(q.Module, q.BeforeRound) ||
+			!covers(Query{AfterRound: newer}, item) {
+			continue
+		}
+		layer := &v.Configuration
+		if item.Layer == "runtime" {
+			layer = &v.Runtime
+		}
+		layer.Status = "not_verified"
+		layer.Gaps = append(layer.Gaps, "newer_round_unmatched")
+		v.Change = "incomparable"
+		return
+	}
 }
 
 func reviewSource(choice Query, r *Report, gaps []string) ReviewSource {
@@ -277,7 +315,7 @@ func readReview(ctx context.Context, q Query, read Source) ([]ReviewSource, []Re
 	index := make(map[[2]string]int)
 	for _, pair := range plan.choices {
 		choice := pair.query
-		r, err := inspect(ctx, read, choice)
+		r, err := inspect(ctx, read, choice, false)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -285,7 +323,19 @@ func readReview(ctx context.Context, q Query, read Source) ([]ReviewSource, []Re
 			return nil, nil, err
 		}
 		src := reviewSource(choice, &r, pair.gaps)
-		for _, i := range r.Items {
+		if !choice.selectObject(ctx, &r) {
+			src.Comparable = false
+			src.Gaps = append(src.Gaps, "ambiguous_object")
+			return append(reports, src), nil, nil
+		}
+		if !choice.checkBasis(ctx, r) {
+			src.Comparable = false
+			src.RequestedSubjectKey = choice.SubjectKey
+			src.Gaps = append(src.Gaps, "review_basis_changed")
+			return append(reports, src), nil, nil
+		}
+		replayable := r.replayable(ctx, choice)
+		for pos, i := range r.Items {
 			if !covers(choice, i) {
 				if !slices.Contains(src.Gaps, "dimension_missing") {
 					src.Gaps = append(src.Gaps, "dimension_missing")
@@ -293,27 +343,64 @@ func readReview(ctx context.Context, q Query, read Source) ([]ReviewSource, []Re
 				continue
 			}
 			v := project(ctx, choice, r, i)
-			k := [2]string{v.SubjectKey, i.Layer}
-			if n, ok := index[k]; ok {
-				old := rows[n]
-				if old.ObservedAt.Equal(v.ObservedAt) && old.Historical != v.Historical {
-					v.Configuration = Verdict{Status: "not_verified", Gaps: []string{"conflicting_observations"}}
-					v.Runtime = v.Configuration
-					v.Service = v.Configuration
-					v.Change = "incomparable"
-					src.Gaps = append(src.Gaps, "conflicting_observations")
-				} else if !v.ObservedAt.After(old.ObservedAt) {
-					continue
-				}
-				rows[n] = v
-			} else {
-				index[k] = len(rows)
-				rows = append(rows, v)
-			}
+			plan.qualifyCurrent(choice, i, &v)
+			configureReplay(ctx, &v, choice, i, replayable != nil && replayable[pos])
+			rows = mergeVerdict(&src, rows, index, v, i.Layer)
 		}
 		reports = append(reports, src)
 	}
 	return reports, rows, nil
+}
+
+// A newer cadence can supersede a view only with a newer observation.
+// Conflicting verdicts at the same instant are not independent confirmation.
+func mergeVerdict(src *ReviewSource, rows []ReviewItem, index map[[2]string]int, v ReviewItem, layer string) []ReviewItem {
+	k := [2]string{v.SubjectKey, layer}
+	if n, ok := index[k]; ok {
+		old := rows[n]
+		if old.ObservedAt.Equal(v.ObservedAt) && old.Historical != v.Historical {
+			// Neither batch wins by iteration order. Keep both pairs in
+			// Reports and never turn the last row into a fixed handoff.
+			v = v.conflict()
+			src.Comparable = false
+			if !slices.Contains(src.Gaps, "conflicting_observations") {
+				src.Gaps = append(src.Gaps, "conflicting_observations")
+			}
+		} else if !v.ObservedAt.After(old.ObservedAt) {
+			return rows
+		}
+		rows[n] = v
+	} else {
+		index[k] = len(rows)
+		rows = append(rows, v)
+	}
+	return rows
+}
+
+func (i ReviewItem) conflict() ReviewItem {
+	unverified := Verdict{Status: "not_verified", Gaps: []string{"conflicting_observations"}}
+	return ReviewItem{
+		Module: i.Module, Region: i.Region, Rule: i.Rule, Severity: i.Severity,
+		Subject: i.Subject, SubjectKey: i.SubjectKey, ObservedAt: i.ObservedAt,
+		Historical: "unknown", Change: "incomparable", Summary: "同一时刻的观测互相矛盾，无法确认状态",
+		Configuration: unverified, Runtime: unverified, Service: unverified,
+		Verify: []string{"核对各来源批次中同一对象的原始观测和设备时钟，再复核当前状态。"},
+	}
+}
+
+func configureReplay(ctx context.Context, v *ReviewItem, q Query, i Item, ok bool) {
+	v.canReplay = ok
+	if i.DecisionInputs == "" {
+		return
+	}
+	v.DecisionMode, v.EvaluatedAt = "current_conditions", i.EvaluatedAt
+	if q.basis != "" {
+		v.DecisionMode = "matched_conditions"
+	}
+	if ok {
+		v.Basis = i.reviewBasis(ctx, q, v.SubjectKey)
+		v.canReplay = v.Basis != ""
+	}
 }
 
 func reviewRank(a, b ReviewItem) int {
@@ -341,17 +428,26 @@ func review(ctx context.Context, module string, sources []Provider, cases []Revi
 	page := ReviewPage{Scope: "authorized", Case: o.Case, Items: []ReviewItem{}}
 	selected, steps, pins, err := o.caseScope(cases, sources)
 	if err != nil {
-		return ReviewPage{}, err
+		if len(o.Pins) > 0 {
+			return ReviewPage{}, reviewConstraint("pins")
+		}
+		return ReviewPage{}, reviewConstraint("case")
 	}
 	page.Steps = steps
 	err = walk(ctx, module, selected, layout, o.Options, assistant, func(child context.Context, q Query, read Source) error {
 		page.Environment = q.Environment
+		page.implicit = q.implicitDefault()
 		targets := pins[q.Module]
 		if len(targets) == 0 {
-			targets = []reviewPin{{before: q.Before, after: q.After, key: o.SubjectKey}}
+			targets = []reviewPin{{before: q.Before, after: q.After, key: o.SubjectKey, basis: o.Basis}}
 		}
 		for _, pin := range targets {
-			q.Before, q.After, q.SubjectKey = pin.before, pin.after, pin.key
+			if err := bindPin(&q, pin); err != nil {
+				if len(o.Pins) > 0 {
+					return reviewConstraint("pins")
+				}
+				return reviewConstraint("basis")
+			}
 			if err := readSource(child, &page, q, read, o, module == "netops" && o.Module == ""); err != nil {
 				return err
 			}
@@ -388,11 +484,15 @@ func readSource(ctx context.Context, page *ReviewPage, q Query, read Source, o r
 		}}
 	}
 	if q.SubjectKey != "" {
-		rows = slices.DeleteFunc(rows, func(row ReviewItem) bool { return row.SubjectKey != q.SubjectKey })
+		rows = slices.DeleteFunc(rows, func(row ReviewItem) bool {
+			return row.SubjectKey != q.SubjectKey || o.Rule != "" && row.Rule != o.Rule ||
+				q.Region != "" && row.Region != q.Region ||
+				q.Before != "" && (row.Before != q.Before || row.After != q.After)
+		})
 		if len(rows) == 0 && aggregate && len(o.Pins) == 0 {
 			return nil
 		}
-		if len(rows) == 0 && len(reports) > 0 {
+		if len(rows) == 0 && len(reports) > 0 && !slices.Contains(reports[0].Gaps, "review_basis_changed") {
 			reports[0].RequestedSubjectKey = q.SubjectKey
 			reports[0].Gaps = append(reports[0].Gaps, "pinned_object_unavailable")
 		}
@@ -429,7 +529,18 @@ func (p ReviewPage) slice(ctx context.Context, o reviewOptions) (ReviewPage, err
 	o.Cursor = ""
 	if cursor != "" || len(p.Items) > limit {
 		caller, _ := operator.CallerFrom(ctx)
-		data, err := json.Marshal([]any{"review.v1", caller.Actor, caller.TokenID, caller.PolicyDigest, o, p})
+		// Live schedule clocks advance on every page. The verdict and its evidence
+		// still participate in the cursor, even when the clock itself is volatile.
+		stable := p
+		stable.Items = slices.Clone(p.Items)
+		for n := range stable.Items {
+			row := &stable.Items[n]
+			if row.DecisionMode == "current_conditions" && !row.EvaluatedAt.IsZero() {
+				row.EvaluatedAt = time.Time{}
+				row.Basis = ""
+			}
+		}
+		data, err := json.Marshal([]any{"review.v1", caller.Actor, caller.TokenID, caller.PolicyDigest, o, stable})
 		if err != nil {
 			return ReviewPage{}, err
 		}

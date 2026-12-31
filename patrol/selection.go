@@ -43,7 +43,7 @@ func SelectRounds(ctx context.Context, q Query, limit int) (Selection, error) {
 		l.Managed() && l.Paths(q.Environment).Dir == "" {
 		return Selection{}, operator.ErrArguments
 	}
-	s := selectScheduled(ctx, q, limit, q.Module == "swtele")
+	s, _ := selectScheduled(ctx, q, scheduleOptions{limit: limit, runtimeOnly: q.Module == "swtele"})
 	if err := ctx.Err(); err != nil {
 		return Selection{}, err
 	}
@@ -61,42 +61,46 @@ func scheduleAllowed(ctx context.Context, module string) bool {
 
 // The patrol command also checks other configured classes for incomplete
 // attempts. Device-scoped sources retain their observation-only fallback.
-func scheduled(ctx context.Context, q Query) (Query, []string) {
+func scheduled(ctx context.Context, q Query, advisories bool) (Query, []string, []Round) {
 	if !scheduleAllowed(ctx, q.Module) {
-		return q, nil
+		return q, nil, nil
 	}
-	s := selectScheduled(ctx, q, 2, false)
-	return s.Query, s.Gaps
+	s, other := selectScheduled(ctx, q, scheduleOptions{limit: 2, advisories: advisories})
+	if !s.Query.Scheduled {
+		return s.Query, s.Gaps, nil
+	}
+	after := s.Query.AfterRound
+	newer := slices.DeleteFunc(other, func(r Round) bool {
+		return r.Scope != after.Scope || !r.follows(q.Module, after) || !r.follows(q.Module, s.Query.BeforeRound)
+	})
+	slices.SortFunc(newer, func(a, b Round) int { return b.At.Compare(a.At) })
+	return s.Query, s.Gaps, newer
 }
 
-func selectScheduled(ctx context.Context, q Query, limit int, runtimeOnly bool) Selection {
+type scheduleOptions struct {
+	limit                   int
+	runtimeOnly, advisories bool
+}
+
+func selectScheduled(ctx context.Context, q Query, opts scheduleOptions) (Selection, []Round) {
+	var other []Round
 	s := Selection{Query: q}
 	if q.Module == "bam" || !q.Layout.Managed() {
-		return s
+		return s, other
 	}
 	l := q.Layout
 	l.App = "netops"
 	paths := l.Paths(q.Environment)
 	if paths.Dir == "" {
-		return s
+		return s, other
 	}
 	if err := bootstrap.CheckManagedPath(paths.Dir, paths.Jobs()); err != nil {
 		s.Gaps = []string{"invalid_receipt"}
-		return s
+		return s, other
 	}
-	var scope string
-	var project, local bootstrap.SchedulePeriods
-	if q.Profile != nil {
-		project = q.Profile.Schedule().SchedulePeriods
-		if m := q.Profile.Collect.Modules[q.Module].Schedule; m != nil {
-			local = m.SchedulePeriods
-			if m.All || len(m.Select) > 0 {
-				scope = string(ScheduleScope(q.Environment, q.Module, m))
-			}
-		}
-	}
-	for _, class := range classes(q.Module, local, project) {
-		if runtimeOnly && class != "runtime" {
+	scope, cadences := q.scheduleClasses()
+	for _, class := range cadences {
+		if opts.runtimeOnly && class != "runtime" {
 			continue
 		}
 		job := q.Module + "." + class
@@ -115,15 +119,24 @@ func selectScheduled(ctx context.Context, q Query, limit int, runtimeOnly bool) 
 		if entries[0].State != "completed" || entries[0].Finished.After(q.Now) {
 			s.Gaps = append(s.Gaps, "last_round_incomplete", "incomplete_"+class)
 		}
-		if !s.Query.Scheduled {
-			selected := verifyRounds(ctx, q, entries, limit)
-			s.Gaps = append(s.Gaps, selected.Gaps...)
-			if len(selected.Rounds) > len(s.Rounds) {
-				s.Query, s.Rounds, s.Continuous = selected.Query, selected.Rounds, selected.Continuous
+		if s.Query.Scheduled {
+			// The pair is fixed. An advisory needs only one verified receipt
+			// and must not add verification gaps to that comparison.
+			if opts.advisories {
+				other = append(other, verifyRounds(ctx, q, entries, 1).Rounds...)
 			}
+			continue
+		}
+		selected := verifyRounds(ctx, q, entries, opts.limit)
+		s.Gaps = append(s.Gaps, selected.Gaps...)
+		if opts.advisories && len(selected.Rounds) == 1 {
+			other = append(other, selected.Rounds[0])
+		}
+		if len(selected.Rounds) > len(s.Rounds) {
+			s.Query, s.Rounds, s.Continuous = selected.Query, selected.Rounds, selected.Continuous
 		}
 	}
-	return s
+	return s, other
 }
 
 func verifyRounds(ctx context.Context, q Query, entries []Round, limit int) Selection {
@@ -174,9 +187,13 @@ func distinctRound(module string, newer []Round, r Round) bool {
 		return false
 	}
 	for _, n := range newer {
-		if !r.Finished.Before(n.At) || n.id(module) == id || n.Collection == r.Collection {
+		if !n.follows(module, r) {
 			return false
 		}
 	}
 	return true
+}
+
+func (r *Round) follows(module string, older Round) bool {
+	return r.At.After(older.Finished) && r.id(module) != older.id(module) && r.Collection != older.Collection
 }
