@@ -29,6 +29,7 @@ type Provider struct {
 
 // Options selects an inspection. Pagination is over the filtered, ranked scope.
 type Options struct {
+	Event        string   `json:"event,omitempty"`
 	Focus        string   `json:"focus,omitempty"`
 	Environment  string   `json:"environment,omitempty"`
 	Module       string   `json:"module,omitempty"`
@@ -78,12 +79,12 @@ func (o Options) validFocus(module string) bool {
 	return o.Focus == "" || slices.Contains(wirelessTopics, o.Focus) && (module == "wireless" || module == "netops" && o.Module == "wireless")
 }
 func (o Options) valid(module string) bool {
-	for _, token := range []string{o.Module, o.Region, o.Before, o.After, o.Rule, o.Cursor, o.Environment} {
+	for _, token := range []string{o.Module, o.Region, o.Before, o.After, o.Rule, o.Event, o.Cursor, o.Environment} {
 		if token != "" && strings.TrimSpace(token) == "" {
 			return false
 		}
 	}
-	if !o.validFocus(module) {
+	if !o.validFocus(module) || o.Event != "" && !o.validEvent(module) {
 		return false
 	}
 	if o.Changes && len(o.Change) > 0 || len(o.Change) > len(changeTypes) {
@@ -107,7 +108,8 @@ type runMode struct {
 
 func run(ctx context.Context, module string, sources []Provider, layout bootstrap.Env, opts Options, mode runMode) (Page, error) {
 	var page Page
-	var all []Item
+	var reports []Report
+	rounds := make(map[string]Round)
 	err := walk(ctx, module, sources, layout, opts, mode.assistant, func(child context.Context, q Query, read Source) error {
 		page.AsOf, page.Environment, page.Scope = q.Now, q.Environment, "authorized"
 		page.implicit = q.implicitDefault()
@@ -124,11 +126,25 @@ func run(ctx context.Context, module string, sources []Provider, layout bootstra
 			}
 			report = Report{Module: q.Module, Source: "unavailable", Gaps: []string{"source_unavailable"}}
 		}
-		all = include(&page, report, opts, all)
+		reports = append(reports, report)
+		if report.round.Job != "" {
+			rounds[report.Module] = report.round
+		}
 		return nil
 	})
 	if err != nil {
 		return Page{}, err
+	}
+	var all []Item
+	for _, report := range reports {
+		if report.Link != nil && len(rounds) > 0 {
+			if err := report.Link(ctx, maps.Clone(rounds), &report); err != nil {
+				return Page{}, err
+			}
+		}
+		report.Link = nil
+		prepareEvents(page.Environment, page.AsOf, &report)
+		all = include(&page, report, opts, all)
 	}
 	if len(page.Reports) == 0 {
 		return Page{}, operator.ErrDenied
@@ -167,7 +183,7 @@ func walk(ctx context.Context, module string, sources []Provider, layout bootstr
 		}
 		env := layout
 		env.App = p.Module
-		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Focus: opts.Focus, Assistant: assistant, Filtered: opts.Rule != "" || opts.Changes || len(opts.Change) > 0 || opts.FailuresOnly}
+		q := Query{Environment: name, Profile: profile, Layout: env, Path: path, Module: p.Module, Now: now, Before: opts.Before, After: opts.After, Region: opts.Region, Focus: opts.Focus, Assistant: assistant, Filtered: opts.Event != "" || opts.Rule != "" || opts.Changes || len(opts.Change) > 0 || opts.FailuresOnly}
 		permitted = true
 		if err := visit(child, q, p.Read); err != nil {
 			return err
@@ -268,6 +284,7 @@ func inspect(ctx context.Context, read Source, q Query, handoff bool) (Report, e
 		r.Selection = "pinned"
 		if q.Scheduled {
 			r.Selection = q.AfterRound.Job
+			r.round = linkedRound(q, r, gaps)
 		}
 		if r.After == "" || r.Before == "" {
 			r.Comparable = false
@@ -277,10 +294,8 @@ func inspect(ctx context.Context, read Source, q Query, handoff bool) (Report, e
 		gaps = append(gaps, "regular_pair_unverified")
 	}
 	prepare := handoff && q.Before != "" && q.After != ""
-	// A source may reuse its snapshot. Keep per-request changes and caller
-	// keys out of the provider's backing arrays.
-	if !r.Comparable || prepare {
-		r.Items = slices.Clone(r.Items)
+	if !r.Comparable || prepare || q.Module == "wireless" || r.Link != nil {
+		r.cloneItems()
 	}
 	if !r.Comparable {
 		for i := range r.Items {
@@ -303,6 +318,22 @@ func inspect(ctx context.Context, read Source, q Query, handoff bool) (Report, e
 	return r, nil
 }
 
+// A source may reuse its snapshot. Keep event projections, review keys and
+// authorized uplink joins private to this request.
+func (r *Report) cloneItems() {
+	r.Items = slices.Clone(r.Items)
+	if r.Link == nil {
+		return
+	}
+	for i := range r.Items {
+		if source := r.Items[i].Correlation; source != nil {
+			link := *source
+			link.UplinkEvidence = slices.Clone(source.UplinkEvidence)
+			r.Items[i].Correlation = &link
+		}
+	}
+}
+
 func rankGap(a, b string) int {
 	if a == b {
 		return 0
@@ -319,6 +350,9 @@ func rankGap(a, b string) int {
 var changeTypes = []string{"new", "worse", "persistent", "resolved", "improved", "unchanged", "incomparable"}
 
 func (o Options) matches(i Item) bool {
+	if o.Event != "" && !i.Event.matches(o.Event) {
+		return false
+	}
 	if o.Focus != "" && !slices.Contains(i.Topics, o.Focus) {
 		return false
 	}
@@ -355,8 +389,8 @@ func rank(a, b Item) int {
 		}
 		return 1
 	}
-	return cmp.Or(cmp.Compare(priority(a), priority(b)), cmp.Compare(sb, sa), cmp.Compare(b.Impact, a.Impact), cmp.Compare(urgent(a), urgent(b)),
-		cmp.Compare(a.Module, b.Module), cmp.Compare(a.Region, b.Region), cmp.Compare(a.Subject, b.Subject), cmp.Compare(a.Rule, b.Rule), cmp.Compare(a.Summary, b.Summary))
+	return cmp.Or(cmp.Compare(priority(a), priority(b)), cmp.Compare(urgency(a), urgency(b)), cmp.Compare(sb, sa), cmp.Compare(b.Impact, a.Impact), cmp.Compare(urgent(a), urgent(b)),
+		cmp.Compare(a.Module, b.Module), cmp.Compare(a.Region, b.Region), cmp.Compare(a.Event.reference(), b.Event.reference()), cmp.Compare(a.Subject, b.Subject), cmp.Compare(a.Rule, b.Rule), cmp.Compare(a.Summary, b.Summary))
 }
 
 func (p Page) paginate(ctx context.Context, o Options, items []Item) (Page, error) {
@@ -482,5 +516,12 @@ func (p Page) document(ctx context.Context, module string, bound bool) map[strin
 			}
 		}
 	}
-	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": id + ".v1", "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": actions})
+	return term.OperationDocument(id, term.RequestID(ctx), map[string]any{"schema": fmt.Sprintf("%s.v%d", id, patrolVersion(module)), "status": p.status(), "generated": p.AsOf, "result": p, "evidence": evidence, "issues": issues, "next_actions": actions})
+}
+
+func linkedRound(q Query, r Report, gaps []string) Round {
+	if r.After == q.After && r.After != "" && q.AfterRound.Collection != "" && len(r.Gaps) == 0 && len(gaps) == 0 {
+		return q.AfterRound
+	}
+	return Round{}
 }

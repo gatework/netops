@@ -47,7 +47,12 @@ type Round struct {
 
 // Report covers the requested scope. Checked counts inspected objects, not findings.
 type Report struct {
-	newer               []Round        // Confirmed later receipts in other cadences, outside this comparison.
+	newer []Round // Confirmed later receipts in other cadences, outside this comparison.
+	// Link can enrich this source only after the other sources have passed
+	// authorization and published a validated regular receipt.
+	Link  func(context.Context, map[string]Round, *Report) error `json:"-"`
+	round Round
+
 	Breakdown           []Count        `json:"breakdown,omitempty"`
 	ObservationCoverage *Coverage      `json:"coverage,omitempty"`
 	NextAction          *NextAction    `json:"next_action,omitempty"`
@@ -88,16 +93,18 @@ type Item struct {
 	basis string
 	// DecisionInputs represents normalized criteria outside the archived observations.
 	// It may contain private facts, so it never enters the wire projection directly.
-	DecisionInputs   string      `json:"-"`
-	EvaluatedAt      time.Time   `json:"-"` // The actual evaluation instant for scheduled rules.
-	DecisionMode     string      `json:"decision_mode,omitempty"`
-	reviewKey        string      // Scoped only after a unique identity and an actual pair have been verified.
-	HistoryDeviceKey string      `json:"-"`
-	HistoryObjectKey string      `json:"-"`
-	Topics           []string    `json:"-"`
-	Assessment       *History    `json:"assessment,omitempty"`
-	Confirmation     string      `json:"confirmation,omitempty"`
-	NextAction       *NextAction `json:"next_action,omitempty"`
+	DecisionInputs   string       `json:"-"`
+	EvaluatedAt      time.Time    `json:"-"` // The actual evaluation instant for scheduled rules.
+	DecisionMode     string       `json:"decision_mode,omitempty"`
+	reviewKey        string       // Scoped only after a unique identity and an actual pair have been verified.
+	HistoryDeviceKey string       `json:"-"`
+	HistoryObjectKey string       `json:"-"`
+	Topics           []string     `json:"-"`
+	Assessment       *History     `json:"assessment,omitempty"`
+	Confirmation     string       `json:"confirmation,omitempty"`
+	NextAction       *NextAction  `json:"next_action,omitempty"`
+	Correlation      *Correlation `json:"-"`
+	Event            *Event       `json:"event,omitempty"`
 	// Internal projection metadata. Identity must not contain display labels or secrets.
 	Identity     string        `json:"-"`
 	ServiceScope string        `json:"-"` // Exact target including the service context, never inferred from a label.

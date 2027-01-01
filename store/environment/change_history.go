@@ -18,20 +18,48 @@ type ChangeEntry struct {
 // ChangeHistory returns recent attempt references for one private environment.
 // A plan ID is optional. No database is created when no state exists.
 func ChangeHistory(ctx context.Context, root, name, module, plan string, limit int) ([]ChangeEntry, error) {
-	if module == "" || limit < 1 || limit > 1001 {
+	if limit < 1 || limit > 1001 {
 		return nil, errors.New("environment: invalid change history query")
 	}
-	path, err := Path(root, name)
+	var entries []ChangeEntry
+	err := visitChanges(ctx, root, name, module, plan, limit, func(e ChangeEntry) error {
+		entries = append(entries, e)
+		return nil
+	})
 	if err != nil {
 		return nil, err
 	}
-	var entries []ChangeEntry
-	err = Read(WithPrivateEnvironment(ctx, name), path, func(db *sql.DB) error {
-		const query = `SELECT a.plan_id, a.attempt_id, a.status, a.observed_at
+	return entries, nil
+}
+
+// VisitChangeHistory visits every attempt indexed for this module and optional
+// plan, in plan and attempt ID order. ObservedAt dates the index update, not the
+// underlying receipt. Discard the projection on error, including a concurrent
+// change to the read generation. No database is created.
+func VisitChangeHistory(ctx context.Context, root, name, module, plan string, visit func(ChangeEntry) error) error {
+	return visitChanges(ctx, root, name, module, plan, 0, visit)
+}
+
+func visitChanges(ctx context.Context, root, name, module, plan string, limit int, visit func(ChangeEntry) error) error {
+	if module == "" || visit == nil {
+		return errors.New("environment: invalid change history query")
+	}
+	path, err := Path(root, name)
+	if err != nil {
+		return err
+	}
+	return Read(WithPrivateEnvironment(ctx, name), path, func(db *sql.DB) error {
+		query := `SELECT a.plan_id, a.attempt_id, a.status, a.observed_at
 FROM v1_attempts a JOIN v1_plans p USING(plan_id)
-WHERE p.module=? AND (?='' OR a.plan_id=?)
-ORDER BY a.observed_at DESC,a.attempt_id LIMIT ?`
-		rows, err := db.QueryContext(ctx, query, module, plan, plan, limit)
+WHERE p.module=? AND (?='' OR a.plan_id=?)`
+		args := []any{module, plan, plan}
+		if limit == 0 {
+			query += " ORDER BY a.plan_id, a.attempt_id"
+		} else {
+			query += " ORDER BY a.observed_at DESC, a.attempt_id LIMIT ?"
+			args = append(args, limit)
+		}
+		rows, err := db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("environment: list changes: %w", err)
 		}
@@ -48,12 +76,10 @@ ORDER BY a.observed_at DESC,a.attempt_id LIMIT ?`
 					return fmt.Errorf("environment: change time: %w", err)
 				}
 			}
-			entries = append(entries, e)
+			if err := visit(e); err != nil {
+				return err
+			}
 		}
 		return rows.Err()
 	})
-	if err != nil {
-		return nil, err
-	}
-	return entries, nil
 }

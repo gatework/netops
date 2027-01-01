@@ -30,6 +30,7 @@ func TestEmptySelectorsCannotSelectDefaults(t *testing.T) {
 		{"patrol", []string{"--rule", ""}},
 		{"patrol", []string{"--change="}},
 		{"patrol", []string{"--focus", ""}},
+		{"patrol", []string{"--event="}},
 		{"patrol", []string{"--cursor", " "}},
 		{"review", []string{"--case", ""}},
 		{"review", []string{"--module", ""}},
