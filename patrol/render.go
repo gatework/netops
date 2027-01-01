@@ -127,6 +127,9 @@ func (o Options) command(args []string) string {
 	} else if o.Issues {
 		args = append(args, "--issues")
 	}
+	if o.Event != "" {
+		args = append(args, "--event", o.Event)
+	}
 	if o.Rule != "" {
 		args = append(args, "--rule", o.Rule)
 	}

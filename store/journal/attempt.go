@@ -112,3 +112,32 @@ type attemptObserver struct {
 func WithAttemptObserver(ctx context.Context, plan string, record func(string) error) context.Context {
 	return context.WithValue(ctx, observerKey{}, attemptObserver{plan: plan, record: record})
 }
+
+// VisitAttempts visits durable attempt bindings for an optional plan, including
+// interrupted attempts without an external receipt. The standalone root row
+// is excluded. The callback must not reenter this single-connection journal.
+func (j *Journal) VisitAttempts(ctx context.Context, plan string, visit func(planDigest, id string) error) error {
+	if visit == nil {
+		return errors.New("journal: missing attempt visitor")
+	}
+	const query = `SELECT plan_digest, id FROM attempts
+WHERE id<>'' AND (?='' OR plan_digest=?) ORDER BY plan_digest, id`
+	rows, err := j.db.QueryContext(ctx, query, plan, plan)
+	if err != nil {
+		return fmt.Errorf("journal: list attempts: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var digest, id string
+		if err := rows.Scan(&digest, &id); err != nil {
+			return fmt.Errorf("journal: read attempt: %w", err)
+		}
+		if digest == "" {
+			return errors.New("journal: empty attempt plan")
+		}
+		if err := visit(digest, id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}

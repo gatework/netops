@@ -9,7 +9,7 @@ import (
 )
 
 func (o Options) filtered() bool {
-	return o.Focus != "" || o.Rule != "" || o.FailuresOnly || o.Changes || len(o.Change) > 0 || o.Issues
+	return o.Event != "" || o.Focus != "" || o.Rule != "" || o.FailuresOnly || o.Changes || len(o.Change) > 0 || o.Issues
 }
 
 // renderDuty prioritizes one read without discarding any actions from the
@@ -28,8 +28,11 @@ func (p Page) renderDuty(b *strings.Builder, o Options, l launcher) {
 		for _, item := range p.Items {
 			fmt.Fprintf(b, "%s  %s  %s  %s", itemLabels[item.Severity], term.SingleLine(item.Subject), itemLabels[item.Change], term.SingleLine(item.Summary))
 			renderAssessment(b, item.Assessment, false)
+			renderEvent(b, item.Event, false)
 			b.WriteByte('\n')
 		}
+	} else if o.Event != "" {
+		b.WriteString("本次未找到该事件或关联组，不能据此确认恢复。\n")
 	} else if o.filtered() && !(o.Changes || len(o.Change) > 0) {
 		b.WriteString("当前筛选没有命中。统计与缺口仍覆盖完整授权范围。\n")
 	} else if len(p.Items) == 0 && (o.Changes || len(o.Change) > 0) && r.Comparable {

@@ -38,7 +38,7 @@ type object = map[string]any
 // An explicitly empty selector must never turn a fixed query into a default one.
 func checkSelectors(cmd *cobra.Command) error {
 	f := cmd.Flags()
-	for _, name := range []string{"environment", "module", "case", "focus", "fabric", "before", "after", "rule", "cursor", "subject-key", "basis"} {
+	for _, name := range []string{"environment", "module", "case", "focus", "event", "fabric", "before", "after", "rule", "cursor", "subject-key", "basis"} {
 		if flag := f.Lookup(name); flag != nil && flag.Changed && strings.TrimSpace(flag.Value.String()) == "" {
 			return fmt.Errorf("%w: --%s 不能为空，请提供有效值或省略此参数", cli.ErrUsage, name)
 		}
@@ -119,7 +119,7 @@ func command(module string, sources []Provider, layout bootstrap.Env, prefix ...
 	c.MarkFlagsMutuallyExclusive("issues", "failures-only")
 	c.MarkFlagsRequiredTogether("before", "after")
 	cli.SetCommandScope(c, "offline_read", "environment")
-	cli.SetResultSchema(c, module+".patrol.v1")
+	cli.SetResultSchema(c, fmt.Sprintf("%s.patrol.v%d", module, patrolVersion(module)))
 	c.RunE = func(cmd *cobra.Command, _ []string) error {
 		if err := checkSelectors(cmd); err != nil {
 			return err
@@ -169,6 +169,7 @@ func addPageFlags(c *cobra.Command, module string, o *Options) {
 func addWirelessFlags(c *cobra.Command, module string, o *Options) {
 	f := c.Flags()
 	if module == "wireless" || module == "netops" {
+		f.StringVar(&o.Event, "event", "", "按无线事件或关联组引用复查，未命中不表示已恢复")
 		f.StringVar(&o.Focus, "focus", "", "ap 查看 AP 与射频，redundancy 查看主备。总览需指定 --module wireless")
 		cli.SetChoices(f.Lookup("focus"), wirelessTopics...)
 		_ = c.RegisterFlagCompletionFunc("focus", cobra.FixedCompletions(wirelessTopics, cobra.ShellCompDirectiveNoFileComp))
@@ -216,6 +217,7 @@ func addExamples(c *cobra.Command, module string) {
 
 func gapLabels() map[string]string {
 	labels := map[string]string{
+		"uplink_join_budget":              "待查 AP 超出单次上联联查范围，本轮未归并上联，请按 AP 逐一定位",
 		"masked_policy":                   "标准参数已遮蔽，不能比较历史变化",
 		"missing_policy":                  "缺少可核对的策略依据",
 		"missing_freshness":               "缺少有效的观测时间或时效要求",
@@ -392,11 +394,7 @@ func (p Page) render(w io.Writer, o Options, launch launcher) error {
 		renderCoverage(&b, r)
 		renderBreakdown(&b, r, o)
 	}
-	if p.Matched == 0 && (o.Changes || len(o.Change) > 0) && slices.ContainsFunc(p.Reports, func(r Report) bool { return !r.Comparable }) {
-		b.WriteString("缺少可比证据，不能判断新增或恢复。\n")
-	} else if p.Matched == 0 && o.filtered() {
-		b.WriteString("当前筛选没有命中。统计与缺口仍覆盖完整授权范围。\n")
-	}
+	p.renderEmpty(&b, o)
 	p.renderItems(&b, o, reasons, launch)
 	if len(p.Items) == 0 && gapped > 0 {
 		b.WriteString("下一步  先核对巡检范围和本地采集记录，证据不足时不能判定正常。\n")
@@ -419,6 +417,7 @@ func (p Page) renderItems(b *strings.Builder, o Options, reasons map[string]stri
 		if item.DecisionMode == "current_conditions" {
 			b.WriteString("  按当前条件重评")
 		}
+		renderEvent(b, item.Event, o.Detail)
 		if o.Detail && item.CheckStatus != "" {
 			if reason := reasons[item.Reason]; reason != "" {
 				fmt.Fprintf(b, "  %s", reason)
@@ -533,6 +532,39 @@ func OverviewOperation(sources []Provider) operator.Operation {
 	return operation("netops", sources, "", true)
 }
 
+func patrolVersion(module string) int {
+	if module == "netops" || module == "wireless" {
+		return 2
+	}
+	return 1
+}
+
+func patrolSchema(module string) object {
+	schema := operator.ResultSchemaFor[Page]()
+	if patrolVersion(module) == 1 {
+		omitLegacyEvents(schema)
+	}
+	return schema
+}
+
+// Item appears in both the top-level page and individual reports. Keep the
+// reviewed v1 contracts intact for providers that do not publish events.
+func omitLegacyEvents(schema any) {
+	switch node := schema.(type) {
+	case object:
+		if props, _ := node["properties"].(object); props["rule"] != nil && props["subject"] != nil {
+			delete(props, "event")
+		}
+		for _, child := range node {
+			omitLegacyEvents(child)
+		}
+	case []any:
+		for _, child := range node {
+			omitLegacyEvents(child)
+		}
+	}
+}
+
 func operation(module string, sources []Provider, bound string, review bool) operator.Operation {
 	id := module + ".patrol"
 	token := object{"type": "string", "minLength": 1, "maxLength": 160}
@@ -549,6 +581,7 @@ func operation(module string, sources []Provider, bound string, review bool) ope
 		props["module"] = object{"type": "string", "pattern": "^[a-z]+$"}
 	}
 	if module == "netops" || module == "wireless" {
+		props["event"] = object{"type": "string", "pattern": "^[eg]_[0-9a-f]{32}$", "description": "复查本次授权范围内的事件或关联组，未命中不表示已恢复"}
 		props["focus"] = object{"type": "string", "enum": slices.Clone(wirelessTopics), "description": "聚焦 AP 或主备关系，总览须指定 module=wireless"}
 	}
 	if module == "netops" || module == "fabric" {
@@ -556,7 +589,7 @@ func operation(module string, sources []Provider, bound string, review bool) ope
 	}
 	schema := object{"type": "object", "properties": props, "additionalProperties": false}
 	validate := operator.InputValidator(schema)
-	op := operator.Operation{ID: id, Effect: "read", Description: description(module) + "。无参数可查，before 与 after 成对固定同类证据。规则命中不证明业务中断。按 next_action 在相同授权下复核。", Usage: module + " patrol", Route: []string{module, "patrol"}, InputSchema: schema, OutputSchema: operator.ResultSchemaFor[Page]()}
+	op := operator.Operation{ID: id, Effect: "read", Description: description(module) + "。无参数可查，before 与 after 成对固定同类证据。规则命中不证明业务中断。按 next_action 在相同授权下复核。", Usage: module + " patrol", Route: []string{module, "patrol"}, InputSchema: schema, OutputSchema: patrolSchema(module)}
 	op.Invoke = func(ctx context.Context, args object) (object, error) {
 		if args == nil {
 			args = object{}
@@ -584,5 +617,15 @@ func operation(module string, sources []Provider, bound string, review bool) ope
 		}
 		return doc, nil
 	}
-	return op.WithResultVersions(1)
+	return op.WithResultVersions(patrolVersion(module))
+}
+
+func (p Page) renderEmpty(b *strings.Builder, o Options) {
+	if p.Matched == 0 && o.Event != "" {
+		b.WriteString("本次未找到该事件或关联组，不能据此确认恢复。\n")
+	} else if p.Matched == 0 && (o.Changes || len(o.Change) > 0) && slices.ContainsFunc(p.Reports, func(r Report) bool { return !r.Comparable }) {
+		b.WriteString("缺少可比证据，不能判断新增或恢复。\n")
+	} else if p.Matched == 0 && o.filtered() {
+		b.WriteString("当前筛选没有命中。统计与缺口仍覆盖完整授权范围。\n")
+	}
 }
